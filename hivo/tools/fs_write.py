@@ -21,17 +21,14 @@ from .base import (
     parse_anchor,
     read_text_safe,
     resolve_workspace_path,
+    splice_physical_lines,
+    split_physical_lines,
 )
 from .hooks import run_post_edit_sensors
 
 
 def _split_replacement_lines(content: str) -> list[str]:
-    norm = content.replace("\r\n", "\n").replace("\r", "\n")
-    if norm == "":
-        return [""]
-    if norm.endswith("\n"):
-        norm = norm[:-1]
-    return norm.split("\n")
+    return split_physical_lines(content) or [""]
 
 
 def _handle_edit_file(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
@@ -80,10 +77,10 @@ def _handle_edit_file(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
     if read_err is not None or info is None:
         return read_err  # type: ignore[return-value]
 
-    lines: list[str] = list(info["lines"])
+    lines: list[str] = info["lines"]
+    raw_lines = info["raw"].splitlines(keepends=True)
     total_lines = len(lines)
     newline: str = info["newline"]
-    has_trailing_newline: bool = info["has_trailing_newline"]
 
     is_top_anchor = start_anchor_raw.strip() == "0:00"
     if is_top_anchor:
@@ -103,7 +100,7 @@ def _handle_edit_file(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
                 hint="Omit 'end_anchor' when inserting at '0:00'.",
             )
         new_lines = _split_replacement_lines(args["content"])
-        updated_lines = new_lines + lines
+        splice_physical_lines(raw_lines, 0, 0, new_lines, newline)
         window_start = 1
         window_end = len(new_lines)
     else:
@@ -177,31 +174,23 @@ def _handle_edit_file(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
 
         if operation == "replace":
             new_lines = _split_replacement_lines(args["content"])
-            updated_lines = lines[: start_line - 1] + new_lines + lines[end_line:]
+            splice_physical_lines(raw_lines, start_line - 1, end_line, new_lines, newline)
             window_start = start_line
             window_end = start_line + len(new_lines) - 1
         elif operation == "insert_after":
             new_lines = _split_replacement_lines(args["content"])
-            updated_lines = lines[:start_line] + new_lines + lines[start_line:]
+            splice_physical_lines(raw_lines, start_line, start_line, new_lines, newline)
             window_start = start_line + 1
             window_end = start_line + len(new_lines)
         else:  # delete
-            updated_lines = lines[: start_line - 1] + lines[end_line:]
-            if updated_lines:
-                window_start = max(1, min(len(updated_lines), start_line - 1))
-                window_end = min(len(updated_lines), window_start + 2)
-            else:
-                window_start = 0
-                window_end = 0
+            splice_physical_lines(raw_lines, start_line - 1, end_line, (), newline)
+            window_start = max(1, min(len(raw_lines), start_line - 1))
+            window_end = min(len(raw_lines), window_start + 2)
 
-    if not updated_lines:
-        final_text = ""
-    else:
-        final_text = newline.join(updated_lines) + (newline if has_trailing_newline else "")
-
+    final_bytes = b"".join(raw_lines)
     try:
         maybe_backup(resolved, rel_posix, ctx)
-        atomic_write_bytes(resolved, final_text.encode("utf-8"))
+        atomic_write_bytes(resolved, final_bytes)
     except OSError as exc:
         return err_result(
             f"Failed to write '{rel_posix}': {exc}.",
@@ -209,6 +198,8 @@ def _handle_edit_file(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
             hint="Verify workspace permissions and retry.",
         )
 
+    final_text = final_bytes.decode("utf-8")
+    updated_lines = split_physical_lines(final_text)
     if not updated_lines:
         updated_window = ""
     else:
@@ -297,7 +288,7 @@ def _handle_write_file(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]
         )
 
     diag_ok, syntax_err, diagnostics = run_post_edit_sensors("write_file", rel_posix, resolved, text_to_write, ctx)
-    written_lines = text_to_write.splitlines()
+    written_lines = split_physical_lines(text_to_write)
     if not written_lines:
         updated_window = ""
     else:

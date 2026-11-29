@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import partial
+from http.client import HTTPException
+from ipaddress import ip_address
 import json
 import re
 import time
 from typing import Any, Callable, Mapping, Sequence
 from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
-
-from hivo.http_client import HttpTransportError
+from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener, urlopen
 
 from .env import resolve_api_key
 from .types import (
@@ -18,7 +20,10 @@ from .types import (
     ModelResponse,
     ProviderConfigError,
     ProviderError,
+    ProviderType,
     TokenUsage,
+    _GeminiReplayToolCall,
+    _wire_tool_calls,
 )
 
 _THINK_BLOCK_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL | re.IGNORECASE)
@@ -37,31 +42,49 @@ class RawHttpResponse:
 TransportFn = Callable[[str, dict[str, Any], dict[str, str], float], RawHttpResponse]
 
 
+class _RejectRedirects(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _is_literal_loopback(url: str) -> bool:
+    try:
+        parsed = urlsplit(url)
+        return parsed.scheme in {"http", "https"} and ip_address(parsed.hostname or "").is_loopback
+    except ValueError:
+        return False
+
+
+def _wire_json(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False)
+
+
 def _default_post_json(
     url: str,
     payload: dict[str, Any],
     headers: dict[str, str],
     timeout: float,
+    *,
+    open_url: Callable[..., Any] | None = None,
 ) -> RawHttpResponse:
-    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    body = _wire_json(payload).encode("utf-8")
     req_headers = {
         "Accept": "application/json",
         "Content-Type": "application/json",
         "User-Agent": "MiniHivo/0.5",
         **headers,
     }
-    request = Request(url, data=body, headers=req_headers, method="POST")
     try:
-        with urlopen(request, timeout=timeout) as resp:
-            raw_text = resp.read().decode("utf-8", errors="replace")
-            resp_headers = {k.lower(): v for k, v in resp.headers.items()}
-            return RawHttpResponse(int(resp.status), raw_text, resp_headers)
+        request = Request(url, data=body, headers=req_headers, method="POST")
+        response = (open_url or urlopen)(request, timeout=timeout)
     except HTTPError as exc:
-        raw_text = exc.read().decode("utf-8", errors="replace")
-        resp_headers = {k.lower(): v for k, v in (exc.headers.items() if exc.headers else ())}
-        return RawHttpResponse(int(exc.code), raw_text, resp_headers)
-    except (URLError, OSError, TimeoutError) as exc:
-        raise HttpTransportError(str(exc)) from exc
+        response = exc
+    except ValueError:
+        raise OSError("Invalid provider HTTP request.") from None
+    with response as resp:
+        raw_text = resp.read().decode("utf-8", errors="replace")
+        resp_headers = {k.lower(): v for k, v in (resp.headers.items() if resp.headers else ())}
+        return RawHttpResponse(int(resp.status), raw_text, resp_headers)
 
 
 def extract_rate_limit_headers(headers: Mapping[str, str] | None) -> dict[str, str]:
@@ -94,8 +117,39 @@ def strip_think_blocks(text: str) -> tuple[str, int]:
     return cleaned.strip(), removed
 
 
+def _reported_string(value: Any) -> str | None:
+    return value if isinstance(value, str) and value.strip() else None
+
+
+def _raw_tool_calls_valid(raw_calls: Any, wire_format: ProviderType) -> bool | None:
+    if raw_calls is None or raw_calls == []:
+        return None
+    if not isinstance(raw_calls, list):
+        return False
+    ids: set[str] = set()
+    for call in raw_calls:
+        fn = call.get("function") if isinstance(call, Mapping) else None
+        if not isinstance(fn, Mapping) or _reported_string(fn.get("name")) is None:
+            return False
+        args = fn.get("arguments")
+        if wire_format == "openai_compat":
+            call_id = _reported_string(call.get("id"))
+            if call_id is None or call_id in ids or call.get("type") != "function" or not isinstance(args, str):
+                return False
+            ids.add(call_id)
+        elif not isinstance(args, Mapping):
+            return False
+    return True
+
+
 def normalize_tool_calls(raw_calls: Any) -> tuple[dict[str, Any], ...]:
     """Normalize OpenAI/Ollama tool calls so ``function.arguments`` is parsed when valid JSON."""
+    return _normalize_tool_calls(raw_calls)
+
+
+def _normalize_tool_calls(
+    raw_calls: Any, *, replay_owner: object | None = None
+) -> tuple[dict[str, Any], ...]:
     if isinstance(raw_calls, dict):
         raw_calls = [raw_calls]
     if not isinstance(raw_calls, list):
@@ -125,11 +179,18 @@ def normalize_tool_calls(raw_calls: Any) -> tuple[dict[str, Any], ...]:
             parsed_args = {}
         else:
             parsed_args = raw_args
-        normalized.append({
+        call = {
             "id": call_id,
             "type": "function",
             "function": {"name": name, "arguments": parsed_args},
-        })
+        }
+        if replay_owner is not None:
+            extra = item.get("extra_content")
+            google = extra.get("google") if isinstance(extra, Mapping) else None
+            signature = _reported_string(google.get("thought_signature")) if isinstance(google, Mapping) else None
+            if signature is not None:
+                call = _GeminiReplayToolCall(call, replay_owner, signature)
+        normalized.append(call)
     return tuple(normalized)
 
 
@@ -183,33 +244,102 @@ def _parse_retry_after(headers: Mapping[str, str], default_sec: float, *, status
     return default_sec
 
 
-def _effective_timeout(base_timeout: float, deadline_monotonic: float | None) -> float:
-    if deadline_monotonic is None:
-        return base_timeout
-    remaining = deadline_monotonic - time.monotonic()
-    if remaining <= 0:
-        raise ProviderError("Run deadline exceeded before provider request.", retryable=False)
-    return min(base_timeout, remaining)
-
-
-def _sleep_respecting_deadline(
-    delay: float,
+def _remaining_budget(
     deadline_monotonic: float | None,
-    sleep_fn: Callable[[float], None],
-) -> None:
-    if deadline_monotonic is not None:
-        remaining = deadline_monotonic - time.monotonic()
-        if remaining <= 0.05:
-            raise ProviderError("Run deadline exceeded during provider retry backoff.", retryable=False)
-        delay = min(delay, max(0.0, remaining - 0.05))
-    if delay > 0:
-        sleep_fn(delay)
+    provider_type: ProviderType,
+    *,
+    phase: str,
+    reserve: float = 0.0,
+) -> float | None:
+    if deadline_monotonic is None:
+        return None
+    remaining = deadline_monotonic - time.monotonic() - reserve
+    if remaining <= 0:
+        raise ProviderError(
+            f"Run deadline exceeded {phase}.",
+            provider_type=provider_type,
+            deadline_exceeded=True,
+        ) from None
+    return remaining
+
+
+def _is_timeout(exc: BaseException) -> bool:
+    return any(
+        isinstance(error.reason if isinstance(error, URLError) else error, TimeoutError)
+        for error in (exc, exc.__cause__)
+    )
+
+
+def _post_with_retries(
+    config: EndpointConfig,
+    transport: TransportFn,
+    sleep: Callable[[float], None],
+    url: str,
+    payload: dict[str, Any],
+    headers: dict[str, str],
+    deadline_monotonic: float | None,
+) -> tuple[RawHttpResponse, float]:
+    provider_type = config.provider_type
+    cloud = provider_type == "openai_compat"
+    label = "Cloud provider" if cloud else "Ollama"
+    attempt = 0
+    while True:
+        remaining = _remaining_budget(deadline_monotonic, provider_type, phase="before provider request")
+        timeout = config.timeout_sec if remaining is None else min(config.timeout_sec, remaining)
+        t0 = time.perf_counter()
+        try:
+            response = transport(url, payload, headers, timeout)
+        except (OSError, HTTPException) as exc:
+            _remaining_budget(deadline_monotonic, provider_type, phase="during provider request")
+            failure = "request timed out" if _is_timeout(exc) else "transport error"
+            error = ProviderError(f"{label} {failure}.", retryable=True, provider_type=provider_type)
+            response = None
+        else:
+            # A socket timeout is not a wall-clock budget. Never accept a late reply.
+            _remaining_budget(deadline_monotonic, provider_type, phase="while waiting for provider response")
+            if response.status_code == 200:
+                return response, (time.perf_counter() - t0) * 1000.0
+            error = ProviderError(
+                f"{label} HTTP {response.status_code}.",
+                status_code=response.status_code,
+                retryable=response.status_code in _RETRYABLE_STATUS_CODES,
+                provider_type=provider_type,
+            )
+
+        if not error.retryable or attempt >= config.max_retries:
+            raise error
+        delay = config.retry_backoff_sec * (2 ** attempt if cloud else attempt + 1)
+        if cloud and response is not None:
+            delay = _parse_retry_after(response.headers, delay, status_code=response.status_code)
+        remaining = _remaining_budget(
+            deadline_monotonic, provider_type, phase="during provider retry backoff", reserve=0.05
+        )
+        if remaining is not None:
+            delay = min(delay, remaining)
+        if delay > 0:
+            sleep(delay)
+        attempt += 1
+
+
+def _decode_success(response: RawHttpResponse, provider_type: ProviderType) -> Mapping[str, Any]:
+    try:
+        body = json.loads(response.text)
+    except (ValueError, RecursionError):
+        body = None
+    if not isinstance(body, Mapping):
+        raise ProviderError(
+            "Provider returned an invalid JSON object (HTTP 200).",
+            status_code=200,
+            provider_type=provider_type,
+        )
+    return body
 
 
 def _prepare_wire_messages(
     messages: Sequence[Mapping[str, Any]],
     *,
-    wire_format: str,
+    wire_format: ProviderType,
+    replay_owner: object | None = None,
 ) -> list[dict[str, Any]]:
     """Serialize canonical messages into OpenAI-compatible or Ollama wire format."""
     prepared: list[dict[str, Any]] = []
@@ -221,40 +351,12 @@ def _prepare_wire_messages(
         if raw.get("role") == "tool":
             if wire_format == "openai_compat":
                 msg["tool_call_id"] = str(raw.get("tool_call_id") or "call_1")
-            if raw.get("name"):
-                msg["name"] = str(raw["name"])
+                if raw.get("name"):
+                    msg["name"] = str(raw["name"])
+            elif name := raw.get("tool_name") or raw.get("name"):
+                msg["tool_name"] = str(name)
         elif raw.get("role") == "assistant" and raw.get("tool_calls"):
-            calls: list[dict[str, Any]] = []
-            for idx, call in enumerate(raw["tool_calls"]):
-                if not isinstance(call, Mapping):
-                    continue
-                fn = call.get("function") if isinstance(call.get("function"), Mapping) else {}
-                name = str(fn.get("name") or "")
-                args = fn.get("arguments", {})
-                call_id = str(call.get("id") or f"call_{idx + 1}")
-                if wire_format == "openai_compat":
-                    wire_args = (
-                        args
-                        if isinstance(args, str)
-                        else json.dumps(args, ensure_ascii=False, sort_keys=True)
-                    )
-                    calls.append({
-                        "id": call_id,
-                        "type": "function",
-                        "function": {"name": name, "arguments": wire_args},
-                    })
-                else:
-                    if isinstance(args, str):
-                        try:
-                            wire_args_obj = json.loads(args) if args.strip() else {}
-                        except json.JSONDecodeError:
-                            wire_args_obj = {}
-                    else:
-                        wire_args_obj = args
-                    calls.append({
-                        "id": call_id,
-                        "function": {"name": name, "arguments": wire_args_obj},
-                    })
+            calls = _wire_tool_calls(raw["tool_calls"], wire_format=wire_format, replay_owner=replay_owner)
             if calls:
                 msg["tool_calls"] = calls
         prepared.append(msg)
@@ -282,6 +384,7 @@ class OpenAICompatClient:
         self._dotenv_path = dotenv_path
         self._transport = transport or _default_post_json
         self._sleep = sleep_fn
+        self._replay_owner = object()
 
     def _auth_headers(self) -> dict[str, str]:
         key = (
@@ -306,7 +409,9 @@ class OpenAICompatClient:
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "model": self.config.model,
-            "messages": _prepare_wire_messages(messages, wire_format="openai_compat"),
+            "messages": _prepare_wire_messages(
+                messages, wire_format="openai_compat", replay_owner=self._replay_owner
+            ),
             "temperature": self.config.temperature if temperature is None else float(temperature),
             "max_tokens": self.config.max_tokens if max_tokens is None else int(max_tokens),
             "stream": False,
@@ -344,6 +449,10 @@ class OpenAICompatClient:
             payload[key] = value
         return payload
 
+    def serialized_history_chars(self, messages: Sequence[Mapping[str, Any]]) -> int:
+        """Return the JSON character count of the history actually sent to this endpoint."""
+        return len(_wire_json(self._build_payload(messages)["messages"]))
+
     def chat(
         self,
         messages: Sequence[Mapping[str, Any]],
@@ -366,55 +475,16 @@ class OpenAICompatClient:
             think=think,
         )
 
-        last_err: ProviderError | None = None
-        for attempt in range(self.config.max_retries + 1):
-            timeout = _effective_timeout(self.config.timeout_sec, deadline_monotonic)
-            t0 = time.perf_counter()
-            try:
-                resp = self._transport(url, payload, headers, timeout)
-            except HttpTransportError as exc:
-                last_err = ProviderError(
-                    f"Cloud provider transport error ({self.config.base_url}): {exc}",
-                    retryable=True,
-                    provider_type="openai_compat",
-                )
-                if attempt < self.config.max_retries:
-                    delay = self.config.retry_backoff_sec * (2 ** attempt)
-                    _sleep_respecting_deadline(delay, deadline_monotonic, self._sleep)
-                    continue
-                raise last_err from exc
-            latency_ms = (time.perf_counter() - t0) * 1000.0
-            rate_headers = extract_rate_limit_headers(resp.headers)
-
-            if resp.status_code == 200:
-                try:
-                    body = json.loads(resp.text)
-                except json.JSONDecodeError as exc:
-                    raise ProviderError(
-                        f"Cloud provider returned invalid JSON (HTTP 200): {exc}",
-                        status_code=200,
-                        retryable=False,
-                        provider_type="openai_compat",
-                    ) from exc
-                return self._parse_success(body, latency_ms=latency_ms, rate_headers=rate_headers)
-
-            retryable = resp.status_code in _RETRYABLE_STATUS_CODES
-            snippet = resp.text[:400].replace("\n", " ")
-            last_err = ProviderError(
-                f"Cloud provider HTTP {resp.status_code} from {self.config.model}: {snippet}",
-                status_code=resp.status_code,
-                retryable=retryable,
-                provider_type="openai_compat",
-            )
-            if retryable and attempt < self.config.max_retries:
-                backoff = self.config.retry_backoff_sec * (2 ** attempt)
-                delay = _parse_retry_after(resp.headers, backoff, status_code=resp.status_code)
-                _sleep_respecting_deadline(delay, deadline_monotonic, self._sleep)
-                continue
-            raise last_err
-
-        assert last_err is not None
-        raise last_err
+        resp, latency_ms = _post_with_retries(
+            self.config, self._transport, self._sleep, url, payload, headers, deadline_monotonic
+        )
+        result = self._parse_success(
+            _decode_success(resp, "openai_compat"),
+            latency_ms=latency_ms,
+            rate_headers=extract_rate_limit_headers(resp.headers),
+        )
+        _remaining_budget(deadline_monotonic, "openai_compat", phase="while decoding provider response")
+        return result
 
     def _parse_success(
         self,
@@ -425,7 +495,7 @@ class OpenAICompatClient:
     ) -> ModelResponse:
         if body.get("error"):
             raise ProviderError(
-                f"Cloud provider returned error object: {str(body['error'])[:400]}",
+                "Cloud provider returned an error object (HTTP 200).",
                 status_code=200,
                 retryable=False,
                 provider_type="openai_compat",
@@ -457,7 +527,10 @@ class OpenAICompatClient:
             or ""
         )
         reasoning_chars = inline_think_chars + len(str(separate_reasoning))
-        tool_calls = normalize_tool_calls(msg.get("tool_calls"))
+        raw_calls = msg.get("tool_calls")
+        tool_calls = _normalize_tool_calls(raw_calls, replay_owner=self._replay_owner)
+        reported_model = _reported_string(body.get("model"))
+        reported_role = _reported_string(msg.get("role"))
 
         raw_usage = body.get("usage") if isinstance(body.get("usage"), Mapping) else {}
         completion_details = (
@@ -478,17 +551,20 @@ class OpenAICompatClient:
             cached_tokens=_coerce_int_opt(prompt_details.get("cached_tokens")),
         )
         return ModelResponse(
-            role=str(msg.get("role") or "assistant"),
+            role=reported_role or "assistant",
             content=clean_content,
             tool_calls=tool_calls,
             reasoning_chars=reasoning_chars,
-            finish_reason=str(choice.get("finish_reason") or ""),
+            finish_reason=_reported_string(choice.get("finish_reason")) or "",
             usage=usage,
             latency_ms=latency_ms,
-            model=str(body.get("model") or self.config.model),
+            model=reported_model or self.config.model,
             provider_type="openai_compat",
             raw_status=200,
             rate_limit_headers=rate_headers,
+            reported_model=reported_model,
+            reported_role=reported_role,
+            raw_tool_calls_valid=_raw_tool_calls_valid(raw_calls, "openai_compat"),
         )
 
 
@@ -507,7 +583,13 @@ class OllamaClient:
                 f"OllamaClient requires provider_type='ollama', got {config.provider_type!r}"
             )
         self.config = config
-        self._transport = transport or _default_post_json
+        if transport is not None:
+            self._transport = transport
+        elif _is_literal_loopback(config.base_url):
+            opener = build_opener(ProxyHandler({}), _RejectRedirects())
+            self._transport = partial(_default_post_json, open_url=opener.open)
+        else:
+            self._transport = _default_post_json
         self._sleep = sleep_fn
 
     def _build_payload(
@@ -546,6 +628,10 @@ class OllamaClient:
             payload[key] = value
         return payload
 
+    def serialized_history_chars(self, messages: Sequence[Mapping[str, Any]]) -> int:
+        """Return the JSON character count of the history actually sent to this endpoint."""
+        return len(_wire_json(self._build_payload(messages)["messages"]))
+
     def chat(
         self,
         messages: Sequence[Mapping[str, Any]],
@@ -568,64 +654,17 @@ class OllamaClient:
             think=think,
         )
 
-        last_err: ProviderError | None = None
-        for attempt in range(self.config.max_retries + 1):
-            timeout = _effective_timeout(self.config.timeout_sec, deadline_monotonic)
-            t0 = time.perf_counter()
-            try:
-                resp = self._transport(url, payload, headers, timeout)
-            except HttpTransportError as exc:
-                last_err = ProviderError(
-                    f"Local Ollama transport error ({self.config.base_url}): {exc}",
-                    retryable=True,
-                    provider_type="ollama",
-                )
-                if attempt < self.config.max_retries:
-                    _sleep_respecting_deadline(
-                        self.config.retry_backoff_sec * (attempt + 1),
-                        deadline_monotonic,
-                        self._sleep,
-                    )
-                    continue
-                raise last_err from exc
-            latency_ms = (time.perf_counter() - t0) * 1000.0
-
-            if resp.status_code == 200:
-                try:
-                    body = json.loads(resp.text)
-                except json.JSONDecodeError as exc:
-                    raise ProviderError(
-                        f"Ollama returned invalid JSON (HTTP 200): {exc}",
-                        status_code=200,
-                        retryable=False,
-                        provider_type="ollama",
-                    ) from exc
-                return self._parse_success(body, latency_ms=latency_ms)
-
-            retryable = resp.status_code in _RETRYABLE_STATUS_CODES
-            snippet = resp.text[:400].replace("\n", " ")
-            last_err = ProviderError(
-                f"Ollama HTTP {resp.status_code} for {self.config.model}: {snippet}",
-                status_code=resp.status_code,
-                retryable=retryable,
-                provider_type="ollama",
-            )
-            if retryable and attempt < self.config.max_retries:
-                _sleep_respecting_deadline(
-                    self.config.retry_backoff_sec * (attempt + 1),
-                    deadline_monotonic,
-                    self._sleep,
-                )
-                continue
-            raise last_err
-
-        assert last_err is not None
-        raise last_err
+        resp, latency_ms = _post_with_retries(
+            self.config, self._transport, self._sleep, url, payload, headers, deadline_monotonic
+        )
+        result = self._parse_success(_decode_success(resp, "ollama"), latency_ms=latency_ms)
+        _remaining_budget(deadline_monotonic, "ollama", phase="while decoding provider response")
+        return result
 
     def _parse_success(self, body: Mapping[str, Any], *, latency_ms: float) -> ModelResponse:
         if body.get("error"):
             raise ProviderError(
-                f"Ollama returned error: {str(body['error'])[:400]}",
+                "Ollama returned an error object (HTTP 200).",
                 status_code=200,
                 retryable=False,
                 provider_type="ollama",
@@ -642,7 +681,15 @@ class OllamaClient:
         clean_content, inline_think_chars = strip_think_blocks(content_str)
         separate_thinking = msg.get("thinking") or msg.get("reasoning") or ""
         reasoning_chars = inline_think_chars + len(str(separate_thinking))
-        tool_calls = normalize_tool_calls(msg.get("tool_calls"))
+        raw_calls = msg.get("tool_calls")
+        tool_calls = normalize_tool_calls(raw_calls)
+        reported_model = _reported_string(body.get("model"))
+        reported_role = _reported_string(msg.get("role"))
+        done = body.get("done")
+        finish_reason = (
+            "incomplete" if done is False else
+            _reported_string(body.get("done_reason")) or ("stop" if done is True else "")
+        )
 
         prompt_tokens = _coerce_int_opt(body.get("prompt_eval_count"))
         completion_tokens = _coerce_int_opt(body.get("eval_count"))
@@ -652,21 +699,24 @@ class OllamaClient:
             else None
         )
         return ModelResponse(
-            role=str(msg.get("role") or "assistant"),
+            role=reported_role or "assistant",
             content=clean_content,
             tool_calls=tool_calls,
             reasoning_chars=reasoning_chars,
-            finish_reason=str(body.get("done_reason") or ("stop" if body.get("done") else "")),
+            finish_reason=finish_reason,
             usage=TokenUsage(
                 prompt_tokens=prompt_tokens,
                 completion_tokens=completion_tokens,
                 total_tokens=total_tokens,
             ),
             latency_ms=latency_ms,
-            model=str(body.get("model") or self.config.model),
+            model=reported_model or self.config.model,
             provider_type="ollama",
             raw_status=200,
             rate_limit_headers={},
+            reported_model=reported_model,
+            reported_role=reported_role,
+            raw_tool_calls_valid=_raw_tool_calls_valid(raw_calls, "ollama"),
         )
 
 

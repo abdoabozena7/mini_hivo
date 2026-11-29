@@ -1,0 +1,49 @@
+{
+  "meta": {
+    "scope": "local functional cases; no public benchmark score",
+    "base": "6122da6d9f2a781175e866a8d165beea30f90a16",
+    "frontier_development_agents": 13,
+    "cloud_solver_requests": 0
+  },
+  "summary": {
+    "offline_windows_total": 276,
+    "offline_windows_skipped": 4,
+    "offline_linux_total": 265,
+    "offline_linux_skipped": 5,
+    "counter_browser_checks_passed": 6,
+    "counter_browser_checks_required": 6,
+    "breakout_full_fixture_best": 1,
+    "breakout_full_fixture_required": 10,
+    "paired_local_attempts": 9,
+    "four_gib_hardware_measured": false
+  },
+  "cases": [
+    {"id": "browser-controls-01", "status": "quarantined", "reason": "image_oracle_directory_mode"},
+    {"id": "browser-controls-02", "status": "verified", "reference_passed": true, "negative_controls_rejected": 3},
+    {"id": "browser-01", "status": "failed", "reason": "leaf_check_failed", "verified_leaves": 0},
+    {
+      "id": "browser-02-projected",
+      "status": "verified",
+      "browser_checks_passed": 6,
+      "verified_leaves": 3,
+      "worker_turns_per_leaf": [1, 1, 1],
+      "artifacts": {
+        "index.html": "299f5a34c62228d2db637e4f81c59762b4fa3a60048594b753da4a5ee1a3ebbc",
+        "styles.css": "3efc1546cadf07b156fffe09c40b7220f7729e1a9735398c3b83365d9c81936a",
+        "app.js": "fbb7e2573b965d0c6dff4ce775735386e2380f6af922968b77e0cc2a96f35672"
+      }
+    },
+    {"id": "multi-01", "status": "failed", "reason": "leaf_check_failed", "verified_leaves": 0},
+    {"id": "multi-02", "status": "failed", "reason": "leaf_check_failed", "verified_leaves": 0},
+    {"id": "multi-03", "status": "failed", "reason": "leaf_check_failed", "verified_leaves": 0},
+    {"id": "multi-04-projected", "status": "failed", "reason": "leaf_check_failed", "verified_leaves": 0},
+    {"id": "multi-05-original-2b", "status": "failed", "reason": "leaf_check_failed", "verified_leaves": 0},
+    {"id": "breakout-original-2b", "status": "partial", "baseline_checks_passed": 0, "checks_passed": 1, "checks_total": 10},
+    {"id": "breakout-adaptive-2b", "status": "partial", "baseline_checks_passed": 0, "checks_passed": 1, "checks_total": 10},
+    {"id": "breakout-body-2b", "status": "partial", "baseline_checks_passed": 0, "checks_passed": 1, "checks_total": 10},
+    {"id": "cohort-01", "status": "measured", "attempts": 9, "native_passed": 0, "structured_passed": 2, "auto_passed": 2, "tasks_per_arm": 3},
+    {"id": "canary-original-2b", "status": "verified", "default_eval_tokens": 32, "think_false_eval_tokens": 6},
+    {"id": "dependent-native-original-2b", "status": "failed", "reason": "OUTPUT_MISMATCH"},
+    {"id": "residency-original-2b", "status": "verified", "host_vram_mib": 6144, "gpu_residency_pct": 100, "bytes_at_4096": 1626865662, "bytes_at_8192": 1744327146}
+  ]
+}

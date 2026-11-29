@@ -24,6 +24,8 @@
 ## 2. Current Working Point (`2026-11-27`)
 
 - **Offline Gate (`python scripts/check.py`):** All active v2 offline test suites (`hivo/tools/`, `hivo/providers/`, `hivo/hybrid/`, `hivo/benchmarks/`, and worklog/check gates) run deterministically with zero LLM calls and mirror `.github/workflows/ci.yml`.
+- **Direct local v2 CLI:** [`scripts/run_local_hivo.py`](../scripts/run_local_hivo.py) handles one caller-authorized file with a single Ollama model and no cloud planner. [The November 29 local worklog](worklogs/abozena/2026-11-29_local-harness-audit/REPORT.md) records a fresh, untouched CSV CLI that passed 9/9 independent checks. This is measured single-file behavior, not a broad release score.
+- **Host-declared local plans:** [`run_local_plan`](../hivo/hybrid/local_plan.py) verifies each declared dependency before moving on. The [hard-case follow-up](worklogs/abozena/2026-11-29_harness-hard-cases/REPORT.md) records a three-file local UI that passed 6/6 independent Chromium checks, and retains the failed Python and partial Breakout results.
 - **Stage 0 Benchmarking Gate:** Completed and verified (`7/7` adversarial offline self-tests in `tests/test_benchmark_stage0.py`, live zero-LLM host preflight CLI `python -m hivo.benchmarks.preflight`, and sealed `.git` stripping / `--network none` / pre-solve `INVALID_BASELINE` quarantine / anti-tamper / trace cheat-scanning wired into `scripts/run_swebench_hybrid.py`). See [`worklogs/kareem/2026-11-27_stage0-benchmark-harness-and-preflight/REPORT.md`](worklogs/kareem/2026-11-27_stage0-benchmark-harness-and-preflight/REPORT.md).
 - **Live Cloud + Local Baseline Anchor:**
   - Verified live on `GTX 1650` (`4 GB` VRAM) with local Ollama `qwen3.5:2b-q4_K_M` (`100%` GPU resident at `1.60 GB`, `num_ctx=4096`, `think=False`) paired with Groq cloud orchestrators (`qwen/qwen3.8-27b`, `openai/gpt-oss-120b`).
@@ -36,7 +38,7 @@
 | Priority | Milestone | Acceptance Evidence Needed |
 | :--- | :--- | :--- |
 | **Next** | **Computed `unified_diff` in `dispatch_worker`** (`hivo/hybrid/runner.py`) | Return compact pre/post `unified_diff` directly inside worker results (`dev_rules/orchestration_rules.md §6.2 [TARGET]`) with offline regression tests catching silent worker edit defects immediately. |
-| **Next** | **User-facing v2 prompt CLI** | Provide a clean v2 CLI entrypoint (`HybridAgentRunner`) for running arbitrary local prompts/workspaces without writing boilerplate Python or touching retired `mini.py`. |
+| **Next** | **Multi-file local coverage** | Extend the verified host-declared browser case to more task families. Do not equate typed dependencies with a demonstrated autonomous planner or a universal small-model solve rate. |
 | **Stage 1** | **Higher-quota provider + Sealed Stage 1 Benchmarks** | Configure higher-quota cloud endpoint (`NVIDIA_API_KEY` or OpenRouter), install `harbor`, build Stage 1 `Terminal-Bench 4.1` adapter, and run sealed `SWE-bench` calibration + 3-arm Scaffold-Lift control (`Minimal` vs. `Orch-Only` vs. `Hybrid`). |
 | **Upcoming** | **Contract-Complete Multi-File Decomposition ($\kappa \ge 0.90$) & DCVG** | Wire 5-dimension leaf contracts, `< ~60`-line greenfield atomic rewrite, and declarative per-leaf verification oracles into `hivo/hybrid/` (`dev_rules/orchestration_rules.md §3, §6`). |
 | **Stage 3–4** | **Repeatability (`pass^k`), Anti-Cheat (`CHEATBENCH`) & Private Gold Gate** | Multi-trial runner (`n=5`), Stage 4A integrity battery, Stage 4B `SWE Atlas` mutation checks, and Stage 4D internal Private Gold regression suite. |

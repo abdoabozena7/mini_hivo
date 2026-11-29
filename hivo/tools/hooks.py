@@ -73,7 +73,7 @@ def run_post_edit_sensors(
     """Run built-in syntax checks, configured external linters, and post_edit hooks."""
     diagnostics: list[str] = []
 
-    syntax_err = check_syntax(rel_posix, content)
+    syntax_err = check_syntax(rel_posix, content, workspace_root=ctx.workspace_root)
     if syntax_err:
         diagnostics.append(syntax_err)
 

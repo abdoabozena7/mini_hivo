@@ -79,7 +79,9 @@ class CheckRunnerTests(unittest.TestCase):
         self.assertGreaterEqual(len(tools_only), 8)
 
         bench_only = _MOD.discover_v2_test_modules(repo_root, benchmarks=True)
-        self.assertEqual(bench_only, ["tests.test_benchmark_stage0"])
+        self.assertIn("tests.test_benchmark_stage0", bench_only)
+        self.assertIn("tests.test_benchmark_runner_boundaries", bench_only)
+        self.assertTrue(all(module.startswith("tests.test_benchmark_") for module in bench_only))
 
 
 if __name__ == "__main__":

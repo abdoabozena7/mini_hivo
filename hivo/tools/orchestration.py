@@ -125,8 +125,8 @@ def _handle_update_plan(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any
 
 
 def _handle_dispatch_worker(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
-    task = args["task"].strip()
-    if not task:
+    task = args["task"]
+    if not task.strip():
         return err_result(
             "Worker task description cannot be empty.",
             error_code=ERR_TOOL_SCHEMA,
@@ -137,7 +137,7 @@ def _handle_dispatch_worker(args: dict[str, Any], ctx: ToolContext) -> dict[str,
     seen_targets: set[str] = set()
     for raw_target in args["target_files"]:
         _, rel_posix, path_err = resolve_workspace_path(
-            raw_target,
+            raw_target.replace("\\", "/"),
             ctx,
             check_allowed=False,
             allow_root=False,
@@ -180,6 +180,18 @@ def _handle_dispatch_worker(args: dict[str, Any], ctx: ToolContext) -> dict[str,
         "unified_diff": str(raw_result.get("unified_diff", "")),
         "error": raw_result.get("error"),
     }
+    for key, expected_type in (
+        ("error_code", str),
+        ("termination_reason", str),
+        ("rolled_back", bool),
+        ("diff_truncated", bool),
+    ):
+        value = raw_result.get(key)
+        if isinstance(value, expected_type):
+            normalized_result[key] = value
+    diff_original_chars = raw_result.get("diff_original_chars")
+    if type(diff_original_chars) is int and diff_original_chars >= 0:
+        normalized_result["diff_original_chars"] = diff_original_chars
     return ok_result(normalized_result)
 
 

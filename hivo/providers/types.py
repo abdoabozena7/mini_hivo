@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import json
 import os
-from typing import Any, Literal, Mapping
+from typing import Any, Iterable, Literal, Mapping, Sequence
 
 ProviderType = Literal["openai_compat", "ollama"]
 StructuredMode = Literal["json_schema", "json_object", "prompt"]
@@ -24,11 +24,13 @@ class ProviderError(RuntimeError):
         status_code: int | None = None,
         retryable: bool = False,
         provider_type: str = "",
+        deadline_exceeded: bool = False,
     ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.retryable = bool(retryable)
         self.provider_type = provider_type
+        self.deadline_exceeded = deadline_exceeded
 
 
 class ProviderConfigError(ProviderError):
@@ -177,9 +179,70 @@ class EndpointConfig:
         )
 
 
+class _GeminiReplayToolCall(dict[str, Any]):
+    """Keep the opaque signature out of tool execution, repr and serialized history."""
+
+    __slots__ = ("_owner", "_thought_signature")
+
+    def __init__(
+        self,
+        call: Mapping[str, Any] | Iterable[tuple[str, Any]],
+        owner: object | None = None,
+        thought_signature: str | None = None,
+    ) -> None:
+        super().__init__(call)
+        self._owner = owner
+        self._thought_signature = thought_signature
+
+    def __reduce__(self):
+        return dict, (dict(self),)
+
+    def for_replay(self, call: dict[str, Any], owner: object | None) -> dict[str, Any]:
+        if self._owner is None or self._thought_signature is None:
+            return call
+        if owner is None:
+            return _GeminiReplayToolCall(call, self._owner, self._thought_signature)
+        if owner is self._owner:
+            call["extra_content"] = {"google": {"thought_signature": self._thought_signature}}
+        return call
+
+
+def _wire_tool_calls(
+    calls: Sequence[Mapping[str, Any]],
+    *,
+    wire_format: ProviderType,
+    replay_owner: object | None = None,
+) -> list[dict[str, Any]]:
+    serialized: list[dict[str, Any]] = []
+    for idx, call in enumerate(calls):
+        if not isinstance(call, Mapping):
+            continue
+        fn = call.get("function") if isinstance(call.get("function"), Mapping) else {}
+        name = str(fn.get("name") or "")
+        args = fn.get("arguments", {})
+        if wire_format == "openai_compat":
+            wire_args = args if isinstance(args, str) else json.dumps(args, ensure_ascii=False, sort_keys=True)
+            wire_call = {
+                "id": str(call.get("id") or f"call_{idx + 1}"),
+                "type": "function",
+                "function": {"name": name, "arguments": wire_args},
+            }
+            if isinstance(call, _GeminiReplayToolCall):
+                wire_call = call.for_replay(wire_call, replay_owner)
+        else:
+            if isinstance(args, str):
+                try:
+                    args = json.loads(args) if args.strip() else {}
+                except json.JSONDecodeError:
+                    args = {}
+            wire_call = {"function": {"name": name, "arguments": args}}
+        serialized.append(wire_call)
+    return serialized
+
+
 @dataclass(frozen=True)
 class ModelResponse:
-    """Canonical normalized assistant response across cloud OpenAI-compat and local Ollama."""
+    """Canonical response; reported identity and native shape are not inferred."""
 
     role: str = "assistant"
     content: str = ""
@@ -192,44 +255,30 @@ class ModelResponse:
     provider_type: str = ""
     raw_status: int = 200
     rate_limit_headers: dict[str, str] = field(default_factory=dict)
+    reported_model: str | None = None
+    reported_role: str | None = None
+    raw_tool_calls_valid: bool | None = None
 
     def has_tool_calls(self) -> bool:
         return bool(self.tool_calls)
 
+    @property
+    def effective_finish_reason(self) -> str:
+        """Normalize termination, never masking truncation or filtering with tool calls."""
+        reason = self.finish_reason.strip().lower()
+        if reason in {"max_tokens", "max_output_tokens", "max_completion_tokens"}:
+            return "length"
+        if reason == "safety":
+            return "content_filter"
+        if reason == "function_call" or (reason in {"", "stop"} and self.tool_calls):
+            return "tool_calls"
+        return reason
+
     def to_assistant_message(self, *, wire_format: ProviderType = "openai_compat") -> dict[str, Any]:
-        """Serialize this response cleanly back into chat history without leaking thinking text."""
+        """Build in-memory chat history without placing thinking or signatures in message fields."""
         msg: dict[str, Any] = {"role": self.role or "assistant", "content": self.content}
         if self.tool_calls:
-            serialized_calls: list[dict[str, Any]] = []
-            for idx, call in enumerate(self.tool_calls):
-                fn = call.get("function") if isinstance(call.get("function"), Mapping) else {}
-                name = str(fn.get("name") or "")
-                args = fn.get("arguments", {})
-                call_id = str(call.get("id") or f"call_{idx + 1}")
-                if wire_format == "openai_compat":
-                    wire_args = (
-                        args
-                        if isinstance(args, str)
-                        else json.dumps(args, ensure_ascii=False, sort_keys=True)
-                    )
-                    serialized_calls.append({
-                        "id": call_id,
-                        "type": "function",
-                        "function": {"name": name, "arguments": wire_args},
-                    })
-                else:
-                    if isinstance(args, str):
-                        try:
-                            wire_args_obj = json.loads(args) if args.strip() else {}
-                        except json.JSONDecodeError:
-                            wire_args_obj = {}
-                    else:
-                        wire_args_obj = args
-                    serialized_calls.append({
-                        "id": call_id,
-                        "function": {"name": name, "arguments": wire_args_obj},
-                    })
-            msg["tool_calls"] = serialized_calls
+            msg["tool_calls"] = _wire_tool_calls(self.tool_calls, wire_format=wire_format)
         return msg
 
 
@@ -249,6 +298,9 @@ def groq_orchestrator(
     structured_mode: StructuredMode = "json_object",
 ) -> EndpointConfig:
     """Preset for Groq OpenAI-compatible cloud orchestrator."""
+    gpt_oss = model.strip() in {"openai/gpt-oss-20b", "openai/gpt-oss-120b"}
+    if gpt_oss and think and reasoning_effort and reasoning_effort not in {"low", "medium", "high"}:
+        raise ProviderConfigError("Groq GPT-OSS reasoning_effort must be low, medium, or high.")
     return EndpointConfig(
         provider_type="openai_compat",
         base_url="https://api.groq.com/openai/v1",
@@ -256,7 +308,7 @@ def groq_orchestrator(
         api_key_env=api_key_env,
         think=think,
         reasoning_effort=reasoning_effort if think else None,
-        reasoning_format="parsed" if think else None,
+        reasoning_format="parsed" if think and not gpt_oss else None,
         max_tokens=max_tokens,
         temperature=temperature,
         structured_mode=structured_mode,

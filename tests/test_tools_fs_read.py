@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 import re
+import shutil
+import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from hivo.tools import ToolContext, execute_tool, line_hash
 from hivo.tools.fs_read import _search_python
@@ -239,6 +243,57 @@ class TestToolsFsRead(unittest.TestCase):
             r_hidden = execute_tool("search_code", {"query": "FIND_ME"}, full_ctx)
             found_paths = {m["path"] for m in r_hidden["data"]["matches"]}
             self.assertEqual(found_paths, {"src/ctx_demo.py", ".env.example"})
+
+    def test_search_code_backend_parity_filters_ignores_before_cap(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            (ws / ".gitignore").write_text(
+                "skip.py\nignored/\n!ignored/keep.py\n", encoding="utf-8"
+            )
+            hit_paths = [
+                "skip.py",
+                "ignored/keep.py",
+                "src/node_modules/dependency.py",
+                "src/main.py",
+                "src-extra.py",
+            ]
+            line = "needle" + "x" * 180 + "\n"
+            for path in hit_paths:
+                file = ws / path
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_text(line, encoding="utf-8")
+
+            args = {"query": "needle", "file_glob": "*.py"}
+            # Report both excluded paths and eligible hits out of workspace-relative order.
+            stdout = "\n".join(
+                json.dumps({
+                    "type": "match",
+                    "data": {"path": {"text": path}, "line_number": 1, "lines": {"text": line}},
+                })
+                for path in hit_paths
+            )
+            for caps in ({"max_search_matches": 1}, {"max_output_chars": 256}):
+                with self.subTest(caps=caps):
+                    ctx = ToolContext(workspace_root=ws, **caps)
+                    with patch("hivo.tools.fs_read.shutil.which", return_value=None):
+                        expected = execute_tool("search_code", args, ctx)
+                    self.assertTrue(expected["ok"])
+                    self.assertTrue(expected["truncated"])
+                    self.assertEqual(expected["data"]["total_matches"], 2)
+                    self.assertEqual([m["path"] for m in expected["data"]["matches"]], ["src-extra.py"])
+
+                    with patch("hivo.tools.fs_read._search_python", side_effect=AssertionError("Unexpected fallback")):
+                        with (
+                            patch("hivo.tools.fs_read.shutil.which", return_value="rg"),
+                            patch(
+                                "hivo.tools.fs_read.subprocess.run",
+                                return_value=subprocess.CompletedProcess([], 0, stdout=stdout),
+                            ) as run,
+                        ):
+                            self.assertEqual(execute_tool("search_code", args, ctx), expected)
+                            run.assert_called_once()
+                        if shutil.which("rg"):
+                            self.assertEqual(execute_tool("search_code", args, ctx), expected)
 
 
 if __name__ == "__main__":

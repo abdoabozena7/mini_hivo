@@ -1,4 +1,8 @@
-"""Structural code intelligence tool unit: ``code_intel``."""
+"""Structural code intelligence tool unit: ``code_intel``.
+
+Reference ``match_kind`` describes AST evidence or a lexical candidate, not
+name or type resolution. For candidates, ``is_definition`` is only a shape hint.
+"""
 
 from __future__ import annotations
 
@@ -22,9 +26,9 @@ from .base import (
 )
 from .fs_read import _iter_searchable_files
 
+_PYTHON_SUFFIXES = frozenset({".py", ".pyi"})
 _CODE_SUFFIXES: frozenset[str] = frozenset({
-    ".py",
-    ".pyi",
+    *_PYTHON_SUFFIXES,
     ".js",
     ".jsx",
     ".mjs",
@@ -71,12 +75,14 @@ def _format_py_args(fn_node: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
     return joined[:77] + "..." if len(joined) > 80 else joined
 
 
-def _extract_python_symbols(lines: list[str], source: str) -> list[dict[str, Any]]:
+def _parse_python(source: str) -> ast.Module | None:
     try:
-        tree = ast.parse(source)
+        return ast.parse(source)
     except SyntaxError:
-        return _extract_regex_symbols(lines)
+        return None
 
+
+def _extract_python_symbols(lines: list[str], tree: ast.Module) -> list[dict[str, Any]]:
     symbols: list[dict[str, Any]] = []
     for node in tree.body:
         if isinstance(node, ast.ClassDef):
@@ -254,19 +260,35 @@ def _extract_regex_symbols(lines: list[str]) -> list[dict[str, Any]]:
     return symbols
 
 
+def _extract_symbols(lines: list[str], source: str, suffix: str) -> list[dict[str, Any]]:
+    tree = _parse_python(source) if suffix in _PYTHON_SUFFIXES else None
+    return _extract_python_symbols(lines, tree) if tree is not None else _extract_regex_symbols(lines)
+
+
 def _extract_symbols_for_file(file_path: Path, rel_posix: str) -> tuple[list[dict[str, Any]], int] | None:
-    if file_path.suffix.casefold() not in _CODE_SUFFIXES:
+    suffix = file_path.suffix.casefold()
+    if suffix not in _CODE_SUFFIXES:
         return None
     info, err = read_text_safe(file_path, rel_posix)
     if err is not None or info is None:
         return None
     lines: list[str] = info["lines"]
-    source: str = info["text"]
-    if file_path.suffix.casefold() in {".py", ".pyi"}:
-        syms = _extract_python_symbols(lines, source)
-    else:
-        syms = _extract_regex_symbols(lines)
-    return syms, len(lines)
+    return _extract_symbols(lines, info["text"], suffix), len(lines)
+
+
+def _qualified_python_uses(tree: ast.Module, owner: str, member: str) -> dict[int, str]:
+    """Classify syntactic Class.method and Class().method loads, not resolved bindings."""
+    uses: dict[int, str] = {}
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Attribute) or node.attr != member or not isinstance(node.ctx, ast.Load):
+            continue
+        receiver = node.value.func if isinstance(node.value, ast.Call) else node.value
+        line = node.end_lineno or node.lineno
+        if isinstance(receiver, ast.Name) and receiver.id == owner:
+            uses[line] = "ast_reference"
+        elif isinstance(receiver, ast.Attribute) and receiver.attr == owner:
+            uses.setdefault(line, "lexical_candidate")
+    return uses
 
 
 def _handle_code_intel(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
@@ -305,10 +327,7 @@ def _handle_code_intel(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]
         if read_err is not None or info is None:
             return read_err  # type: ignore[return-value]
         lines = info["lines"]
-        if resolved.suffix.casefold() in {".py", ".pyi"}:
-            syms = _extract_python_symbols(lines, info["text"])
-        else:
-            syms = _extract_regex_symbols(lines)
+        syms = _extract_symbols(lines, info["text"], resolved.suffix.casefold())
         return ok_result({
             "action": "outline",
             "path": rel_posix,
@@ -421,6 +440,8 @@ def _handle_code_intel(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]
 
     # find_references
     ref_re = re.compile(rf"\b{re.escape(symbol)}\b")
+    owner, _, member = symbol.partition(".")
+    qualified = owner.isidentifier() and member.isidentifier()
     cap = max(1, ctx.max_search_matches)
     matches: list[dict[str, Any]] = []
     total_matches = 0
@@ -430,34 +451,42 @@ def _handle_code_intel(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]
         info, read_err = read_text_safe(fp, rp)
         if read_err is not None or info is None:
             continue
-        lines = info["lines"]
-        if fp.suffix.casefold() in {".py", ".pyi"}:
-            syms = _extract_python_symbols(lines, info["text"])
-        else:
-            syms = _extract_regex_symbols(lines)
+        lines: list[str] = info["lines"]
+        tree = _parse_python(info["text"]) if fp.suffix.casefold() in _PYTHON_SUFFIXES else None
+        syms = _extract_python_symbols(lines, tree) if tree is not None else _extract_regex_symbols(lines)
         def_lines = {
             s["start_line"] for s in syms
             if s["name"] == symbol or s["name"].split(".")[-1] == symbol
         }
-        for idx, line in enumerate(lines, start=1):
-            if ref_re.search(line):
-                total_matches += 1
-                if len(matches) < cap:
-                    clipped = line.strip()
-                    if len(clipped) > 200:
-                        clipped = clipped[:197] + "..."
-                    matches.append({
-                        "path": rp,
-                        "line": idx,
-                        "anchor": f"{idx}:{line_hash(line)}",
-                        "is_definition": idx in def_lines,
-                        "text": clipped,
-                    })
-                else:
-                    truncated = True
+        if tree is not None and qualified:
+            hits = _qualified_python_uses(tree, owner, member)
+            hits.update((idx, "ast_definition") for idx in def_lines)
+            found = iter(sorted(hits.items()))
+        else:
+            found = (
+                (idx, "ast_definition" if tree is not None and idx in def_lines else "lexical_candidate")
+                for idx, line in enumerate(lines, start=1)
+                if ref_re.search(line)
+            )
+        for idx, kind in found:
+            total_matches += 1
+            if len(matches) >= cap:
+                truncated = True
+                continue
+            clipped = lines[idx - 1].strip()
+            if len(clipped) > 200:
+                clipped = clipped[:197] + "..."
+            matches.append({
+                "path": rp,
+                "line": idx,
+                "anchor": _make_anchor(lines, idx),
+                "is_definition": idx in def_lines,
+                "match_kind": kind,
+                "text": clipped,
+            })
 
     hint = (
-        f"Showing {len(matches)} of {total_matches} references. Narrow 'path' to focus on one module."
+        f"Showing {len(matches)} of {total_matches} matches. Narrow 'path' to focus on one module."
         if truncated else None
     )
     return ok_result(

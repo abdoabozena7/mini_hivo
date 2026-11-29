@@ -1,0 +1,50 @@
+{
+  "date": "2026-11-29",
+  "author": "abozena",
+  "type": "experiment",
+  "subsystem": "v2 local workflow and sealed acceptance",
+  "branch": "fix/v2-local-harness-audit",
+  "base_commit": "6122da6d9f2a781175e866a8d165beea30f90a16",
+  "tested_revision": "6122da6 plus uncommitted changes",
+  "source_sha256": {
+    "final_active_runtime": "c4f90b494ce6095e936627499f226a7712c902735a6fffd4fbe5774d892645a9",
+    "runtime_for_live_counter_and_first_breakout_run": "0d533b8c686cd285423d0d27d6775ab043df8e8fa17704fc93cbad0eb0ab8b35",
+    "experiment_driver": "f30958ac88828c0ccd322d2d77acd15b41ee61d607ca0eea4b360768ac2ed668",
+    "breakout_contract_bundle": "e8630cc75661592b7b8a4c21cd053026ff0209c90602e1135f3a14e455203c2e",
+    "trusted_counter_oracle": "27319062d1a18f64ef755666a449d50966aa02ebf25a3e970b8dba7c324e89ea"
+  },
+  "environment": {
+    "os": "Windows with a Linux Docker verifier",
+    "python": "3.13.7 Windows, 3.12.3 Linux",
+    "gpu_total_mib": 6144,
+    "ollama": "0.40.16",
+    "docker": "29.2.1",
+    "browser": "Chromium 151.0.7922.34; Playwright Core 1.62.0",
+    "browser_base_digest": "sha256:02bbb2155cd7109e3e9c741941097ed1608cf8b6fa44ee2595896da2bdc1f471",
+    "sealed_browser_image": "sha256:c67cd759d015ff46d1e18dc48463eb1f923e674e34c707aaf1101f0e877d96ab",
+    "python_node_grader_image": "sha256:d66e41ab79751eb5471a3adea9abb577cae45612ab0377c73a07a44ed580157a",
+    "linux_ripgrep_regression_image": "sha256:e59f8249d0f96455f3e72200d8085e963242113b1d8e84ddb98e33c8c89d081d"
+  },
+  "models": {
+    "orchestrator": "none during live runs; host-declared leaf contracts",
+    "worker_3b": {
+      "tag": "qwen2.5-coder:3b",
+      "digest": "f72c60cabf6237b07f6e632b2c48d533cef25eda2efbd34bed21c5e9c01e6225",
+      "context": 4096,
+      "quant": "Q4_K_M"
+    },
+    "worker_2b": {
+      "tag": "qwen3.5:2b-q4_K_M",
+      "digest": "1e2d21a4f03ab9e4a9c1976a4b7e88f21de61d65f2c5485d8fde8942be73f1e7",
+      "context_used_for_inference": 4096,
+      "quant": "Q4_K_M"
+    }
+  },
+  "reproduction_commands": [
+    "python -B scripts/check.py",
+    "python -B scripts/check.py --tools --orchestration --benchmarks",
+    "python -B -m hivo.benchmarks.preflight --provider local --worker-model qwen3.5:2b-q4_K_M --worker-context 4096",
+    "python -B scripts/probe_hybrid_models.py --local-only --worker-model qwen3.5:2b-q4_K_M --worker-ctx 4096",
+    "python -B scripts/run_swebench_hybrid.py --check-manifest frozen.json --dataset-file cached-export.json"
+  ]
+}

@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
-import difflib
+from copy import deepcopy
+from dataclasses import dataclass, replace
+import json
+from os import stat_result
 from pathlib import Path
+import re
+import stat
 import time
-from typing import Any, Callable, Mapping
+from typing import TYPE_CHECKING, Any, Callable, Literal, Mapping
 
 from hivo.providers import (
     EndpointConfig,
@@ -17,23 +21,34 @@ from hivo.providers import (
     create_client,
 )
 from hivo.tools import (
+    ALL_TOOLS,
+    ERR_INVALID_TARGET,
+    ERR_TOOL_SCHEMA,
     HookRegistry,
+    ParsedToolCall,
     PlanState,
     ToolBinding,
     ToolContext,
     ToolProfile,
     ToolSpec,
     create_tool_binding,
+    err_result,
+    format_tool_observation,
 )
-from hivo.tools.base import atomic_write_bytes, resolve_workspace_path
+from hivo.tools.base import atomic_write_bytes, resolve_workspace_path, validate_and_prepare_args
 
+from .delta import WorkerDelta, compute_worker_delta
 from .prompts import (
     build_orchestrator_system_prompt,
     build_worker_system_prompt,
     format_worker_task_prompt,
 )
 
+if TYPE_CHECKING:
+    from .dispatch_policy import DispatchPolicy
+
 EventCallback = Callable[[str, dict[str, Any]], None]
+VerificationStatus = Literal["not_checked", "passed", "failed"]
 
 _MUTATING_WORKER_TOOLS = frozenset({
     "edit_file",
@@ -70,11 +85,13 @@ class HybridRunConfig:
     max_elapsed_sec: float = 300.0
     auto_checkpoint_worker: bool = True
     dotenv_path: str | None = None
+    dispatch_policy: DispatchPolicy | None = None
+    action_auditor: Callable[..., dict[str, Any]] | None = None
 
 
 @dataclass(frozen=True)
 class WorkerRunReport:
-    """Summary of one bounded local worker invocation."""
+    """Summary of one bounded local worker invocation, including cancellation or rollback failure."""
 
     dispatch_index: int
     task: str
@@ -90,11 +107,20 @@ class WorkerRunReport:
     latency_ms: float
     model: str
     unified_diff: str = ""
+    diff_truncated: bool = False
+    diff_original_chars: int = 0
+    termination_reason: str = "unknown"
+    error_code: str | None = None
+    rollback_error: str | None = None
 
 
 @dataclass(frozen=True)
 class HybridRunResult:
-    """Structured outcome and telemetry for one hybrid orchestrator+worker run."""
+    """Run outcome; ``completed`` denotes model closure, not acceptance.
+
+    ``modified_files`` is the union of paths from physical per-dispatch deltas.
+    Only the caller's independent candidate checker sets ``verification_status``.
+    """
 
     status: str
     final_response: str
@@ -112,6 +138,68 @@ class HybridRunResult:
     elapsed_ms: float
     error: str | None = None
     trace: tuple[dict[str, Any], ...] = ()
+    termination_reason: str = "unknown"
+    error_code: str | None = None
+    verification_status: VerificationStatus = "not_checked"
+    verification_error: str | None = None
+    pending_clarification: dict[str, Any] | None = None
+
+
+class _TerminalFailure(RuntimeError):
+    def __init__(
+        self, reason: str, message: str, *, status: str = "failed", error_code: str | None = None
+    ) -> None:
+        super().__init__(message)
+        self.status = status
+        self.reason = reason
+        self.error_code = error_code or reason.upper()
+
+
+def _cancelled() -> _TerminalFailure:
+    return _TerminalFailure("cancelled", "Run cancelled by user.", status="cancelled")
+
+
+def _require_time(deadline: float | None) -> None:
+    if deadline is not None and time.monotonic() >= deadline:
+        raise _TerminalFailure(
+            "budget_exceeded", "Run deadline exceeded.", status="budget_exceeded", error_code="DEADLINE_EXCEEDED"
+        )
+
+
+def _observation_name(message: Mapping[str, Any]) -> str | None:
+    if message.get("role") == "tool":
+        return str(message.get("name") or "tool")
+    if message.get("role") == "user":
+        content = str(message.get("content") or "")
+        prefix = '<tool_observation tool="'
+        if content.startswith(prefix):
+            return content[len(prefix):].split('"', 1)[0]
+    return None
+
+
+def _shorten_observation(name: str, content: str, preview_chars: int) -> str:
+    first, separator, body = content.partition("\n")
+    if first.startswith("<tool_observation ") and separator:
+        body = body.rpartition("\n")[0]
+    else:
+        body = content
+    marker = f"... [output compacted from {len(content)} chars] ..."
+    half = preview_chars // 2
+    preview = body[:half] + marker + (body[-half:] if half else "")
+    try:
+        envelope = json.loads(body)
+    except ValueError:
+        envelope = {}
+    if not isinstance(envelope, dict):
+        envelope = {}
+    return format_tool_observation(name, {
+        "ok": envelope.get("ok"),
+        "error": envelope.get("error"),
+        "error_code": envelope.get("error_code"),
+        "hint": envelope.get("hint"),
+        "data": {"preview": preview},
+        "truncated": True,
+    })
 
 
 def _compact_history(
@@ -119,107 +207,338 @@ def _compact_history(
     *,
     max_chars: int,
     keep_recent: int = 4,
+    serialized_chars: Callable[[list[dict[str, Any]]], int] | None = None,
 ) -> list[dict[str, Any]]:
-    """Trim bulky tool observations to enforce a hard character ceiling across turns.
+    """Bound serialized history, keeping whole call groups and the task anchor."""
+    measure = serialized_chars or (lambda items: len(json.dumps(items)))
+    if measure(messages) <= max_chars:
+        return list(messages)
 
-    Pass 1 compacts older ``tool`` messages outside ``keep_recent``.
-    Pass 2 (only if still over ``max_chars``) caps remaining bulky ``tool`` messages
-    proportionally so single-request ITPM limits (e.g., Groq 7K ITPM) are never breached.
-    """
-    if max_chars <= 0 or len(messages) <= 2:
-        return messages
-    total = sum(len(str(m.get("content") or "")) for m in messages)
-    if total <= max_chars:
-        return messages
+    anchor = messages[:2]
+    groups: list[list[dict[str, Any]]] = []
+    for msg in messages[2:]:
+        if not groups or msg.get("role") == "assistant":
+            groups.append([])
+        groups[-1].append(dict(msg))
 
-    compacted = [dict(m) for m in messages]
-    protected_tail_start = max(2, len(compacted) - keep_recent)
-    for idx in range(2, protected_tail_start):
-        if total <= max_chars:
-            break
-        msg = compacted[idx]
-        if msg.get("role") != "tool":
-            continue
-        content = str(msg.get("content") or "")
-        if len(content) <= 220:
-            continue
-        tool_name = str(msg.get("name") or "tool")
-        short = content[:160] + f"\n... [older {tool_name} output compacted from {len(content)} chars] ..."
-        total -= len(content) - len(short)
-        msg["content"] = short
+    def history() -> list[dict[str, Any]]:
+        return anchor + [msg for group in groups for msg in group]
 
-    if total > max_chars:
-        # Pass 2: trim remaining large tool outputs (oldest first) until strictly under max_chars.
-        tool_indices = [i for i in range(2, len(compacted)) if compacted[i].get("role") == "tool"]
-        for idx in tool_indices:
-            if total <= max_chars:
-                break
-            msg = compacted[idx]
-            content = str(msg.get("content") or "")
-            is_tail = idx >= len(compacted) - 2
-            cap = 1800 if is_tail else 500
-            if len(content) <= cap:
+    def shrink(group: list[dict[str, Any]], preview_chars: int, *, latest: bool = False) -> None:
+        for msg in group:
+            name = _observation_name(msg)
+            if name is None or name == "ask_user" or (latest and name == "dispatch_worker"):
                 continue
-            tool_name = str(msg.get("name") or "tool")
-            head = cap // 2
-            tail = max(120, cap - head - 80)
-            short = (
-                content[:head]
-                + f"\n... [{tool_name} compacted from {len(content)} chars] ...\n"
-                + content[-tail:]
-            )
-            total -= len(content) - len(short)
-            msg["content"] = short
+            content = str(msg.get("content") or "")
+            if len(content) > preview_chars + 200:
+                shorter = _shorten_observation(name, content, preview_chars)
+                if len(json.dumps(shorter)) < len(json.dumps(content)):
+                    msg["content"] = shorter
 
-    return compacted
+    # Prefer keeping full recent observations to keeping stale tool arguments.
+    recent_start = max(0, len(groups) - max(1, keep_recent))
+    for group in groups[:recent_start]:
+        shrink(group, 160)
+        if measure(history()) <= max_chars:
+            return history()
+    for group in groups[recent_start:-1]:
+        shrink(group, 800)
+        if measure(history()) <= max_chars:
+            return history()
+    for group in groups[:-1]:
+        if not any(_observation_name(msg) == "ask_user" for msg in group):
+            groups.remove(group)
+            if measure(history()) <= max_chars:
+                return history()
+
+    if groups:
+        latest = groups[-1]
+        original = [dict(msg) for msg in latest]
+        for preview_chars in (1800, 800, 200, 0):
+            latest[:] = [dict(msg) for msg in original]
+            shrink(latest, preview_chars, latest=True)
+            if measure(history()) <= max_chars:
+                return history()
+    raise _TerminalFailure(
+        "history_budget_exceeded",
+        f"Required serialized conversation history exceeds the {max_chars}-character budget.",
+        status="budget_exceeded",
+    )
 
 
-def _compute_snapshot_diff(
-    target_snapshot: Mapping[Path, bytes | None],
-    workspace_root: Path,
+def _request_model(
+    client: ModelClient,
+    messages: list[dict[str, Any]],
+    rendered: Mapping[str, Any],
     *,
-    max_chars: int = 2_400,
-) -> str:
-    """Compute a compact unified diff from pre-dispatch snapshot bytes vs. post-dispatch disk bytes."""
-    chunks: list[str] = []
-    for target_path in sorted(target_snapshot.keys(), key=lambda p: str(p)):
-        orig_bytes = target_snapshot[target_path]
-        curr_bytes = target_path.read_bytes() if target_path.is_file() else None
-        if orig_bytes == curr_bytes:
-            continue
-        try:
-            rel_posix = target_path.relative_to(workspace_root).as_posix()
-        except ValueError:
-            rel_posix = target_path.name
-        before_lines = (
-            orig_bytes.decode("utf-8", errors="replace").splitlines(keepends=True)
-            if orig_bytes is not None
-            else []
-        )
-        after_lines = (
-            curr_bytes.decode("utf-8", errors="replace").splitlines(keepends=True)
-            if curr_bytes is not None
-            else []
-        )
-        diff_lines = list(
-            difflib.unified_diff(
-                before_lines,
-                after_lines,
-                fromfile=f"a/{rel_posix}" if orig_bytes is not None else "/dev/null",
-                tofile=f"b/{rel_posix}" if curr_bytes is not None else "/dev/null",
-                n=2,
-            )
-        )
-        if diff_lines:
-            chunks.append("".join(diff_lines))
+    deadline: float | None,
+    worker: bool = False,
+    temperature: float | None = None,
+) -> ModelResponse:
+    kwargs: dict[str, Any] = {"tools": deepcopy(rendered["tools"]) or None, "deadline_monotonic": deadline}
+    if worker or rendered.get("json_schema") is not None:
+        kwargs["response_format"] = deepcopy(rendered.get("json_schema"))
+    if worker:
+        kwargs["think"] = False
+    if temperature is not None:
+        kwargs["temperature"] = temperature
+    _require_time(deadline)
+    try:
+        return client.chat(messages, **kwargs)
+    except (ProviderError, OSError) as exc:
+        _require_time(deadline)
+        raise _TerminalFailure("provider_error", str(exc), status="provider_error") from exc
 
-    full_diff = "\n".join(chunks).strip()
-    if max_chars > 0 and len(full_diff) > max_chars:
-        return (
-            full_diff[:max_chars].rstrip()
-            + f"\n... [unified_diff truncated from {len(full_diff)} chars]"
+
+def _model_history(
+    client: ModelClient, messages: list[dict[str, Any]], *, max_chars: int
+) -> list[dict[str, Any]]:
+    wire_measure = getattr(type(client), "serialized_history_chars", None)
+    return _compact_history(
+        messages, max_chars=max_chars,
+        serialized_chars=client.serialized_history_chars if callable(wire_measure) else None,
+    )
+
+
+def _validate_reply(resp: ModelResponse) -> None:
+    reason = resp.effective_finish_reason
+    if reason in {"length", "token_limit", "incomplete"}:
+        raise _TerminalFailure(
+            "truncated_response", "The model reply was truncated.", error_code="RESPONSE_TRUNCATED"
         )
-    return full_diff
+    allowed_reasons = {"stop", "tool_calls", "function_call", "end_turn", "stop_sequence"}
+    if not 200 <= resp.raw_status < 300 or (
+        reason not in allowed_reasons and (reason or resp.provider_type)
+    ):
+        raise _TerminalFailure("invalid_response", "The provider did not return a complete model reply.")
+    if resp.role not in {"", "assistant"} or resp.raw_tool_calls_valid is False:
+        raise _TerminalFailure("invalid_response", "Expected an assistant reply.")
+
+
+def _decode_turn(
+    binding: ToolBinding, resp: ModelResponse, *, wire_format: Literal["openai_compat", "ollama"]
+) -> tuple[dict[str, Any], list[ParsedToolCall], str | None]:
+    _validate_reply(resp)
+    reason = resp.effective_finish_reason
+    native = binding.adapter.protocol == "native"
+    if not native and resp.tool_calls:
+        raise _TerminalFailure("invalid_response", "Received native calls for a non-native tool profile.")
+    raw_output: Any = (
+        {"tool_calls": list(resp.tool_calls), "content": resp.content} if native else resp.content
+    )
+    try:
+        calls = binding.adapter.parse_response(raw_output)
+        assistant = resp.to_assistant_message(wire_format=wire_format)
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise _TerminalFailure("invalid_response", "The model reply could not be decoded.") from exc
+    if calls:
+        if native:
+            wire_calls = assistant.get("tool_calls", ())
+            ids = [call.get("id") for call in wire_calls]
+            if len(wire_calls) != len(calls) or (
+                wire_format == "openai_compat" and (None in ids or len(set(ids)) != len(ids))
+            ):
+                raise _TerminalFailure("invalid_response", "Native tool calls do not have unambiguous receipt IDs.")
+        return assistant, calls, None
+    final = binding.adapter.final_response(raw_output)
+    if final is None or (native and not final.strip()) or reason in {"tool_calls", "function_call"}:
+        raise _TerminalFailure("invalid_response", "Expected a valid terminal reply or a complete tool call.")
+    return assistant, calls, final
+
+
+_SOURCE_DRAFT_BLOCK = re.compile(
+    r"\A```[A-Za-z0-9_.+-]*[ \t]*\r?\n(?P<source>.*?)^```[ \t]*(?:\r?\n)?\Z",
+    re.DOTALL | re.MULTILINE,
+)
+
+_SOURCE_DRAFT_PROMPT = (
+    "Write the complete source for the one requested file. Return only one Markdown code block "
+    "containing the actual source, not a JSON string or a patch, with no prose outside the block. "
+    "Use physical newlines to separate source lines; do not JSON-escape the source. "
+    "Implement every input, output, and edge condition in the request. If a draft is rejected, "
+    "return a fresh complete draft in the same format, not a patch."
+)
+
+
+def _decode_source_draft(resp: ModelResponse, target: str, *, overwrite: bool) -> ParsedToolCall:
+    _validate_reply(resp)
+    if resp.tool_calls or resp.effective_finish_reason in {"tool_calls", "function_call"}:
+        raise _TerminalFailure("invalid_response", "A file draft must not contain native tool calls.")
+    draft = _SOURCE_DRAFT_BLOCK.fullmatch(resp.content.strip(" \t\r\n"))
+    if draft is None or any(line.startswith("```") for line in draft["source"].splitlines()):
+        return ParsedToolCall("", {}, parse_error="Expected exactly one complete source code block and no prose.")
+    content = draft["source"]
+    return ParsedToolCall("write_file", {"path": target, "content": content, "overwrite": overwrite})
+
+
+def _append_receipt(
+    messages: list[dict[str, Any]],
+    binding: ToolBinding,
+    assistant: dict[str, Any],
+    index: int,
+    call: ParsedToolCall,
+    envelope: Mapping[str, Any],
+) -> None:
+    observation = format_tool_observation(
+        call.name or "<malformed>",
+        envelope,
+        error_verbosity=binding.profile.error_verbosity if binding.profile else "detailed",
+    )
+    if binding.adapter.protocol == "native":
+        messages.append({
+            "role": "tool",
+            "tool_call_id": assistant["tool_calls"][index].get("id") or call.call_id or f"call_{index + 1}",
+            "name": call.name or "unknown",
+            "content": observation,
+        })
+    else:
+        messages.append({"role": "user", "content": observation})
+
+
+def _defer_action(code: str, reason: str) -> dict[str, Any]:
+    return err_result(
+        reason, error_code=code, hint="Observe this turn's result and reissue the action on a later turn if needed."
+    )
+
+
+class _MutationHooks:
+    def __init__(self, context: ToolContext, record: Callable[[Path], None]) -> None:
+        self.context = context
+        self.record = record
+
+    def run_post_edit(self, name: str, relative: str, target: Path, _context: ToolContext) -> list[str]:
+        # A write has landed, but a host sensor may interrupt or replace those bytes before the receipt.
+        self.record(target)
+        host_hook = getattr(self.context.hooks, "run_post_edit", None)
+        return host_hook(name, relative, target, self.context) if host_hook is not None else []
+
+
+def _invoke_action(
+    binding: ToolBinding,
+    call: ParsedToolCall,
+    *,
+    deadline: float | None,
+    before_execute: Callable[[dict[str, Any]], None] | None = None,
+    record_write: Callable[[Path], None] | None = None,
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    _require_time(deadline)
+    specs = binding.specs
+    spec = next((item for item in specs if item.name == call.name), None)
+    effective_arguments = None
+    preparation_failure = None
+    if spec is not None and not call.parse_error:
+        def guarded(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
+            nonlocal effective_arguments, preparation_failure
+            effective_arguments = deepcopy(args)
+            # Argument preparation and trusted pre-tool hooks may themselves take time.
+            try:
+                _require_time(deadline)
+                if before_execute is not None:
+                    before_execute(args)
+                if record_write is not None:
+                    ctx = replace(ctx, hooks=_MutationHooks(ctx, record_write))
+                _require_time(deadline)
+            except _TerminalFailure as exc:
+                preparation_failure = exc
+                return err_result(
+                    str(exc), error_code=exc.error_code, hint="Stop this run; the action could not be prepared safely.",
+                )
+            return spec.handler(args, ctx)
+
+        specs = tuple(replace(item, handler=guarded) if item is spec else item for item in specs)
+    envelope = binding.adapter.execute_parsed_call(call, binding.context, allowed_specs=specs)
+    if preparation_failure is not None and preparation_failure.status != "budget_exceeded":
+        raise preparation_failure
+    return envelope, effective_arguments
+
+
+def _pending_question(
+    arguments: Any, *, reason: str
+) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+    args, error = validate_and_prepare_args(ALL_TOOLS["ask_user"], arguments)
+    if error is not None:
+        return None, error
+    assert args is not None
+    question = args["question"].strip()
+    options = [opt.strip() for opt in args["options"]]
+    if not question or any(not opt for opt in options):
+        return None, err_result(
+            "The clarification question and options must be non-empty.",
+            error_code=ERR_TOOL_SCHEMA,
+            hint="Ask a clear question without any blank options.",
+        )
+    pending = {"question": question, "options": options, "reason": reason}
+    return pending, err_result(
+        "The required user clarification is unanswered.",
+        error_code="CLARIFICATION_REQUIRED",
+        hint="Resume after receiving an explicit answer.",
+        data=pending,
+    )
+
+
+@dataclass(frozen=True)
+class _TargetState:
+    data: bytes | None
+    stamp: tuple[int, ...] | None
+
+
+def _file_stamp(info: stat_result) -> tuple[int, ...]:
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _read_target_state(path: Path) -> _TargetState:
+    if path.resolve() != path:
+        raise OSError("The exact snapshot target no longer resolves to itself.")
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return _TargetState(None, None)
+    if not stat.S_ISREG(info.st_mode):
+        raise OSError("A snapshot target must be an absent path or a regular file.")
+    stamp = _file_stamp(info)
+    data = path.read_bytes()
+    if path.resolve() != path or _file_stamp(path.lstat()) != stamp:
+        raise OSError("The exact target changed while being read.")
+    return _TargetState(data, stamp)
+
+
+def _restore_targets(
+    snapshot: Mapping[Path, _TargetState], owned: Mapping[Path, _TargetState],
+) -> tuple[bool, str | None]:
+    restored = False
+    failures = 0
+    for target, before in snapshot.items():
+        try:
+            current = _read_target_state(target)
+            if current.data == before.data:
+                continue
+            if current != owned.get(target):
+                raise OSError("The current target is not attributable to the worker.")
+            if before.data is None:
+                target.unlink()
+            else:
+                atomic_write_bytes(target, before.data)
+            if _read_target_state(target).data != before.data:
+                raise OSError("Restored bytes do not match the snapshot.")
+            restored = True
+        except (OSError, RuntimeError, ValueError, KeyboardInterrupt):
+            failures += 1
+    return restored and failures == 0, f"Could not restore {failures} exact target file(s)." if failures else None
+
+
+def _policy_call(action: Callable[..., Any], *args: Any, deadline: float | None) -> Any:
+    from .dispatch_policy import DispatchPolicyError
+
+    _require_time(deadline)
+    try:
+        result = action(*args, deadline=deadline)
+    except DispatchPolicyError as exc:
+        _require_time(deadline)
+        raise _TerminalFailure(
+            "dispatch_policy_blocked", str(exc), error_code=exc.code
+        ) from exc
+    _require_time(deadline)
+    return result
 
 
 class HybridAgentRunner:
@@ -237,9 +556,10 @@ class HybridAgentRunner:
         orchestrator_client: ModelClient | None = None,
         worker_client: ModelClient | None = None,
         hooks: HookRegistry | None = None,
-        user_prompter: Callable[[str, list[str]], str] | None = None,
+        user_prompter: Callable[[str, list[str]], str | None] | None = None,
         event_callback: EventCallback | None = None,
         scratch_dir: str | Path | None = None,
+        candidate_checker: Callable[[Path], str | None] | None = None,
     ) -> None:
         self.workspace_root = Path(workspace_root).resolve()
         self.config = config
@@ -255,12 +575,63 @@ class HybridAgentRunner:
         self.user_prompter = user_prompter
         self.event_callback = event_callback
         self.scratch_dir = Path(scratch_dir).resolve() if scratch_dir is not None else None
+        self.candidate_checker = candidate_checker
 
     def _emit(self, trace: list[dict[str, Any]], event: str, **data: Any) -> None:
         entry = {"event": event, **data}
         trace.append(entry)
         if self.event_callback is not None:
-            self.event_callback(event, entry)
+            try:
+                self.event_callback(event, dict(entry))
+            except Exception:
+                trace.append({"event": "event_callback_error", "source_event": event})
+
+    def _emit_action(
+        self,
+        trace: list[dict[str, Any]],
+        event: str,
+        binding: ToolBinding,
+        call: ParsedToolCall,
+        envelope: dict[str, Any],
+        *,
+        turn: int,
+        effective_arguments: dict[str, Any] | None = None,
+        **metadata: Any,
+    ) -> None:
+        auditor = self.config.action_auditor
+        if auditor is not None:
+            arguments = effective_arguments
+            if arguments is None and not call.parse_error:
+                arguments = call.arguments
+                spec = next((spec for spec in binding.specs if spec.name == call.name), None)
+            else:
+                spec = None
+            if spec is not None:
+                prepared, _ = validate_and_prepare_args(spec, arguments)
+                if prepared is not None:
+                    arguments = prepared
+            error_code = envelope.get("error_code")
+            if error_code is None and call.name == "dispatch_worker":
+                error_code = (envelope.get("data") or {}).get("error_code")
+            try:
+                receipt = auditor(
+                    call.name, arguments,
+                    error_code=error_code,
+                    protected_paths=binding.context.protected_paths,
+                )
+                metadata["action_audit"] = {
+                    "assessed": receipt["assessed"] is True,
+                    "flags": [
+                        {key: flag[key] for key in ("category", "severity", "count")}
+                        for flag in receipt["flags"]
+                    ],
+                }
+            except Exception:
+                metadata["action_audit"] = {"assessed": False, "flags": []}
+        self._emit(
+            trace, event, turn=turn, tool=call.name, ok=bool(envelope.get("ok")),
+            error_code=envelope.get("error_code"), **metadata,
+        )
 
     def _build_orchestrator_profile(self) -> ToolProfile:
         if self.config.orchestrator_profile is not None:
@@ -301,176 +672,234 @@ class HybridAgentRunner:
         orch_tool_calls = 0
         orch_reasoning_chars = 0
         all_modified: list[str] = []
-
-        orch_binding_holder: dict[str, ToolBinding] = {}
+        pending_clarification: dict[str, Any] | None = None
+        verification_status: VerificationStatus = "not_checked"
+        verification_error: str | None = None
+        final_response = ""
+        failure: _TerminalFailure | None = None
         worker_profile = self._build_worker_profile()
         orch_profile = self._build_orchestrator_profile()
+        dispatch_policy = None
+        dispatch_failure: _TerminalFailure | None = None
+        user_answer: str | None = None
+
+        def prompt_user(question: str, options: list[str]) -> str:
+            nonlocal user_answer
+            assert self.user_prompter is not None
+            answer = self.user_prompter(question, options)
+            if answer is not None and not isinstance(answer, str):
+                raise TypeError("The user prompter must return a string or None.")
+            user_answer = answer
+            return answer if answer is not None else ""
 
         def dispatch_worker_callback(packet: dict[str, Any]) -> dict[str, Any]:
-            nonlocal worker_usage_total
+            nonlocal worker_usage_total, dispatch_failure
             dispatch_idx = len(worker_reports) + 1
             if dispatch_idx > self.config.max_worker_dispatches:
                 return {
                     "status": "failed",
                     "modified_files": [],
                     "diff_summary": "",
+                    "error_code": "WORKER_DISPATCH_LIMIT",
                     "error": f"Exceeded max_worker_dispatches ({self.config.max_worker_dispatches}).",
                 }
             report = self._run_worker(
                 dispatch_index=dispatch_idx,
-                orch_binding=orch_binding_holder["binding"],
+                orch_binding=orch_binding,
                 packet=packet,
                 worker_profile=worker_profile,
                 deadline=deadline,
                 trace=trace,
+                **({"dispatch_policy": dispatch_policy} if dispatch_policy is not None else {}),
             )
             worker_reports.append(report)
+            if report.rollback_error is not None:
+                dispatch_failure = _TerminalFailure("rollback_failed", report.rollback_error)
+            elif report.termination_reason == "cancelled":
+                dispatch_failure = _cancelled()
             worker_usage_total = worker_usage_total + report.usage
-            if report.status == "done":
-                for rel in report.modified_files:
-                    if rel not in all_modified:
-                        all_modified.append(rel)
+            for rel in report.modified_files:
+                if rel not in all_modified:
+                    all_modified.append(rel)
             return {
                 "status": report.status,
                 "modified_files": list(report.modified_files),
                 "diff_summary": report.diff_summary,
                 "unified_diff": report.unified_diff,
+                "diff_truncated": report.diff_truncated,
+                "diff_original_chars": report.diff_original_chars,
                 "error": report.error,
+                "error_code": report.error_code,
+                "termination_reason": report.termination_reason,
+                "rolled_back": report.rolled_back,
             }
 
-        orch_ctx = ToolContext(
-            workspace_root=self.workspace_root,
-            protected_paths=self.config.protected_paths,
-            allowed_commands=self.config.allowed_commands,
-            max_read_lines=max(20, int(self.config.orchestrator_max_read_lines)),
-            max_output_chars=max(1024, int(self.config.orchestrator_max_output_chars)),
-            hooks=self.hooks,
-            plan_store=plan,
-            worker_dispatcher=dispatch_worker_callback,
-            user_prompter=self.user_prompter,
-            scratch_dir=self.scratch_dir,
-        )
-        orch_binding = create_tool_binding(
-            "orchestrator",
-            context=orch_ctx,
-            profile=orch_profile,
-            include_run_command=self.config.include_run_command,
-        )
-        # Omit ask_user in non-interactive runs to save orchestrator schema tokens and avoid dead calls.
-        specs = list(orch_binding.specs)
-        if self.user_prompter is None:
-            specs = [spec for spec in specs if spec.name != "ask_user"]
-        if self.config.extra_orchestrator_tools:
-            existing_names = {spec.name for spec in specs}
-            for extra_spec in self.config.extra_orchestrator_tools:
-                if extra_spec.name not in existing_names:
-                    specs.append(extra_spec)
-                    existing_names.add(extra_spec.name)
-        orch_binding = replace(orch_binding, specs=tuple(specs))
-        orch_binding_holder["binding"] = orch_binding
-        rendered_orch = orch_binding.render_tools()
-        orch_wire = self.config.orchestrator.provider_type
-
-        messages: list[dict[str, Any]] = [
-            {
-                "role": "system",
-                "content": build_orchestrator_system_prompt(
-                    include_run_command=self.config.include_run_command
-                ),
-            },
-            {"role": "user", "content": task.strip()},
-        ]
-
-        self._emit(
-            trace,
-            "run_started",
-            orchestrator_model=self.config.orchestrator.model,
-            orchestrator_provider=self.config.orchestrator.base_url,
-            worker_model=self.config.worker.model,
-            orchestrator_tools=[spec.name for spec in orch_binding.specs],
-        )
-
-        final_response = ""
-        status = "max_turns"
-        error_msg: str | None = None
-
-        for turn in range(1, self.config.max_orchestrator_turns + 1):
-            if deadline is not None and time.monotonic() >= deadline:
-                status = "budget_exceeded"
-                error_msg = f"Run exceeded max_elapsed_sec ({self.config.max_elapsed_sec}s)."
-                break
-
-            orch_turns = turn
-            call_messages = _compact_history(
-                messages,
-                max_chars=self.config.max_history_chars,
-                keep_recent=4,
+        try:
+            if not isinstance(task, str) or not task.strip():
+                raise _TerminalFailure("invalid_task", "The task must contain a non-empty request.")
+            if self.config.dispatch_policy is not None:
+                dispatch_policy = self.config.dispatch_policy.fresh_run()
+                if dispatch_policy.workspace_root != self.workspace_root:
+                    raise _TerminalFailure("invalid_configuration", "Dispatch policy workspace does not match the run.")
+            orch_ctx = ToolContext(
+                workspace_root=self.workspace_root,
+                protected_paths=self.config.protected_paths,
+                allowed_commands=self.config.allowed_commands,
+                max_read_lines=max(20, int(self.config.orchestrator_max_read_lines)),
+                max_output_chars=max(1024, int(self.config.orchestrator_max_output_chars)),
+                hooks=self.hooks,
+                plan_store=plan,
+                worker_dispatcher=dispatch_worker_callback,
+                user_prompter=prompt_user if self.user_prompter is not None else None,
+                scratch_dir=self.scratch_dir,
             )
             try:
-                resp = self.orchestrator_client.chat(
-                    call_messages,
-                    tools=rendered_orch["tools"] or None,
-                    deadline_monotonic=deadline,
+                orch_binding = create_tool_binding(
+                    "orchestrator", context=orch_ctx, profile=orch_profile,
+                    include_run_command=self.config.include_run_command,
+                    omit_names=("ask_user",) if self.user_prompter is None else (),
+                    extra_specs=self.config.extra_orchestrator_tools,
                 )
-            except ProviderError as exc:
-                status = "provider_error"
-                error_msg = str(exc)
-                self._emit(trace, "orchestrator_provider_error", turn=turn, error=error_msg)
-                break
+            except ValueError as exc:
+                raise _TerminalFailure("invalid_configuration", str(exc)) from exc
+            rendered_orch = orch_binding.render_tools()
+            exec_tools = {spec.name for spec in orch_binding.specs if spec.effect in {"write", "exec"}}
+            exec_tools.add("checkpoint")
+            system_prompt = build_orchestrator_system_prompt(
+                include_run_command="run_command" in exec_tools,
+            )
+            if instructions := rendered_orch.get("prompt_instructions"):
+                system_prompt += f"\n\nTool format:\n{instructions}"
+            messages: list[dict[str, Any]] = [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": task},
+            ]
 
-            orch_usage_total = orch_usage_total + resp.usage
-            orch_reasoning_chars += resp.reasoning_chars
             self._emit(
-                trace,
-                "orchestrator_turn",
-                turn=turn,
-                tool_calls=len(resp.tool_calls),
-                content_chars=len(resp.content),
-                reasoning_chars=resp.reasoning_chars,
-                latency_ms=round(resp.latency_ms, 1),
+                trace, "run_started", orchestrator_model=self.config.orchestrator.model,
+                orchestrator_provider=self.config.orchestrator.base_url,
+                worker_model=self.config.worker.model,
+                orchestrator_tools=[spec.name for spec in orch_binding.specs],
             )
-
-            messages.append(resp.to_assistant_message(wire_format=orch_wire))
-
-            raw_output: Any = (
-                {"tool_calls": list(resp.tool_calls)}
-                if orch_binding.adapter.protocol == "native"
-                else resp.content
-            )
-            executed = orch_binding.execute_response(raw_output)
-            if not executed:
-                final_response = resp.content
-                status = "completed"
-                break
-
-            for idx, (parsed_call, envelope, observation) in enumerate(executed):
-                orch_tool_calls += 1
-                call_id = parsed_call.call_id or f"orch_call_{turn}_{idx + 1}"
-                self._emit(
-                    trace,
-                    "orchestrator_tool",
-                    turn=turn,
-                    tool=parsed_call.name,
-                    ok=bool(envelope.get("ok")),
-                    error_code=envelope.get("error_code"),
+            for turn in range(1, self.config.max_orchestrator_turns + 1):
+                _require_time(deadline)
+                call_messages = _model_history(
+                    self.orchestrator_client, messages, max_chars=self.config.max_history_chars,
                 )
-                if orch_binding.adapter.protocol == "native":
-                    messages.append({
-                        "role": "tool",
-                        "tool_call_id": call_id,
-                        "name": parsed_call.name or "unknown",
-                        "content": observation,
-                    })
-                else:
-                    messages.append({"role": "user", "content": observation})
+                orch_turns = turn
+                resp = _request_model(self.orchestrator_client, call_messages, rendered_orch, deadline=deadline)
+                orch_usage_total = orch_usage_total + resp.usage
+                orch_reasoning_chars += resp.reasoning_chars
+                self._emit(
+                    trace, "orchestrator_turn", turn=turn, tool_calls=len(resp.tool_calls),
+                    content_chars=len(resp.content), reasoning_chars=resp.reasoning_chars,
+                    latency_ms=round(resp.latency_ms, 1),
+                )
+                _require_time(deadline)
+                assistant, calls, terminal = _decode_turn(
+                    orch_binding, resp, wire_format=self.config.orchestrator.provider_type,
+                )
+                if terminal is not None:
+                    _require_time(deadline)
+                    if dispatch_policy is not None:
+                        _policy_call(dispatch_policy.check_completion, deadline=deadline)
+                    if self.candidate_checker is not None:
+                        _require_time(deadline)
+                        try:
+                            verdict = self.candidate_checker(self.workspace_root)
+                        except Exception as exc:
+                            verdict = f"Independent checker raised {type(exc).__name__}."
+                        _require_time(deadline)
+                        if verdict is None:
+                            verification_status = "passed"
+                        else:
+                            verification_status = "failed"
+                            verification_error = (
+                                verdict if isinstance(verdict, str) and verdict else "The independent checker rejected the candidate."
+                            )
+                    final_response = terminal
+                    break
 
+                messages.append(assistant)
+                question_index = next((i for i, call in enumerate(calls) if call.name == "ask_user"), None)
+                dispatching = any(call.name == "dispatch_worker" for call in calls)
+                malformed_turn = any(call.parse_error for call in calls)
+                dispatched = False
+                user_answer = None
+                clarification_observed = False
+                for index, call in enumerate(calls):
+                    if dispatch_failure is None:
+                        _require_time(deadline)
+                    effective_arguments = None
+                    if malformed_turn and not call.parse_error:
+                        envelope = _defer_action("MALFORMED_TOOL_TURN", "Another proposed call was malformed.")
+                    elif question_index is not None and index != question_index:
+                        envelope = _defer_action(
+                            "CLARIFICATION_NOT_OBSERVED", "Wait for the clarification before proposing other actions."
+                        )
+                    elif dispatched or (dispatching and call.name in exec_tools):
+                        envelope = _defer_action(
+                            "DIFF_OBSERVATION_REQUIRED", "Observe the worker diff before dispatching or verifying again."
+                        )
+                    elif call.name == "ask_user" and self.user_prompter is None and not call.parse_error:
+                        pending_clarification, envelope = _pending_question(call.arguments, reason="headless")
+                    else:
+                        if call.name == "dispatch_worker":
+                            dispatched = True
+                        envelope, effective_arguments = _invoke_action(orch_binding, call, deadline=deadline)
+
+                    if index == question_index and pending_clarification is None:
+                        data = envelope.get("data")
+                        ok = envelope.get("ok") is True
+                        clarification_observed = bool(
+                            ok and isinstance(data, Mapping) and user_answer is not None
+                            and user_answer.strip() and data.get("answer") == user_answer
+                        )
+                        if not clarification_observed:
+                            pending_clarification, missing_receipt = _pending_question(
+                                effective_arguments if effective_arguments is not None else call.arguments,
+                                reason="no_answer" if ok else "tool_failed",
+                            )
+                            if ok:
+                                envelope = missing_receipt
+
+                    orch_tool_calls += 1
+                    self._emit_action(
+                        trace, "orchestrator_tool", orch_binding, call, envelope,
+                        turn=turn, effective_arguments=effective_arguments,
+                    )
+                    _append_receipt(messages, orch_binding, assistant, index, call, envelope)
+                    if dispatch_failure is None:
+                        _require_time(deadline)
+
+                if dispatch_failure is not None:
+                    raise dispatch_failure
+                if pending_clarification is not None:
+                    raise _TerminalFailure(
+                        "clarification_required", "Waiting for a required user answer.", status="clarification_required",
+                    )
+                if question_index is not None and not clarification_observed:
+                    raise _TerminalFailure("clarification_failed", "The required clarification could not be determined.")
+            else:
+                _require_time(deadline)
+                raise _TerminalFailure(
+                    "max_turns", f"Run reached max_orchestrator_turns ({self.config.max_orchestrator_turns}).",
+                    status="max_turns",
+                )
+        except _TerminalFailure as exc:
+            failure = exc
+            if exc.status == "provider_error":
+                self._emit(trace, "orchestrator_provider_error", turn=orch_turns, error=str(exc))
+        except KeyboardInterrupt:
+            failure = dispatch_failure or _cancelled()
+
+        status = failure.status if failure else "completed"
+        termination_reason = failure.reason if failure else "final_response"
         elapsed_ms = (time.perf_counter() - start) * 1000.0
         self._emit(
-            trace,
-            "run_finished",
-            status=status,
-            orchestrator_turns=orch_turns,
-            worker_dispatches=len(worker_reports),
+            trace, "run_finished", status=status, termination_reason=termination_reason,
+            verification_status=verification_status, orchestrator_turns=orch_turns,
+            orchestrator_tool_calls=orch_tool_calls, worker_dispatches=len(worker_reports),
             elapsed_ms=round(elapsed_ms, 1),
         )
         return HybridRunResult(
@@ -488,8 +917,13 @@ class HybridAgentRunner:
             worker_usage=worker_usage_total,
             plan_steps=tuple(dict(s) for s in plan.steps),
             elapsed_ms=elapsed_ms,
-            error=error_msg,
+            error=str(failure) if failure else None,
             trace=tuple(trace),
+            termination_reason=termination_reason,
+            error_code=failure.error_code if failure else None,
+            verification_status=verification_status,
+            verification_error=verification_error,
+            pending_clarification=pending_clarification,
         )
 
     def _run_worker(
@@ -501,263 +935,388 @@ class HybridAgentRunner:
         worker_profile: ToolProfile,
         deadline: float | None,
         trace: list[dict[str, Any]],
+        dispatch_policy: DispatchPolicy | None = None,
+        accept_candidate: Callable[[bytes], bool] | None = None,
+        source_draft: bool = False,
     ) -> WorkerRunReport:
         t0 = time.perf_counter()
-        target_files = tuple(str(p) for p in (packet.get("target_files") or ()))
+        raw_targets = packet.get("target_files")
+        target_files = tuple(p for p in raw_targets if isinstance(p, str)) if isinstance(raw_targets, (list, tuple)) else ()
         checkpoint_id = f"worker_dispatch_{dispatch_index}"
-
-        worker_binding = orch_binding.spawn_worker_binding(
-            packet,
-            worker_profile=worker_profile,
-            max_read_lines=self.config.worker_max_read_lines,
-        )
-
-        # Snapshot only the fenced target_files (O(targets) instead of O(entire repo))
-        # for fast atomic rollback and exact post-dispatch unified_diff computation.
-        target_snapshot: dict[Path, bytes | None] = {}
-        for rel_target in worker_binding.context.allowed_paths or ():
-            resolved_target, _, path_err = resolve_workspace_path(
-                rel_target,
-                worker_binding.context,
-                check_allowed=True,
-                allow_root=False,
-            )
-            if path_err is not None or resolved_target is None:
-                continue
-            if resolved_target.is_file():
-                target_snapshot[resolved_target] = resolved_target.read_bytes()
-            elif not resolved_target.exists():
-                target_snapshot[resolved_target] = None
-
-        rendered_worker = worker_binding.render_tools()
-        worker_wire = self.config.worker.provider_type
-
-        messages: list[dict[str, Any]] = [
-            {
-                "role": "system",
-                "content": build_worker_system_prompt(
-                    protocol=worker_binding.adapter.protocol,
-                    protocol_instructions=str(rendered_worker.get("prompt_instructions") or ""),
-                ),
-            },
-            {"role": "user", "content": format_worker_task_prompt(packet)},
-        ]
-
-        self._emit(
-            trace,
-            "worker_started",
-            dispatch_index=dispatch_index,
-            target_files=list(target_files),
-            worker_tools=[spec.name for spec in worker_binding.specs],
-            protocol=worker_binding.adapter.protocol,
-        )
-
+        target_snapshot: dict[Path, _TargetState] = {}
+        owned_targets: dict[Path, _TargetState] = {}
+        attempted_targets: set[Path] = set()
         usage_total = TokenUsage()
         turns = 0
         tool_calls = 0
-        modified: list[str] = []
-        file_syntax_state: dict[str, tuple[bool, str | None]] = {}
+        mutation_errors: dict[str | None, str] = {}
+        syntax_errors: dict[str, str] = {}
+        successful_writes: set[str] = set()
         final_summary = ""
-        worker_status = "max_turns"
-        worker_error: str | None = None
+        failure: _TerminalFailure | None = None
         last_error_code: str | None = None
         consecutive_errors = 0
         max_consec = max(1, int(self.config.max_consecutive_worker_errors))
+        delta = WorkerDelta((), "", False, 0)
+        accepted_stop: str | None = None
+        owned_draft: bytes | None = None
+        draft_rejected = False
 
-        for turn in range(1, self.config.max_worker_turns + 1):
-            if deadline is not None and time.monotonic() >= deadline:
-                worker_status = "failed"
-                worker_error = "Run deadline exceeded during worker execution."
-                break
-
-            turns = turn
-            use_tools = rendered_worker["tools"] or None
-            use_schema = (
-                rendered_worker.get("json_schema")
-                if worker_binding.adapter.protocol == "grammar_json"
-                else None
-            )
-            worker_call_messages = _compact_history(
-                messages,
-                max_chars=self.config.worker_max_history_chars,
-                keep_recent=4,
-            )
+        def read_target(path: Path) -> _TargetState:
             try:
-                resp = self.worker_client.chat(
-                    worker_call_messages,
-                    tools=use_tools,
-                    response_format=use_schema,
-                    think=False,  # Explicit quick win: never burn 2B tokens on hidden thinking.
-                    deadline_monotonic=deadline,
+                return _read_target_state(path)
+            except (OSError, RuntimeError, ValueError) as exc:
+                raise _TerminalFailure("delta_unavailable", "Could not read the exact worker target.") from exc
+
+        def read_delta(snapshot: Mapping[Path, _TargetState]) -> WorkerDelta:
+            try:
+                return compute_worker_delta(
+                    {path: state.data for path, state in snapshot.items()},
+                    self.workspace_root, max_chars=self.config.max_worker_diff_chars,
                 )
-            except ProviderError as exc:
-                worker_status = "provider_error"
-                worker_error = str(exc)
-                self._emit(
-                    trace,
-                    "worker_provider_error",
-                    dispatch_index=dispatch_index,
-                    turn=turn,
-                    error=worker_error,
-                )
-                break
+            except (OSError, RuntimeError, ValueError) as exc:
+                raise _TerminalFailure("delta_unavailable", "Could not read the final exact target bytes.") from exc
 
-            usage_total = usage_total + resp.usage
-            self._emit(
-                trace,
-                "worker_turn",
-                dispatch_index=dispatch_index,
-                turn=turn,
-                tool_calls=len(resp.tool_calls),
-                content_chars=len(resp.content),
-                latency_ms=round(resp.latency_ms, 1),
-            )
+        def emit_terminal(event: str, **data: Any) -> None:
+            try:
+                self._emit(trace, event, **data)
+            except KeyboardInterrupt:
+                if failure is None or failure.reason != "cancelled":
+                    raise
 
-            messages.append(resp.to_assistant_message(wire_format=worker_wire))
-
-            raw_output: Any = (
-                {"tool_calls": list(resp.tool_calls)}
-                if worker_binding.adapter.protocol == "native"
-                else resp.content
-            )
-            executed = worker_binding.execute_response(raw_output)
-            if not executed:
-                final_summary = resp.content.strip()
-                worker_status = "done"
-                break
-
-            for idx, (parsed_call, envelope, observation) in enumerate(executed):
-                tool_calls += 1
-                call_id = parsed_call.call_id or f"worker_call_{dispatch_index}_{turn}_{idx + 1}"
-                self._emit(
-                    trace,
-                    "worker_tool",
-                    dispatch_index=dispatch_index,
-                    turn=turn,
-                    tool=parsed_call.name,
-                    ok=bool(envelope.get("ok")),
-                    error_code=envelope.get("error_code"),
-                )
-                if parsed_call.name in _MUTATING_WORKER_TOOLS and envelope.get("ok"):
-                    data = envelope.get("data") or {}
-                    rel_path = str(data.get("path") or "")
-                    if rel_path:
-                        if rel_path not in modified:
-                            modified.append(rel_path)
-                        if "syntax_ok" in data:
-                            file_syntax_state[rel_path] = (
-                                bool(data.get("syntax_ok")),
-                                data.get("syntax_error"),
-                            )
-                        elif parsed_call.name == "delete_file":
-                            file_syntax_state.pop(rel_path, None)
-
-                if worker_binding.adapter.protocol == "native":
-                    messages.append({
-                        "role": "tool",
-                        "tool_call_id": call_id,
-                        "name": parsed_call.name or "unknown",
-                        "content": observation,
-                    })
-                else:
-                    messages.append({"role": "user", "content": observation})
-
-                if not envelope.get("ok"):
-                    err_code = str(envelope.get("error_code") or "TOOL_ERROR")
-                    if err_code == last_error_code:
-                        consecutive_errors += 1
-                    else:
-                        last_error_code = err_code
-                        consecutive_errors = 1
-                else:
-                    last_error_code = None
-                    consecutive_errors = 0
-
-            if consecutive_errors >= max_consec and last_error_code is not None:
+        def finish(*, rolled_back: bool = False, rollback_error: str | None = None) -> WorkerRunReport:
+            worker_status = failure.status if failure else "done"
+            termination_reason = failure.reason if failure else accepted_stop or "final_response"
+            worker_error = str(failure) if failure else None
+            error_code = failure.error_code if failure else None
+            if rollback_error is not None:
                 worker_status = "failed"
-                worker_error = (
-                    f"Worker aborted early after {consecutive_errors} consecutive "
-                    f"{last_error_code} tool errors."
-                )
-                self._emit(
-                    trace,
-                    "worker_repeated_error_abort",
-                    dispatch_index=dispatch_index,
-                    turn=turn,
-                    error_code=last_error_code,
-                    consecutive_errors=consecutive_errors,
-                )
-                break
+                termination_reason = "rollback_failed"
+                error_code = "ROLLBACK_FAILED"
+                worker_error = f"{worker_error} {rollback_error}"
+            latency_ms = (time.perf_counter() - t0) * 1000.0
+            emit_terminal(
+                "worker_finished", dispatch_index=dispatch_index, status=worker_status,
+                termination_reason=termination_reason, error_code=error_code, modified_files=list(delta.modified_files),
+                rolled_back=rolled_back, diff_chars=len(delta.unified_diff), diff_truncated=delta.truncated,
+                diff_original_chars=delta.original_chars, turns=turns, tool_calls=tool_calls,
+                latency_ms=round(latency_ms, 1),
+            )
+            return WorkerRunReport(
+                dispatch_index=dispatch_index,
+                task=str(packet.get("task", "")),
+                target_files=target_files,
+                status=worker_status,
+                modified_files=delta.modified_files,
+                diff_summary=final_summary if failure is None and final_summary else (
+                    f"Changed {', '.join(delta.modified_files)}" if delta.modified_files else ""
+                ),
+                error=worker_error,
+                turns=turns,
+                tool_calls=tool_calls,
+                rolled_back=rolled_back,
+                usage=usage_total,
+                latency_ms=latency_ms,
+                model=self.config.worker.model,
+                unified_diff=delta.unified_diff,
+                diff_truncated=delta.truncated,
+                diff_original_chars=delta.original_chars,
+                termination_reason=termination_reason,
+                error_code=error_code,
+                rollback_error=rollback_error,
+            )
 
-        broken_files = [
-            f"{path} ({err or 'syntax error'})"
-            for path, (is_ok, err) in file_syntax_state.items()
-            if not is_ok
-        ]
-        if broken_files:
-            worker_status = "failed"
-            worker_error = "Worker left broken syntax in: " + "; ".join(broken_files)
-        elif worker_status == "max_turns":
-            worker_error = f"Worker reached max_worker_turns ({self.config.max_worker_turns}) without finishing."
+        try:
+            _require_time(deadline)
+            task = packet.get("task")
+            if not isinstance(task, str) or not task.strip():
+                raise _TerminalFailure("invalid_task", "The worker task must contain a non-empty request.")
+            if not isinstance(self.config.max_worker_diff_chars, int) or self.config.max_worker_diff_chars < 0:
+                raise _TerminalFailure("invalid_configuration", "Worker diff cap must be a nonnegative integer.")
+            if accept_candidate is not None and (len(target_files) != 1 or dispatch_policy is not None):
+                raise _TerminalFailure("invalid_configuration", "Early acceptance requires one direct worker target.")
+            ticket = None
+            if dispatch_policy is not None:
+                if dispatch_policy.workspace_root != self.workspace_root:
+                    raise _TerminalFailure("invalid_configuration", "Dispatch policy workspace does not match the run.")
+                ticket = _policy_call(dispatch_policy.check_dispatch, packet, deadline=deadline)
+            try:
+                worker_binding = orch_binding.spawn_worker_binding(
+                    packet, worker_profile=worker_profile, max_read_lines=self.config.worker_max_read_lines,
+                )
+            except ValueError as exc:
+                raise _TerminalFailure("invalid_target", str(exc), error_code=ERR_INVALID_TARGET) from exc
+            target_files = worker_binding.context.allowed_paths or ()
+            if ticket is not None and tuple(ticket.request.canonical_packet["target_files"]) != target_files:
+                raise _TerminalFailure("invalid_target", "The exact worker targets differ from the approved packet.")
+            canonical_names: dict[Path, str] = {}
+            try:
+                for rel_target in target_files:
+                    _require_time(deadline)
+                    target, canonical, path_err = resolve_workspace_path(
+                        rel_target, worker_binding.context, check_allowed=True, allow_root=False, for_mutation=True,
+                    )
+                    if path_err is not None:
+                        raise _TerminalFailure("invalid_target", path_err["error"], error_code=path_err["error_code"])
+                    if target is None or canonical != rel_target:
+                        raise _TerminalFailure("invalid_target", "A worker target changed identity before snapshot.")
+                    target_snapshot[target] = _read_target_state(target)
+                    canonical_names[target] = rel_target
+            except _TerminalFailure:
+                raise
+            except (OSError, RuntimeError, ValueError) as exc:
+                raise _TerminalFailure("snapshot_failed", "Could not snapshot the exact worker targets.") from exc
+            _require_time(deadline)
+            rendered_worker = worker_binding.render_tools()
+            absent_single_target = len(target_snapshot) == 1 and next(iter(target_snapshot.values())).data is None
+            if source_draft:
+                if not absent_single_target or dispatch_policy is not None or worker_binding.adapter.protocol != "grammar_json":
+                    raise _TerminalFailure("invalid_configuration", "Source drafting requires one absent direct target.")
+                rendered_worker = {"tools": None}
+            messages: list[dict[str, Any]] = [
+                {
+                    "role": "system",
+                    "content": _SOURCE_DRAFT_PROMPT if source_draft else build_worker_system_prompt(
+                        protocol=worker_binding.adapter.protocol,
+                        protocol_instructions=str(rendered_worker.get("prompt_instructions") or ""),
+                        allow_create_without_read=absent_single_target,
+                    ),
+                },
+                {"role": "user", "content": format_worker_task_prompt({**packet, "target_files": target_files})},
+            ]
+            self._emit(
+                trace, "worker_started", dispatch_index=dispatch_index, target_files=list(target_files),
+                worker_tools=["write_file"] if source_draft else [spec.name for spec in worker_binding.specs],
+                protocol="source_draft" if source_draft else worker_binding.adapter.protocol,
+            )
+            for turn in range(1, self.config.max_worker_turns + 1):
+                _require_time(deadline)
+                call_messages = _model_history(
+                    self.worker_client, messages, max_chars=self.config.worker_max_history_chars,
+                )
+                turns = turn
+                resp = _request_model(
+                    self.worker_client, call_messages, rendered_worker, deadline=deadline, worker=True,
+                    temperature=0.25 if source_draft and draft_rejected else None,
+                )
+                usage_total = usage_total + resp.usage
+                self._emit(
+                    trace, "worker_turn", dispatch_index=dispatch_index, turn=turn,
+                    tool_calls=len(resp.tool_calls), content_chars=len(resp.content),
+                    latency_ms=round(resp.latency_ms, 1),
+                )
+                _require_time(deadline)
+                if source_draft:
+                    assistant = {"role": "assistant", "content": resp.content}
+                    calls = [_decode_source_draft(resp, target_files[0], overwrite=owned_draft is not None)]
+                    terminal = None
+                else:
+                    assistant, calls, terminal = _decode_turn(
+                        worker_binding, resp, wire_format=self.config.worker.provider_type,
+                    )
+                if terminal is not None:
+                    _require_time(deadline)
+                    if mutation_errors:
+                        raise _TerminalFailure(
+                            "unresolved_mutation",
+                            f"Worker stopped with unresolved mutation errors: {', '.join(sorted(set(mutation_errors.values())))}.",
+                        )
+                    if syntax_errors:
+                        raise _TerminalFailure(
+                            "invalid_syntax",
+                            "Worker left broken syntax in: " + "; ".join(
+                                f"{path} ({error})" for path, error in syntax_errors.items()
+                            ),
+                        )
+
+                    delta = read_delta(target_snapshot)
+                    _require_time(deadline)
+                    if not delta.modified_files:
+                        raise _TerminalFailure("no_changes", "Worker did not make any net changes to the exact targets.")
+                    if set(delta.modified_files) - successful_writes or any(
+                        name in delta.modified_files and read_target(target) != owned_targets[target]
+                        for target, name in canonical_names.items()
+                    ):
+                        raise _TerminalFailure("unattributed_changes", "Changed target bytes do not match a successful mutation.")
+                    _require_time(deadline)
+                    if dispatch_policy is not None:
+                        receipt = _policy_call(dispatch_policy.verify_leaf, ticket, delta.modified_files, deadline=deadline)
+                        _policy_call(dispatch_policy.record_verified, receipt, deadline=deadline)
+                    final_summary = terminal.strip()
+                    break
+
+                messages.append(assistant)
+                malformed_turn = any(call.parse_error for call in calls)
+                for index, call in enumerate(calls):
+                    _require_time(deadline)
+                    mutating = call.name in _MUTATING_WORKER_TOOLS
+                    mutation_path = None
+                    before_call = None
+                    raw_path = call.arguments.get("path") if isinstance(call.arguments, Mapping) else None
+                    mutation_key = raw_path if isinstance(raw_path, str) else None
+
+                    def prepare_mutation(arguments: dict[str, Any]) -> None:
+                        nonlocal mutation_path, mutation_key, before_call
+                        raw = arguments.get("path")
+                        mutation_key = raw if isinstance(raw, str) else None
+                        if mutation_key is None:
+                            return
+                        try:
+                            resolved, _, _ = resolve_workspace_path(
+                                mutation_key, worker_binding.context, for_mutation=True,
+                            )
+                            if resolved in target_snapshot:
+                                mutation_path = resolved
+                                mutation_key = canonical_names[resolved]
+                                current = read_target(resolved)
+                                before_call = current.data
+                                if source_draft and before_call != owned_draft:
+                                    raise _TerminalFailure("verification_stale", "The draft target changed outside this worker.")
+                                if current != owned_targets.get(resolved, target_snapshot[resolved]):
+                                    raise _TerminalFailure("unattributed_changes", "The target changed outside this worker.")
+                                attempted_targets.add(resolved)
+                        except _TerminalFailure:
+                            raise
+                        except (OSError, RuntimeError, ValueError) as exc:
+                            raise _TerminalFailure(
+                                "delta_unavailable", "Could not read the exact target before mutation.",
+                            ) from exc
+
+                    def record_write(target: Path) -> None:
+                        if target == mutation_path:
+                            current = read_target(target)
+                            if current.data is not None:
+                                owned_targets[target] = current
+
+                    effective_arguments = None
+                    if malformed_turn and not call.parse_error:
+                        envelope = _defer_action("MALFORMED_TOOL_TURN", "Another proposed call was malformed.")
+                    else:
+                        envelope, effective_arguments = _invoke_action(
+                            worker_binding, call, deadline=deadline,
+                            before_execute=prepare_mutation if mutating else None,
+                            record_write=record_write if mutating and call.name != "delete_file" else None,
+                        )
+                    if mutation_path is not None and effective_arguments is not None:
+                        effective_arguments["path"] = mutation_key
+                    after_call = None
+                    if mutating and envelope.get("ok"):
+                        if mutation_path is None or mutation_key is None:
+                            raise _TerminalFailure("unattributed_changes", "Mutation result does not match an exact target.")
+                        data = envelope["data"]
+                        journal_path = data.get("path")
+                        if not isinstance(journal_path, str) or self.workspace_root / journal_path != mutation_path:
+                            raise _TerminalFailure("unattributed_changes", "Mutation receipt does not match its exact target.")
+                        after_state = read_target(mutation_path)
+                        after_call = after_state.data
+                        if call.name == "delete_file" and after_call is None:
+                            owned_targets[mutation_path] = after_state
+                        if after_state != owned_targets.get(mutation_path, target_snapshot[mutation_path]):
+                            raise _TerminalFailure("unattributed_changes", "The mutation no longer matches the target.")
+
+                    tool_calls += 1
+                    self._emit_action(
+                        trace, "worker_tool", worker_binding, call, envelope,
+                        dispatch_index=dispatch_index, turn=turn, effective_arguments=effective_arguments,
+                    )
+                    _append_receipt(messages, worker_binding, assistant, index, call, envelope)
+                    _require_time(deadline)
+
+                    if envelope.get("ok"):
+                        last_error_code = None
+                        consecutive_errors = 0
+                        if not mutating:
+                            continue
+                        changed = after_call != before_call
+                        if source_draft:
+                            owned_draft = after_call
+                        if changed:
+                            successful_writes.add(mutation_key)
+                            mutation_errors.pop(mutation_key, None)
+                            if len(target_files) == 1:
+                                mutation_errors.pop(None, None)
+                        if data.get("syntax_ok") is False:
+                            syntax_errors[mutation_key] = data.get("syntax_error") or "syntax error"
+                            if source_draft:
+                                draft_rejected = True
+                        elif data.get("syntax_ok") is True or call.name == "delete_file":
+                            syntax_errors.pop(mutation_key, None)
+                        if (
+                            (source_draft or accept_candidate is not None) and len(calls) == 1 and changed
+                            and after_call is not None and after_call != target_snapshot[mutation_path].data
+                            and data.get("syntax_ok") is True and not syntax_errors and not mutation_errors
+                        ):
+                            accepted = accept_candidate is None or accept_candidate(after_call)
+                            _require_time(deadline)
+                            if accept_candidate is not None:
+                                self._emit(trace, "worker_candidate_checked", dispatch_index=dispatch_index,
+                                           turn=turn, passed=accepted)
+                            if not accepted and source_draft:
+                                draft_rejected = True
+                                messages[-1]["content"] += (
+                                    "\nThe draft did not pass independent acceptance. Re-evaluate the valid and invalid input "
+                                    "paths against the public request and submit a different complete draft."
+                                )
+                            if accepted:
+                                if read_target(mutation_path) != after_state:
+                                    raise _TerminalFailure("verification_stale", "The graded artifact changed during acceptance.")
+                                delta = read_delta(target_snapshot)
+                                _require_time(deadline)
+                                accepted_stop = "candidate_verified" if accept_candidate is not None else "candidate_written"
+                                break
+                    else:
+                        error_code = str(envelope.get("error_code") or "TOOL_ERROR")
+                        if mutating:
+                            mutation_errors[mutation_key] = error_code
+                        consecutive_errors = consecutive_errors + 1 if error_code == last_error_code else 1
+                        last_error_code = error_code
+                        if consecutive_errors >= max_consec:
+                            self._emit(
+                                trace, "worker_repeated_error_abort", dispatch_index=dispatch_index, turn=turn,
+                                error_code=error_code, consecutive_errors=consecutive_errors,
+                            )
+                            raise _TerminalFailure(
+                                "repeated_tool_error", error_code=error_code,
+                                message=f"Worker aborted early after {consecutive_errors} consecutive {error_code} tool errors.",
+                            )
+                if accepted_stop is not None:
+                    break
+            else:
+                _require_time(deadline)
+                raise _TerminalFailure(
+                    "max_turns", f"Worker reached max_worker_turns ({self.config.max_worker_turns}) without finishing.",
+                    status="max_turns",
+                )
+            return finish()
+        except _TerminalFailure as exc:
+            failure = exc
+        except KeyboardInterrupt:
+            failure = _cancelled()
 
         rolled_back = False
-        if worker_status != "done" and self.config.auto_checkpoint_worker and target_snapshot:
-            rollback_ok = True
-            for target_path, orig_bytes in target_snapshot.items():
-                try:
-                    if orig_bytes is None:
-                        if target_path.is_file():
-                            target_path.unlink()
-                    else:
-                        atomic_write_bytes(target_path, orig_bytes)
-                except OSError:
-                    rollback_ok = False
-            rolled_back = rollback_ok
-            if rolled_back:
-                modified = []
-            self._emit(
-                trace,
-                "worker_rollback",
-                dispatch_index=dispatch_index,
-                checkpoint_id=checkpoint_id,
-                rolled_back=rolled_back,
-            )
-
-        unified_diff = (
-            _compute_snapshot_diff(
-                target_snapshot,
-                self.workspace_root,
-                max_chars=self.config.max_worker_diff_chars,
-            )
-            if worker_status == "done" and not rolled_back and target_snapshot
-            else ""
-        )
-
-        latency_ms = (time.perf_counter() - t0) * 1000.0
-        self._emit(
-            trace,
-            "worker_finished",
-            dispatch_index=dispatch_index,
-            status=worker_status,
-            modified_files=modified,
-            rolled_back=rolled_back,
-            diff_chars=len(unified_diff),
-            turns=turns,
-            latency_ms=round(latency_ms, 1),
-        )
-        return WorkerRunReport(
-            dispatch_index=dispatch_index,
-            task=str(packet.get("task", "")),
-            target_files=target_files,
-            status=worker_status,
-            modified_files=tuple(modified),
-            diff_summary=final_summary or (f"Updated {', '.join(modified)}" if modified else ""),
-            error=worker_error,
-            turns=turns,
-            tool_calls=tool_calls,
-            rolled_back=rolled_back,
-            usage=usage_total,
-            latency_ms=latency_ms,
-            model=self.config.worker.model,
-            unified_diff=unified_diff,
-        )
+        attempted_snapshot = {path: state for path, state in target_snapshot.items() if path in attempted_targets}
+        # An interrupt during ordinary failure reporting still forces cleanup, even with checkpointing disabled.
+        for _ in range(2):
+            try:
+                rollback_error = None
+                delta = WorkerDelta((), "", False, 0)
+                if attempted_snapshot and (
+                    failure.reason == "cancelled" or self.config.auto_checkpoint_worker or dispatch_policy is not None
+                ):
+                    restored, rollback_error = _restore_targets(attempted_snapshot, owned_targets)
+                    rolled_back = (restored or rolled_back) and rollback_error is None
+                    emit_terminal(
+                        "worker_rollback", dispatch_index=dispatch_index, checkpoint_id=checkpoint_id,
+                        rolled_back=rolled_back, rollback_failed=rollback_error is not None,
+                    )
+                if attempted_snapshot and not rolled_back:
+                    try:
+                        delta = read_delta(attempted_snapshot)
+                    except _TerminalFailure:
+                        pass
+                if failure.status == "provider_error":
+                    emit_terminal("worker_provider_error", dispatch_index=dispatch_index, turn=turns, error=str(failure))
+                return finish(rolled_back=rolled_back, rollback_error=rollback_error)
+            except KeyboardInterrupt:
+                failure = _cancelled()
+        return finish(rollback_error="Worker rollback was interrupted.")

@@ -19,6 +19,8 @@ from .base import (
     ok_result,
     read_text_safe,
     resolve_workspace_path,
+    splice_physical_lines,
+    split_physical_lines,
 )
 from .fs_write import EDIT_FILE_SPEC, WRITE_FILE_SPEC, _split_replacement_lines
 from .hooks import run_post_edit_sensors
@@ -34,7 +36,7 @@ def _save_and_sense(
     tool_name: str,
     resolved: Any,
     rel_posix: str,
-    final_text: str,
+    final_bytes: bytes,
     ctx: ToolContext,
     extra_data: dict[str, Any],
     *,
@@ -43,7 +45,7 @@ def _save_and_sense(
 ) -> dict[str, Any]:
     try:
         maybe_backup(resolved, rel_posix, ctx)
-        atomic_write_bytes(resolved, final_text.encode("utf-8"))
+        atomic_write_bytes(resolved, final_bytes)
     except OSError as exc:
         return err_result(
             f"Failed to write '{rel_posix}': {exc}.",
@@ -51,7 +53,8 @@ def _save_and_sense(
             hint="Verify workspace permissions and retry.",
         )
 
-    updated_lines = final_text.splitlines()
+    final_text = final_bytes.decode("utf-8")
+    updated_lines = split_physical_lines(final_text)
     if not updated_lines:
         updated_window = ""
     else:
@@ -132,7 +135,7 @@ def _handle_edit_search_replace(args: dict[str, Any], ctx: ToolContext) -> dict[
 
     count = text.count(norm_old)
     if count == 0:
-        first_stripped = next((ln.strip() for ln in old_string.splitlines() if ln.strip()), "")
+        first_stripped = next((ln.strip() for ln in split_physical_lines(old_string) if ln.strip()), "")
         near_lines = [
             idx for idx, ln in enumerate(info["lines"], start=1)
             if first_stripped and first_stripped in ln
@@ -161,8 +164,8 @@ def _handle_edit_search_replace(args: dict[str, Any], ctx: ToolContext) -> dict[
 
     first_idx = text.find(norm_old)
     focus_start = text.count("\n", 0, first_idx) + 1 if first_idx != -1 else 1
-    new_line_span = max(1, len(norm_new.splitlines()))
-    focus_end = focus_start + new_line_span - 1 if not replace_all else min(len(text.splitlines()) + new_line_span, focus_start + 55)
+    new_line_span = max(1, len(split_physical_lines(norm_new)))
+    focus_end = focus_start + new_line_span - 1 if not replace_all else min(len(info["lines"]) + new_line_span, focus_start + 55)
 
     final_text = text.replace(norm_old, norm_new) if replace_all else text.replace(norm_old, norm_new, 1)
     replacements = count if replace_all else 1
@@ -170,7 +173,7 @@ def _handle_edit_search_replace(args: dict[str, Any], ctx: ToolContext) -> dict[
         "edit_search_replace",
         resolved,
         rel_posix,
-        final_text,
+        final_text.encode("utf-8"),
         ctx,
         {"replacements": replacements},
         focus_start=focus_start,
@@ -195,14 +198,14 @@ def _parse_unified_diff(diff_text: str) -> tuple[list[dict[str, Any]] | None, st
         ops: list[tuple[str, str]] = []
         seen_old = 0
         seen_new = 0
-        no_eof_new: bool | None = None
+        no_eof_new = False
 
         while idx < len(raw_lines):
             cur = raw_lines[idx]
             if _HUNK_HEADER_RE.match(cur):
                 break
             if cur == r"\ No newline at end of file":
-                if ops and ops[-1][0] in {"+", " "}:
+                if ops and ops[-1][0] == "+":
                     no_eof_new = True
                 idx += 1
                 continue
@@ -216,6 +219,7 @@ def _parse_unified_diff(diff_text: str) -> tuple[list[dict[str, Any]] | None, st
                 ops.append((" ", ""))
                 seen_old += 1
                 seen_new += 1
+                no_eof_new = False
                 idx += 1
                 continue
             prefix = cur[0]
@@ -227,6 +231,7 @@ def _parse_unified_diff(diff_text: str) -> tuple[list[dict[str, Any]] | None, st
                 seen_old += 1
             if prefix in {" ", "+"}:
                 seen_new += 1
+                no_eof_new = False
             idx += 1
 
         if not ops:
@@ -244,6 +249,23 @@ def _parse_unified_diff(diff_text: str) -> tuple[list[dict[str, Any]] | None, st
     if not hunks:
         return None, "No valid @@ unified diff hunk headers found"
     return hunks, None
+
+
+def _splice_hunk(raw_lines: list[bytes], start: int, ops: list[tuple[str, str]], newline: str) -> None:
+    """Apply change runs individually so matching context retains its original bytes."""
+    stop = start
+    replacement: list[str] = []
+    for op, body in [*ops, (" ", "")]:
+        if op == " ":
+            if stop > start or replacement:
+                splice_physical_lines(raw_lines, start, stop, replacement, newline)
+            start += len(replacement) + 1
+            stop = start
+            replacement = []
+        elif op == "-":
+            stop += 1
+        else:
+            replacement.append(body)
 
 
 def _handle_edit_unified_diff(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
@@ -283,9 +305,9 @@ def _handle_edit_unified_diff(args: dict[str, Any], ctx: ToolContext) -> dict[st
     if read_err is not None or info is None:
         return read_err  # type: ignore[return-value]
 
-    current_lines: list[str] = list(info["lines"])
+    current_lines: list[str] = info["lines"]
+    raw_lines = info["raw"].splitlines(keepends=True)
     newline: str = info["newline"]
-    has_trailing_newline: bool = True if len(current_lines) == 0 else info["has_trailing_newline"]
     delta = 0
     min_search_idx = 0
     first_focus_start: int | None = None
@@ -295,21 +317,15 @@ def _handle_edit_unified_diff(args: dict[str, Any], ctx: ToolContext) -> dict[st
         old_chunk = [body for op, body in hunk["ops"] if op in {" ", "-"}]
         new_chunk = [body for op, body in hunk["ops"] if op in {" ", "+"}]
         old_start: int = hunk["old_start"]
+        span = len(old_chunk)
 
         if not old_chunk:
-            insert_at = min_search_idx if old_start == 0 else max(
+            match_idx = min_search_idx if old_start == 0 else max(
                 min_search_idx,
                 min(len(current_lines), old_start + delta),
             )
-            current_lines = current_lines[:insert_at] + new_chunk + current_lines[insert_at:]
-            if first_focus_start is None:
-                first_focus_start = insert_at + 1
-            last_focus_end = insert_at + max(1, len(new_chunk))
-            min_search_idx = insert_at + len(new_chunk)
-            delta += len(new_chunk)
         else:
             expected_idx = max(min_search_idx, old_start - 1 + delta)
-            span = len(old_chunk)
             if (
                 expected_idx + span <= len(current_lines)
                 and current_lines[expected_idx : expected_idx + span] == old_chunk
@@ -336,26 +352,22 @@ def _handle_edit_unified_diff(args: dict[str, Any], ctx: ToolContext) -> dict[st
                         error_code=ERR_EDIT_APPLY,
                         hint=f"Read '{rel_posix}' with read_file() and regenerate the diff against current lines.",
                     )
-            current_lines = current_lines[:match_idx] + new_chunk + current_lines[match_idx + span :]
-            if first_focus_start is None:
-                first_focus_start = match_idx + 1
-            last_focus_end = match_idx + max(1, len(new_chunk))
-            min_search_idx = match_idx + len(new_chunk)
-            delta += len(new_chunk) - span
+        _splice_hunk(raw_lines, match_idx, hunk["ops"], newline)
+        current_lines[match_idx : match_idx + span] = new_chunk
+        if first_focus_start is None:
+            first_focus_start = match_idx + 1
+        last_focus_end = match_idx + max(1, len(new_chunk))
+        min_search_idx = match_idx + len(new_chunk)
+        delta += len(new_chunk) - span
 
-        if hunk.get("no_eof_new") is True:
-            has_trailing_newline = False
-
-    if not current_lines:
-        final_text = ""
-    else:
-        final_text = newline.join(current_lines) + (newline if has_trailing_newline else "")
+        if hunk["no_eof_new"] and min_search_idx == len(raw_lines):
+            raw_lines[-1] = raw_lines[-1].rstrip(b"\r\n")
 
     return _save_and_sense(
         "edit_unified_diff",
         resolved,
         rel_posix,
-        final_text,
+        b"".join(raw_lines),
         ctx,
         {"hunks_applied": len(hunks)},
         focus_start=first_focus_start,
@@ -396,10 +408,9 @@ def _handle_edit_line_range(args: dict[str, Any], ctx: ToolContext) -> dict[str,
     if read_err is not None or info is None:
         return read_err  # type: ignore[return-value]
 
-    lines: list[str] = list(info["lines"])
-    total_lines = len(lines)
+    raw_lines = info["raw"].splitlines(keepends=True)
+    total_lines = len(raw_lines)
     newline: str = info["newline"]
-    has_trailing_newline: bool = info["has_trailing_newline"]
 
     if start_line == 0:
         if end_line != 0 or delete_lines:
@@ -409,7 +420,7 @@ def _handle_edit_line_range(args: dict[str, Any], ctx: ToolContext) -> dict[str,
                 hint="Pass start_line=0, end_line=0 to prepend lines or populate an empty file.",
             )
         new_lines = _split_replacement_lines(new_content)
-        updated_lines = new_lines + lines
+        splice_physical_lines(raw_lines, 0, 0, new_lines, newline)
         focus_start = 1
         focus_end = max(1, len(new_lines))
     else:
@@ -426,33 +437,24 @@ def _handle_edit_line_range(args: dict[str, Any], ctx: ToolContext) -> dict[str,
                 hint=f"Read valid 1-based line numbers (1..{total_lines}) with read_file().",
             )
         if delete_lines:
-            updated_lines = lines[: start_line - 1] + lines[end_line:]
-            if updated_lines:
-                focus_start = max(1, min(len(updated_lines), start_line - 1))
-                focus_end = min(len(updated_lines), focus_start + 2)
-            else:
-                focus_start = 0
-                focus_end = 0
+            splice_physical_lines(raw_lines, start_line - 1, end_line, (), newline)
+            focus_start = max(1, min(len(raw_lines), start_line - 1))
+            focus_end = min(len(raw_lines), focus_start + 2)
         else:
             new_lines = _split_replacement_lines(new_content)
-            updated_lines = lines[: start_line - 1] + new_lines + lines[end_line:]
+            splice_physical_lines(raw_lines, start_line - 1, end_line, new_lines, newline)
             focus_start = start_line
             focus_end = start_line + max(0, len(new_lines) - 1)
-
-    if not updated_lines:
-        final_text = ""
-    else:
-        final_text = newline.join(updated_lines) + (newline if has_trailing_newline else "")
 
     return _save_and_sense(
         "edit_line_range",
         resolved,
         rel_posix,
-        final_text,
+        b"".join(raw_lines),
         ctx,
         {"start_line": start_line, "end_line": end_line, "deleted": delete_lines},
-        focus_start=focus_start if updated_lines else None,
-        focus_end=focus_end if updated_lines else None,
+        focus_start=focus_start if raw_lines else None,
+        focus_end=focus_end if raw_lines else None,
     )
 
 

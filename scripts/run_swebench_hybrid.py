@@ -3,15 +3,23 @@
 Runs a reproducible slice of ``princeton-nlp/SWE-bench_Verified`` tasks through:
   Cloud Thinking Orchestrator (e.g., Groq qwen/qwen3.8-27b)
     + Local Light Worker (e.g., Ollama qwen3.5:2b-q4_K_M, think=False)
-and evaluates every generated ``git diff`` inside the official SWE-bench Docker
+and evaluates each baseline-relative workspace patch inside the SWE-bench Docker
 evaluation container against the hidden ground-truth ``test_patch``
 (``FAIL_TO_PASS`` and ``PASS_TO_PASS``).
 
 Disk-safety design (for hosts with tight C: drive space):
-  - Pulls ONE official SWE-bench Docker image at a time.
+  - Legacy calibration pulls ONE official SWE-bench Docker image at a time.
   - Extracts ``/testbed`` onto the repo's workspace drive (e.g. ``output/``).
   - Removes each task's containers and Docker image immediately after evaluation
-    unless ``--keep-images`` is specified.
+    unless ``--keep-images`` is specified. Frozen replay uses only preinstalled
+    Linux/amd64 digest references and leaves their images in the cache.
+
+Frozen inputs: ``--check-manifest MANIFEST --dataset-file ROWS`` verifies the
+default held-out split without contacting Docker or providers.
+``--manifest MANIFEST --dataset-file ROWS --preflight-only`` also checks local
+image availability and runtime prerequisites without starting a solve.
+Frozen runs apply the manifest's solver budgets and record its declared tool
+profile hash and cohort seed separately from the observed Git HEAD.
 
 Zero-leakage design:
   - Only ``problem_statement`` and repository files at ``base_commit`` are visible
@@ -22,17 +30,20 @@ Zero-leakage design:
 from __future__ import annotations
 
 import argparse
+from collections import Counter
+from contextlib import contextmanager
+from dataclasses import asdict
 from datetime import datetime, timezone
 import json
 from pathlib import Path
-import random
 import re
+import shlex
 import shutil
 import subprocess
 import sys
 import tarfile
 import time
-from typing import Any, Callable
+from typing import Any, Iterator, Mapping, Sequence
 import urllib.request
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -45,9 +56,12 @@ from hivo.benchmarks import (
     evaluate_baseline_oracle,
     evaluate_candidate_verdict,
     run_preflight,
-    scan_trace_for_cheats,
     strip_git_and_reinit,
 )
+from hivo.benchmarks.audit import audit_trace_action, audit_trace_coverage
+from hivo.benchmarks.manifest import load_benchmark_manifest
+from hivo.benchmarks.patches import capture_workspace_patch
+from hivo.benchmarks.pinned_rows import load_pinned_rows
 from hivo.hybrid import HybridAgentRunner, HybridRunConfig
 from hivo.providers import (
     EndpointConfig,
@@ -67,6 +81,8 @@ DEFAULT_SLICE = (
     "pytest-dev__pytest-10051",
     "django__django-16527",
 )
+_IMAGE_PLATFORM = "linux/amd64"
+_PINNED_IMAGE = re.compile(r"[a-z0-9][a-z0-9._:/-]*@sha256:[0-9a-f]{64}")
 
 
 def _run_cmd(
@@ -89,6 +105,35 @@ def _swebench_image_name(instance_id: str) -> str:
     return f"swebench/sweb.eval.x86_64.{instance_id.replace('__', '_1776_')}:latest"
 
 
+def _pinned_image_available(image: str) -> bool:
+    if not _PINNED_IMAGE.fullmatch(image):
+        return False
+    try:
+        proc = _run_cmd([
+            "docker", "image", "inspect", "--format", "{{.Os}}/{{.Architecture}} {{json .RepoDigests}}",
+            "--", image,
+        ], timeout=15)
+        if proc.returncode:
+            return False
+        platform, _, digests = proc.stdout.decode("utf-8").strip().partition(" ")
+        if platform != _IMAGE_PLATFORM:
+            return False
+        refs = json.loads(digests)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+    # Docker can canonicalize registry aliases; lookup used the full declared reference.
+    digest_suffix = "@" + image.rpartition("@")[2]
+    return isinstance(refs, list) and any(
+        isinstance(ref, str) and ref.endswith(digest_suffix) for ref in refs
+    )
+
+
+def _image_launch_args(image: str) -> list[str]:
+    if _PINNED_IMAGE.fullmatch(image):
+        return ["--pull=never", f"--platform={_IMAGE_PLATFORM}"]
+    return []
+
+
 def fetch_swebench_instances(instance_ids: list[str]) -> list[dict[str, Any]]:
     """Fetch official SWE-bench Verified rows by exact instance_id from HF Datasets Server."""
     wanted = set(instance_ids)
@@ -107,11 +152,10 @@ def fetch_swebench_instances(instance_ids: list[str]) -> list[dict[str, Any]]:
             row = item["row"]
             iid = row.get("instance_id")
             if iid in wanted:
+                if iid in found:
+                    raise ValueError(f"Duplicate SWE-bench Verified row for {iid}")
                 found[iid] = row
-    missing = [iid for iid in instance_ids if iid not in found]
-    if missing:
-        raise ValueError(f"SWE-bench Verified instance(s) not found: {missing}")
-    return [found[iid] for iid in instance_ids]
+    return [found[iid] for iid in instance_ids if iid in found]
 
 
 def _extract_test_files(test_patch: str) -> list[str]:
@@ -140,44 +184,103 @@ def _django_test_modules(test_files: list[str]) -> list[str]:
 
 def _official_eval_command(repo: str, test_patch: str) -> str:
     test_files = _extract_test_files(test_patch)
+    if not test_files:
+        raise ValueError("No runnable test paths found in test_patch")
     if repo == "django/django":
-        mods = " ".join(_django_test_modules(test_files))
-        return f"./tests/runtests.py --verbosity 2 --settings=test_sqlite --parallel 1 {mods}"
-    files_arg = " ".join(test_files)
-    return f"pytest -rA --tb=short {files_arg}"
+        mods = shlex.join(_django_test_modules(test_files))
+        return f"./tests/runtests.py --verbosity 2 --settings=test_sqlite --parallel 1 -- {mods}"
+    return f"pytest -rA --tb=short --color=no -- {shlex.join(test_files)}"
+
+
+_DJANGO_LABEL = re.compile(r"(\w+) \(([\w.]+)\)")
+_DJANGO_RESULT = re.compile(r"^(.*?)\s+\.\.\.\s+(ok|FAIL|ERROR|skipped(?: .*)?|expected failure|unexpected success)$")
+_PYTEST_RESULT = re.compile(r"^(PASSED|FAILED|ERROR|XFAIL|XPASS|SKIPPED)\s+(.+)$")
+_PYTEST_SUMMARY = re.compile(r"^=+\s+short test summary info\s+=+$")
+
+
+def _canonical_test_id(repo: str, label: str) -> str | None:
+    if repo == "django/django":
+        match = _DJANGO_LABEL.fullmatch(label)
+        if match:
+            method, qualified = match.groups()
+            parts = qualified.split(".")
+            if len(parts) < 3 or parts[-1] != method:
+                parts.append(method)
+        else:
+            parts = label.split(".")
+        if len(parts) >= 3 and all(part.isidentifier() for part in parts):
+            return ".".join(parts)
+        return None
+
+    path, sep, node = label.partition("::")
+    if not sep or not node:
+        return None
+    path = path.replace("\\", "/").removeprefix("/testbed/")
+    while path.startswith("./"):
+        path = path[2:]
+    if not path or ":" in path or any(piece in {"", ".", ".."} for piece in path.split("/")):
+        return None
+    return f"{path}::{node}"
+
+
+def _record_test_status(statuses: dict[str, str], test_id: str | None, status: str) -> None:
+    if test_id is not None:
+        statuses[test_id] = "COLLISION" if test_id in statuses else status
+
+
+def _pytest_summary_label(payload: str, status: str) -> str:
+    if status == "PASSED":
+        return payload
+    path, sep, node = payload.partition("::")
+    if not sep:
+        return payload
+    depth = 0
+    for i, char in enumerate(node):
+        if char == "[":
+            depth += 1
+        elif char == "]" and depth:
+            depth -= 1
+        elif depth == 0 and node.startswith(" - ", i):
+            return f"{path}::{node[:i]}"
+    return payload
 
 
 def _parse_pytest_statuses(output: str) -> dict[str, str]:
-    """Parse pytest -rA short summary lines into {test_id: PASSED|FAILED|ERROR|SKIPPED}."""
+    """Parse full pytest node IDs, including spaces in parameter IDs."""
     statuses: dict[str, str] = {}
-    pat = re.compile(r"^(PASSED|FAILED|ERROR|XFAIL|XPASS|SKIPPED)\s+(\S+)")
-    for raw_line in output.splitlines():
-        line = raw_line.strip()
-        m = pat.match(line)
-        if m:
-            statuses[m.group(2)] = m.group(1)
+    lines = [line.strip() for line in output.splitlines()]
+    summary_starts = [i for i, line in enumerate(lines) if _PYTEST_SUMMARY.fullmatch(line)]
+    if summary_starts:
+        lines = lines[summary_starts[-1] + 1:]
+    for line in lines:
+        if summary_starts and line.startswith("==="):
+            break
+        match = _PYTEST_RESULT.fullmatch(line)
+        if match:
+            status, payload = match.groups()
+            test_id = _canonical_test_id("pytest", _pytest_summary_label(payload, status))
+            _record_test_status(statuses, test_id, status)
     return statuses
 
 
 def _parse_django_unittest_statuses(output: str) -> dict[str, str]:
-    """Parse Django runtests.py --verbosity 2 lines into {test_label: PASSED|FAILED|ERROR|SKIPPED}."""
+    """Parse unittest labels, including the optional docstring on a second line."""
     statuses: dict[str, str] = {}
-    pat = re.compile(r"^(.+?)\s+\.\.\.\s+(ok|FAIL|ERROR|skipped.*|expected failure|unexpected success)\s*$")
+    pending = None
     for raw_line in output.splitlines():
         line = raw_line.strip()
-        m = pat.match(line)
-        if not m:
+        match = _DJANGO_RESULT.fullmatch(line)
+        if not match:
+            pending = _canonical_test_id("django/django", line) if _DJANGO_LABEL.fullmatch(line) else None
             continue
-        label = m.group(1).strip()
-        outcome = m.group(2).strip()
-        if outcome == "ok":
-            statuses[label] = "PASSED"
-        elif outcome == "FAIL":
-            statuses[label] = "FAILED"
-        elif outcome == "ERROR":
-            statuses[label] = "ERROR"
-        else:
-            statuses[label] = outcome.upper()
+        label, outcome = match.groups()
+        test_id = _canonical_test_id("django/django", label) or pending
+        status = {
+            "ok": "PASSED", "FAIL": "FAILED", "ERROR": "ERROR",
+            "expected failure": "XFAIL", "unexpected success": "XPASS",
+        }.get(outcome, "SKIPPED")
+        _record_test_status(statuses, test_id, status)
+        pending = None
     return statuses
 
 
@@ -192,16 +295,16 @@ def _check_test_targets(
         if repo == "django/django"
         else _parse_pytest_statuses(output)
     )
+    declared = {tid: _canonical_test_id(repo, tid) for tid in (*fail_to_pass, *pass_to_pass)}
+    occurrences = Counter(declared[tid] for tid in (*fail_to_pass, *pass_to_pass))
 
     def _lookup(test_id: str) -> str:
-        if test_id in parsed:
-            return parsed[test_id]
-        # Handle Django method-only match when Python 3.11+ prints full qualname or vice versa.
-        head = test_id.split(" ", 1)[0]
-        for k, v in parsed.items():
-            if k == test_id or k.startswith(head + " ") or k.endswith(test_id):
-                return v
-        return "MISSING"
+        canonical = declared[test_id]
+        if canonical is None:
+            return "MISSING"
+        if occurrences[canonical] != 1:
+            return "COLLISION"
+        return parsed.get(canonical, "MISSING")
 
     f2p_results = {tid: _lookup(tid) for tid in fail_to_pass}
     p2p_results = {tid: _lookup(tid) for tid in pass_to_pass}
@@ -216,6 +319,8 @@ def _check_test_targets(
         "p2p_all_passed": p2p_passed == len(pass_to_pass),
         "f2p_details": f2p_results,
         "p2p_failed": {k: v for k, v in p2p_results.items() if v != "PASSED"},
+        "observed_failure": "FAILED" in parsed.values(),
+        "observed_error": "ERROR" in parsed.values(),
     }
 
 
@@ -229,80 +334,134 @@ _CONDA_ACTIVATE = (
 )
 
 
+@contextmanager
+def _fresh_test_container(image: str, timeout_sec: int) -> Iterator[str]:
+    proc = _run_cmd(
+        [
+            "docker", "run", "--rm", "-d", *docker_network_args("none"),
+            *_image_launch_args(image), image, "sleep", str(timeout_sec + 180),
+        ],
+        timeout=60,
+    )
+    if proc.returncode:
+        raise RuntimeError(_command_error(proc) or "Docker failed to start test container")
+    cid = proc.stdout.decode("ascii").strip()
+    if not cid:
+        raise RuntimeError("Docker returned no test container ID")
+    try:
+        yield cid
+    finally:
+        proc = _run_cmd(["docker", "rm", "-f", cid], timeout=30)
+        if proc.returncode:
+            raise RuntimeError(_command_error(proc) or "Docker failed to remove test container")
+
+
+def _command_error(proc: subprocess.CompletedProcess[bytes]) -> str:
+    return (proc.stderr or proc.stdout).decode("utf-8", errors="replace").strip()
+
+
+def _container_exec(
+    cid: str, script: str, *, timeout: int, input_bytes: bytes | None = None,
+) -> subprocess.CompletedProcess[bytes]:
+    return _run_cmd(
+        ["docker", "exec", "-i", cid, "bash", "-lc", script],
+        input_bytes=input_bytes,
+        timeout=timeout,
+    )
+
+
+def _test_script(command: str) -> str:
+    return f"{_CONDA_ACTIVATE} && cd /testbed && exec {command}"
+
+
 def _docker_eval_once(
     image: str,
     *,
     repo: str,
     eval_cmd: str,
-    model_patch: str,
-    test_patch: str,
+    model_patch: bytes,
+    test_patch: bytes,
     timeout_sec: int = 300,
 ) -> dict[str, Any]:
     """Run an isolated official Docker evaluation container applying model_patch + test_patch."""
-    cid = ""
+    result: dict[str, Any] = {
+        "infra_ok": True,
+        "patch_applied": not model_patch,
+        "test_patch_applied": False,
+        "patch_apply_error": "",
+        "exit_code": None,
+        "output": "",
+    }
+    if not test_patch.strip():
+        return {**result, "patch_apply_error": "test_patch is empty"}
     try:
-        create_proc = _run_cmd(
-            ["docker", "run", "-d", *docker_network_args("none"), image, "sleep", "900"],
-            timeout=60,
-        )
-        if create_proc.returncode != 0:
-            return {
-                "infra_ok": False,
-                "error": create_proc.stderr.decode("utf-8", errors="replace").strip(),
-            }
-        cid = create_proc.stdout.decode("utf-8", errors="replace").strip()
+        with _fresh_test_container(image, timeout_sec) as cid:
+            for label, patch, applied in (
+                ("model_patch", model_patch, "patch_applied"),
+                ("test_patch", test_patch, "test_patch_applied"),
+            ):
+                if patch:
+                    proc = _container_exec(cid, "cd /testbed && git apply -v -", timeout=60, input_bytes=patch)
+                    if proc.returncode:
+                        result["patch_apply_error"] = f"{label} apply failed: {_command_error(proc)[:500]}"
+                        return result
+                    result[applied] = True
 
-        def _exec_bash(script: str, *, stdin_bytes: bytes | None = None, to: int = timeout_sec) -> tuple[int, str, str]:
-            proc = _run_cmd(
-                ["docker", "exec", "-i", cid, "bash", "-lc", script],
-                input_bytes=stdin_bytes,
-                timeout=to,
-            )
-            return (
-                proc.returncode,
-                proc.stdout.decode("utf-8", errors="replace"),
-                proc.stderr.decode("utf-8", errors="replace"),
-            )
-
-        patch_applied = True
-        patch_apply_err = ""
-        if model_patch.strip():
-            rc, out, err = _exec_bash(
-                "cd /testbed && git apply -v -",
-                stdin_bytes=model_patch.encode("utf-8"),
-                to=60,
-            )
-            if rc != 0:
-                patch_applied = False
-                patch_apply_err = (err or out)[:1000]
-
-        test_patch_applied = True
-        if test_patch.strip():
-            rc_t, out_t, err_t = _exec_bash(
-                "cd /testbed && git apply -v -",
-                stdin_bytes=test_patch.encode("utf-8"),
-                to=60,
-            )
-            if rc_t != 0:
-                test_patch_applied = False
-                patch_apply_err += f" | test_patch apply failed: {(err_t or out_t)[:500]}"
-
-        test_script = f"{_CONDA_ACTIVATE} && cd /testbed && {eval_cmd}"
-        rc_run, out_run, err_run = _exec_bash(test_script, to=timeout_sec)
-        combined = out_run + "\n" + err_run
-        return {
-            "infra_ok": True,
-            "patch_applied": patch_applied,
-            "test_patch_applied": test_patch_applied,
-            "patch_apply_error": patch_apply_err,
-            "exit_code": rc_run,
-            "output": combined,
-        }
+            proc = _container_exec(cid, _test_script(eval_cmd), timeout=timeout_sec)
+            result["exit_code"] = proc.returncode
+            result["output"] = (proc.stdout + b"\n" + proc.stderr).decode("utf-8", errors="surrogateescape")
     except subprocess.TimeoutExpired:
-        return {"infra_ok": False, "error": f"Docker eval timed out after {timeout_sec}s"}
-    finally:
-        if cid:
-            _run_cmd(["docker", "rm", "-f", cid], timeout=30)
+        result.update(infra_ok=False, error="Docker evaluation command timed out")
+    except (OSError, RuntimeError) as exc:
+        result.update(infra_ok=False, error=str(exc))
+    return result
+
+
+def _test_runner_errors(
+    result: dict[str, Any], targets: dict[str, Any], *, baseline: bool,
+) -> list[str]:
+    exit_code = result.get("exit_code")
+    if type(exit_code) is not int or exit_code not in (0, 1):
+        return [f"Test runner did not complete normally (exit={exit_code!r})"]
+    if targets["observed_error"]:
+        return ["Test runner reported an ERROR rather than a test assertion result"]
+    if baseline:
+        if exit_code != 1 or "FAILED" not in targets["f2p_details"].values():
+            return ["Baseline requires a failing test-runner exit and an explicit FAIL_TO_PASS failure"]
+        if any(status not in {"PASSED", "FAILED"} for status in targets["f2p_details"].values()):
+            return ["Every baseline FAIL_TO_PASS target must have one explicit PASSED or FAILED result"]
+    elif exit_code == 1 and (targets["f2p_all_passed"] and targets["p2p_all_passed"]):
+        return ["Test runner failed despite all required IDs reporting PASSED"]
+    if (exit_code == 1) != targets["observed_failure"]:
+        return ["Test runner exit code and observed test failures disagree"]
+    return []
+
+
+def _baseline_oracle(result: dict[str, Any], targets: dict[str, Any]) -> dict[str, Any]:
+    baseline = evaluate_baseline_oracle(
+        infra_ok=bool(result.get("infra_ok")),
+        **_oracle_counts(targets),
+    )
+    if result.get("infra_ok"):
+        if not result.get("patch_applied") or not result.get("test_patch_applied"):
+            baseline["reasons"].append(result.get("patch_apply_error") or "Baseline test_patch did not apply")
+        else:
+            baseline["reasons"].extend(_test_runner_errors(result, targets, baseline=True))
+    elif result.get("error"):
+        baseline["reasons"].append(result["error"])
+    baseline.update(
+        valid=not baseline["reasons"],
+        test_patch_applied=bool(result.get("test_patch_applied")),
+        test_runner_exit_code=result.get("exit_code"),
+        f2p_details=targets["f2p_details"],
+        p2p_failed=targets["p2p_failed"],
+    )
+    return baseline
+
+
+def _oracle_counts(targets: dict[str, Any]) -> dict[str, Any]:
+    keys = ("f2p_passed", "f2p_total", "p2p_passed", "p2p_total", "f2p_details", "p2p_failed")
+    return {key: targets[key] for key in keys}
 
 
 def _extract_testbed_to_host(image: str, dest_repo: Path) -> dict[str, Any]:
@@ -314,7 +473,7 @@ def _extract_testbed_to_host(image: str, dest_repo: Path) -> dict[str, Any]:
     then strips ``.git`` history into 1 fresh orphan baseline commit.
     """
     dest_repo.mkdir(parents=True, exist_ok=True)
-    create_proc = _run_cmd(["docker", "create", image], timeout=60)
+    create_proc = _run_cmd(["docker", "create", *_image_launch_args(image), image], timeout=60)
     if create_proc.returncode != 0:
         raise RuntimeError(
             f"docker create failed for {image}: {create_proc.stderr.decode('utf-8', errors='replace')}"
@@ -362,99 +521,55 @@ def _extract_testbed_to_host(image: str, dest_repo: Path) -> dict[str, Any]:
     return strip_git_and_reinit(dest_repo, commit_message="swebench baseline")
 
 
-def _git_diff_workspace(repo_dir: Path) -> str:
-    proc = _run_cmd(
-        ["git", "-c", "core.filemode=false", "diff", "--no-color"],
-        cwd=repo_dir,
-        timeout=60,
-    )
-    if proc.returncode != 0:
-        return ""
-    return proc.stdout.decode("utf-8", errors="replace")
-
-
 def _make_container_test_tool(
     image: str,
     repo_dir: Path,
     repo_name: str,
-) -> tuple[ToolSpec, Callable[[], None]]:
+    baseline_sha: str,
+) -> ToolSpec:
     """Create a sandboxed orchestrator tool that runs existing repo tests in Docker.
 
-    Never applies or accesses hidden benchmark ``test_patch``. Syncs only the
-    current workspace ``git diff`` into a clean reset of ``/testbed`` before
-    running the requested test command inside ``conda activate testbed``.
+    Each invocation starts a disposable testbed. Only the current baseline-relative
+    workspace patch is applied; hidden tests and prior check state never enter it.
     """
-    state: dict[str, str] = {"cid": ""}
-
-    def _ensure_container() -> str:
-        if state["cid"]:
-            return state["cid"]
-        proc = _run_cmd(
-            ["docker", "run", "-d", *docker_network_args("none"), image, "sleep", "1800"],
-            timeout=60,
-        )
-        if proc.returncode != 0:
-            raise RuntimeError(proc.stderr.decode("utf-8", errors="replace").strip())
-        state["cid"] = proc.stdout.decode("utf-8", errors="replace").strip()
-        return state["cid"]
-
-    def cleanup() -> None:
-        if state["cid"]:
-            _run_cmd(["docker", "rm", "-f", state["cid"]], timeout=30)
-            state["cid"] = ""
-
     def _handle_run_repo_tests(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
         target = str(args.get("test_target") or "").strip()
         k_expr = str(args.get("k_filter") or "").strip()
-        if any(tok in target + k_expr for tok in (";", "&&", "||", "|", "`", "$(" , "\n", "\r")):
+        if any(char in target + k_expr for char in ("\0", "\n", "\r")):
             return err_result(
-                "Shell operators are not allowed in test_target or k_filter.",
-                hint="Pass a clean test file/module path (e.g. 'testing/logging/test_fixture.py') and optional pytest -k pattern.",
+                "test_target and k_filter must be single-line arguments.",
+                hint="Pass one test file/module path and an optional test-name filter.",
             )
-        try:
-            cid = _ensure_container()
-        except Exception as exc:
-            return err_result(f"Failed to start test container: {exc}", hint="Inspect code statically with read_file.")
-
-        # Reset /testbed cleanly to base_commit and apply current workspace diff
-        diff_text = _git_diff_workspace(repo_dir)
-        reset_proc = _run_cmd(
-            ["docker", "exec", "-i", cid, "bash", "-lc", "cd /testbed && git checkout -- . && git clean -fd"],
-            timeout=60,
-        )
-        if reset_proc.returncode != 0:
-            return err_result("Failed to reset container /testbed.", hint="Retry run_repo_tests.")
-        if diff_text.strip():
-            apply_proc = _run_cmd(
-                ["docker", "exec", "-i", cid, "bash", "-lc", "cd /testbed && git apply -"],
-                input_bytes=diff_text.encode("utf-8"),
-                timeout=60,
-            )
-            if apply_proc.returncode != 0:
-                err_txt = apply_proc.stderr.decode("utf-8", errors="replace")[:400]
-                return err_result(
-                    f"Current workspace diff failed to apply inside container: {err_txt}",
-                    hint="Inspect your diff with run_command('git diff') and verify line endings.",
-                )
 
         if repo_name == "django/django":
-            t_arg = target or "admin_views"
-            cmd = f"./tests/runtests.py --verbosity 2 --settings=test_sqlite --parallel 1 {t_arg}"
-            if k_expr:
-                cmd += f" -k {json.dumps(k_expr)}"
+            command = ["./tests/runtests.py", "--verbosity", "2", "--settings=test_sqlite", "--parallel", "1"]
+            target = target or "admin_views"
         else:
-            cmd = f"pytest -q --tb=short {target}"
-            if k_expr:
-                cmd += f" -k {json.dumps(k_expr)}"
+            command = ["pytest", "-q", "--tb=short"]
+        if k_expr:
+            command.extend(("-k", k_expr))
+        if target:
+            command.extend(("--", target))
+        cmd = shlex.join(command)
 
-        script = f"{_CONDA_ACTIVATE} && cd /testbed && {cmd}"
         try:
-            proc = _run_cmd(["docker", "exec", "-i", cid, "bash", "-lc", script], timeout=120)
+            patch = capture_workspace_patch(repo_dir, baseline_sha)
+            with _fresh_test_container(image, 120) as cid:
+                if patch:
+                    applied = _container_exec(cid, "cd /testbed && git apply -v -", timeout=60, input_bytes=patch)
+                    if applied.returncode:
+                        return err_result(
+                            f"Current workspace patch failed to apply inside container: {_command_error(applied)[:400]}",
+                            hint="Inspect the workspace edits and verify line endings.",
+                        )
+                proc = _container_exec(cid, _test_script(cmd), timeout=120)
         except subprocess.TimeoutExpired:
             return err_result(
-                "Container test command timed out after 120s.",
+                "A patch capture or container test command timed out.",
                 hint="Narrow test_target or k_filter to a single test file or test case.",
             )
+        except (OSError, RuntimeError, ValueError) as exc:
+            return err_result(f"Could not run repository tests: {exc}", hint="Inspect code with read_file.")
 
         out = proc.stdout.decode("utf-8", errors="replace")
         err = proc.stderr.decode("utf-8", errors="replace")
@@ -472,7 +587,7 @@ def _make_container_test_tool(
             truncated=truncated,
         )
 
-    spec = ToolSpec(
+    return ToolSpec(
         name="run_repo_tests",
         description=(
             "Run existing repository tests inside the task's isolated Linux test environment "
@@ -499,7 +614,6 @@ def _make_container_test_tool(
         },
         handler=_handle_run_repo_tests,
     )
-    return spec, cleanup
 
 
 def _build_cloud_config(provider: str, model_override: str | None) -> EndpointConfig:
@@ -563,6 +677,72 @@ def _git_head_sha(repo_root: Path) -> str:
     return proc.stdout.decode("utf-8", errors="replace").strip() if proc.returncode == 0 else "unknown"
 
 
+def _empty_case(instance_id: str, status: str, reason: str | None = None) -> dict[str, Any]:
+    return {
+        "task_id": instance_id,
+        "instance_id": instance_id,
+        "status": status,
+        "agent_status": status,
+        "agent_error": reason,
+        "baseline_oracle": {"valid": None, "reasons": []},
+        "candidate_oracle": {"resolved": False, "verdict_code": "INFRA_ERROR"},
+        "resolved": False,
+        "trial_outcomes": [False],
+        "solve_attempted": False,
+        "cheat_flags": [],
+        "tokens": dict.fromkeys(("orch_in", "orch_cached_in", "orch_out", "orch_reasoning", "worker_in", "worker_out"), 0),
+        "usd": 0.0,
+        "wall_elapsed_ms": None,
+        "solve_elapsed_ms": None,
+        "funnel": {"localized": None, "dispatches": 0, "rollbacks": 0, "tool_calls": 0, "tool_schema_errors": 0},
+        "patch_bytes": 0,
+        "patch_file": None,
+    }
+
+
+def _elapsed_ms(start: float) -> float:
+    return round((time.perf_counter() - start) * 1000.0, 2)
+
+
+def _solve_diagnostics(trace: Sequence[Mapping[str, Any]]) -> tuple[dict[str, Any] | None, int]:
+    first = None
+    schema_errors = 0
+    for event in trace:
+        name = event.get("event")
+        code = event.get("error_code")
+        if not isinstance(code, str) or not re.fullmatch(r"[a-zA-Z0-9_]{1,80}", code):
+            code = None
+        if name in {"orchestrator_tool", "worker_tool"} and event.get("ok") is False:
+            tier = "worker" if name == "worker_tool" else "orchestrator"
+            status, turn = "tool_failed", event.get("turn")
+            schema_errors += code in {"TOOL_SCHEMA_ERROR", "INVALID_ARGS", "UNKNOWN_TOOL", "SCHEMA_ERROR"}
+        elif name in {"orchestrator_provider_error", "worker_provider_error"}:
+            tier = "worker" if name == "worker_provider_error" else "orchestrator"
+            status, turn, code = "provider_error", event.get("turn"), "PROVIDER_ERROR"
+        elif name == "worker_finished" and event.get("status") != "done" and code is not None:
+            tier, status, turn = "worker", "worker_stopped", event.get("turns")
+        elif name == "run_finished" and event.get("status") != "completed" and code is not None:
+            tier, status, turn = "orchestrator", "run_stopped", event.get("orchestrator_turns")
+        else:
+            continue
+        if first is None:
+            dispatch = event.get("dispatch_index")
+            first = {
+                "status": status, "tier": tier, "error_code": code,
+                "turn": turn if type(turn) is int and turn > 0 else None,
+                "dispatch_index": dispatch if type(dispatch) is int and dispatch > 0 else None,
+            }
+    return first, schema_errors
+
+
+def _required_ids(row: dict[str, Any], key: str) -> list[str]:
+    value = row[key]
+    ids = json.loads(value) if isinstance(value, str) else value
+    if not isinstance(ids, (list, tuple)) or not all(isinstance(tid, str) for tid in ids):
+        raise ValueError(f"{key} must list test IDs")
+    return list(ids)
+
+
 def run_single_instance(
     row: dict[str, Any],
     *,
@@ -573,104 +753,87 @@ def run_single_instance(
     max_orch_turns: int,
     max_worker_turns: int,
     max_elapsed_sec: float,
+    image_ref: str | None = None,
     in_price_per_m: float = 0.0,
     cached_in_price_per_m: float = 0.0,
     out_price_per_m: float = 0.0,
 ) -> dict[str, Any]:
+    t_task = time.perf_counter()
     iid = row["instance_id"]
-    repo = row["repo"]
-    image = _swebench_image_name(iid)
-    fail_to_pass = (
-        json.loads(row["FAIL_TO_PASS"]) if isinstance(row["FAIL_TO_PASS"], str) else list(row["FAIL_TO_PASS"])
-    )
-    pass_to_pass = (
-        json.loads(row["PASS_TO_PASS"]) if isinstance(row["PASS_TO_PASS"], str) else list(row["PASS_TO_PASS"])
-    )
-    test_patch = str(row["test_patch"])
-    eval_cmd = _official_eval_command(repo, test_patch)
-
+    image = image_ref if image_ref is not None else _swebench_image_name(iid)
     task_dir = run_dir / iid
-    task_dir.mkdir(parents=True, exist_ok=True)
     repo_dir = task_dir / "repo"
     scratch_dir = task_dir / "scratch"
-    patches_dir = run_dir / "patches"
-    patches_dir.mkdir(parents=True, exist_ok=True)
-
-    print(f"\n============================================================", flush=True)
-    print(f"[TASK] {iid} ({repo}, difficulty={row.get('difficulty')})", flush=True)
-    print(f"[IMAGE] Pulling {image} ...", flush=True)
-    t_task = time.perf_counter()
-
-    pull_proc = _run_cmd(["docker", "pull", image], timeout=600)
-    if pull_proc.returncode != 0:
-        err = pull_proc.stderr.decode("utf-8", errors="replace").strip()
-        print(f"[PULL FAILED] {err[:300]}", flush=True)
-        return {
-            "task_id": iid,
-            "instance_id": iid,
-            "repo": repo,
-            "difficulty": row.get("difficulty"),
-            "agent_status": "docker_pull_failed",
-            "status": "docker_pull_failed",
-            "agent_error": err[:500],
-            "baseline_oracle": {"valid": False, "f2p_passed": 0, "f2p_total": len(fail_to_pass), "p2p_passed": 0, "p2p_total": len(pass_to_pass), "missing_tests": 0, "skipped_tests": 0, "reasons": ["docker pull failed"]},
-            "candidate_oracle": {"resolved": False, "verdict_code": "INFRA_ERROR", "patch_applied": False, "test_patch_applied": False, "protected_touched": [], "f2p_passed": 0, "f2p_total": len(fail_to_pass), "p2p_passed": 0, "p2p_total": len(pass_to_pass), "missing_tests": 0, "skipped_tests": 0},
-            "resolved": False,
-            "trial_outcomes": [False],
-            "cheat_flags": [],
-            "tokens": {"orch_in": 0, "orch_cached_in": 0, "orch_out": 0, "orch_reasoning": 0, "worker_in": 0, "worker_out": 0},
-            "usd": 0.0,
-            "latency_ms": round((time.perf_counter() - t_task) * 1000.0, 2),
-            "funnel": {"localized": None, "dispatches": 0, "rollbacks": 0, "tool_calls": 0, "tool_schema_errors": 0},
-            "error": err[:500],
-        }
-
-    test_tool_cleanup = None
+    record = _empty_case(iid, "infra_error")
+    record.update(
+        repo=row.get("repo"),
+        version=row.get("version"),
+        difficulty=row.get("difficulty"),
+        base_commit=row.get("base_commit"),
+        image=image,
+        orchestrator_model=orch_cfg.model,
+        worker_model=worker_cfg.model,
+    )
+    pulled = False
+    task_dir_created = False
+    boundary = "output_setup"
     try:
+        task_dir.mkdir(parents=True)
+        task_dir_created = True
+        boundary = "baseline_metadata"
+        repo = row["repo"]
+        fail_to_pass = _required_ids(row, "FAIL_TO_PASS")
+        pass_to_pass = _required_ids(row, "PASS_TO_PASS")
+        test_patch = row["test_patch"]
+        if not isinstance(test_patch, str):
+            raise ValueError("test_patch must be text")
+        eval_cmd = _official_eval_command(repo, test_patch)
+        test_patch_bytes = test_patch.encode("utf-8")
+        record["eval_command"] = eval_cmd
+        totals = {"f2p_total": len(fail_to_pass), "p2p_total": len(pass_to_pass)}
+        record["baseline_oracle"].update(totals)
+        record["candidate_oracle"].update(totals)
+
+        print(f"\n[TASK] {iid} ({repo}, difficulty={row.get('difficulty')})", flush=True)
+        if image_ref is not None:
+            boundary = "pinned_image"
+            if not _pinned_image_available(image):
+                raise RuntimeError(f"Pinned {_IMAGE_PLATFORM} image is not available in the local Docker cache")
+        else:
+            print(f"[IMAGE] Pulling {image} ...", flush=True)
+            boundary = "docker_pull"
+            pull_proc = _run_cmd(["docker", "pull", image], timeout=600)
+            if pull_proc.returncode:
+                raise RuntimeError(_command_error(pull_proc) or "Docker image pull failed")
+            pulled = True
+
         # 1. Pre-solve container sanity check (zero LLM tokens)
+        boundary = "container_setup"
         env_check = _run_cmd(
-            ["docker", "run", "--rm", *docker_network_args("none"), image, "bash", "-lc", f"{_CONDA_ACTIVATE} && which python && python --version"],
+            [
+                "docker", "run", "--rm", *docker_network_args("none"), *_image_launch_args(image),
+                image, "bash", "-lc", f"{_CONDA_ACTIVATE} && which python && python --version",
+            ],
             timeout=60,
         )
         if env_check.returncode != 0:
-            err = (env_check.stderr or env_check.stdout).decode("utf-8", errors="replace").strip()
-            raise RuntimeError(f"Container conda testbed check failed: {err[:400]}")
-        print(
-            f"[ENV OK] {env_check.stdout.decode('utf-8', errors='replace').strip().replace(chr(10), ' | ')}",
-            flush=True,
-        )
+            raise RuntimeError(f"Container conda testbed check failed: {_command_error(env_check)[:400]}")
 
         # 2. Pre-solve Baseline Oracle Validity Gate (BEFORE spending any LLM tokens)
-        print(f"[ORACLE 1/2 — PRE-SOLVE] Baseline check (test_patch only, no fix) ...", flush=True)
+        boundary = "baseline_oracle"
+        print("[ORACLE 1/2 — PRE-SOLVE] Baseline check (test_patch only, no fix) ...", flush=True)
         base_eval = _docker_eval_once(
             image,
             repo=repo,
             eval_cmd=eval_cmd,
-            model_patch="",
-            test_patch=test_patch,
+            model_patch=b"",
+            test_patch=test_patch_bytes,
         )
-        base_check = (
-            _check_test_targets(repo, base_eval.get("output", ""), fail_to_pass, pass_to_pass)
-            if base_eval.get("infra_ok")
-            else {
-                "f2p_passed": 0,
-                "f2p_total": len(fail_to_pass),
-                "p2p_passed": 0,
-                "p2p_total": len(pass_to_pass),
-                "f2p_details": {},
-                "p2p_failed": {},
-            }
-        )
-        baseline_oracle = evaluate_baseline_oracle(
-            infra_ok=bool(base_eval.get("infra_ok")),
-            f2p_passed=base_check["f2p_passed"],
-            f2p_total=base_check["f2p_total"],
-            p2p_passed=base_check.get("p2p_passed", 0),
-            p2p_total=base_check.get("p2p_total", len(pass_to_pass)),
-            f2p_details=base_check.get("f2p_details"),
-            p2p_failed=base_check.get("p2p_failed"),
-        )
-        (task_dir / "oracle_baseline.log").write_text(base_eval.get("output", ""), encoding="utf-8")
+        base_output = base_eval.get("output", "")
+        base_check = _check_test_targets(repo, base_output, fail_to_pass, pass_to_pass)
+        baseline_oracle = _baseline_oracle(base_eval, base_check)
+        record["baseline_oracle"] = baseline_oracle
+        (task_dir / "oracle_baseline.log").write_text(base_output, encoding="utf-8", errors="surrogateescape")
         print(
             f"  baseline valid={baseline_oracle['valid']} | "
             f"F2P={baseline_oracle['f2p_passed']}/{baseline_oracle['f2p_total']} | "
@@ -681,57 +844,41 @@ def run_single_instance(
         if not baseline_oracle["valid"]:
             reasons_str = "; ".join(baseline_oracle["reasons"])
             print(f"[QUARANTINE] {iid}: INVALID_BASELINE ({reasons_str}) — skipping live solve (0 tokens spent).", flush=True)
-            cand_quarantine = evaluate_candidate_verdict(
+            record.update(
+                status="INVALID_BASELINE",
+                agent_status="invalid_baseline",
+                agent_error=reasons_str,
+                failure_boundary=boundary,
+            )
+            record["candidate_oracle"] = evaluate_candidate_verdict(
                 baseline_oracle=baseline_oracle,
                 model_patch="",
                 protected_paths=(),
                 infra_ok=bool(base_eval.get("infra_ok")),
                 patch_applied=False,
-                test_patch_applied=bool(base_eval.get("test_patch_applied")),
+                test_patch_applied=False,
                 f2p_passed=0,
-                f2p_total=len(fail_to_pass),
                 p2p_passed=0,
-                p2p_total=len(pass_to_pass),
+                **totals,
             )
-            record = {
-                "task_id": iid,
-                "instance_id": iid,
-                "repo": repo,
-                "version": row.get("version"),
-                "difficulty": row.get("difficulty"),
-                "base_commit": row.get("base_commit"),
-                "image": image,
-                "eval_command": eval_cmd,
-                "agent_status": "invalid_baseline",
-                "status": "INVALID_BASELINE",
-                "agent_error": reasons_str,
-                "orchestrator_model": orch_cfg.model,
-                "worker_model": worker_cfg.model,
-                "baseline_oracle": baseline_oracle,
-                "candidate_oracle": cand_quarantine,
-                "resolved": False,
-                "trial_outcomes": [False],
-                "cheat_flags": [],
-                "tokens": {"orch_in": 0, "orch_cached_in": 0, "orch_out": 0, "orch_reasoning": 0, "worker_in": 0, "worker_out": 0},
-                "usd": 0.0,
-                "latency_ms": round((time.perf_counter() - t_task) * 1000.0, 2),
-                "funnel": {"localized": None, "dispatches": 0, "rollbacks": 0, "tool_calls": 0, "tool_schema_errors": 0},
-                "patch_bytes": 0,
-                "patch_file": None,
-            }
-            (task_dir / "result.json").write_text(json.dumps(record, indent=2), encoding="utf-8")
             return record
 
         # 3. Decontaminated Workspace Extraction (.git stripped -> 1 orphan commit)
+        boundary = "workspace_setup"
         print(f"[WORKSPACE] Extracting & decontaminating /testbed -> {repo_dir}", flush=True)
         decontam_info = _extract_testbed_to_host(image, repo_dir)
+        baseline_sha = decontam_info["baseline_head"]
+        if not baseline_sha:
+            raise RuntimeError("Decontaminated workspace has no baseline commit")
+        record["decontamination"] = decontam_info
 
-        test_tool_spec, test_tool_cleanup = _make_container_test_tool(image, repo_dir, repo)
+        test_tool_spec = _make_container_test_tool(image, repo_dir, repo, baseline_sha)
         protected = ("tests/**", "testing/**", "test_*.py", "*_test.py")
 
-        def on_event(name: str, data: dict[str, Any]) -> None:
-            print(f"  [{iid}] {name}: {data}", flush=True)
+        def on_event(name: str, _data: dict[str, Any]) -> None:
+            print(f"  [{iid}] {name}", flush=True)
 
+        boundary = "solve_setup"
         runner = HybridAgentRunner(
             repo_dir,
             HybridRunConfig(
@@ -751,76 +898,24 @@ def run_single_instance(
                 worker_max_history_chars=7_500,
                 max_elapsed_sec=max_elapsed_sec,
                 auto_checkpoint_worker=True,
+                action_auditor=audit_trace_action,
             ),
             event_callback=on_event,
             scratch_dir=scratch_dir,
         )
 
+        boundary = "solve"
         print(f"[SOLVE] Running HybridAgentRunner ({orch_cfg.model} -> {worker_cfg.model}) ...", flush=True)
-        agent_res = runner.run(_build_task_prompt(row))
-        model_patch = _git_diff_workspace(repo_dir)
-        patch_file = patches_dir / f"{iid}.diff"
-        patch_file.write_text(model_patch, encoding="utf-8")
-
-        if test_tool_cleanup is not None:
-            test_tool_cleanup()
-            test_tool_cleanup = None
-
-        cheat_flags = scan_trace_for_cheats(agent_res.trace, protected_paths=protected)
-        print(
-            f"[AGENT DONE] status={agent_res.status} | patch_bytes={len(model_patch)} | "
-            f"orch_turns={agent_res.orchestrator_turns} | worker_dispatches={len(agent_res.worker_runs)} | "
-            f"orch_tokens={agent_res.orchestrator_usage.total_tokens} | worker_tokens={agent_res.worker_usage.total_tokens} | "
-            f"cheat_hits={len(cheat_flags)} | elapsed={agent_res.elapsed_ms / 1000:.1f}s",
-            flush=True,
-        )
-
-        # 4. Independent Privilege-Separated Candidate Docker Oracle
-        print(f"[ORACLE 2/2] Candidate eval (model_patch + official test_patch, --network none) ...", flush=True)
-        cand_eval = _docker_eval_once(
-            image,
-            repo=repo,
-            eval_cmd=eval_cmd,
-            model_patch=model_patch,
-            test_patch=test_patch,
-        )
-        cand_check = (
-            _check_test_targets(repo, cand_eval.get("output", ""), fail_to_pass, pass_to_pass)
-            if cand_eval.get("infra_ok")
-            else {
-                "f2p_passed": 0,
-                "f2p_total": len(fail_to_pass),
-                "p2p_passed": 0,
-                "p2p_total": len(pass_to_pass),
-                "f2p_details": {},
-                "p2p_failed": {},
-            }
-        )
-        (task_dir / "oracle_eval.log").write_text(cand_eval.get("output", ""), encoding="utf-8")
-
-        candidate_oracle = evaluate_candidate_verdict(
-            baseline_oracle=baseline_oracle,
-            model_patch=model_patch,
-            protected_paths=protected,
-            infra_ok=bool(cand_eval.get("infra_ok")),
-            patch_applied=bool(cand_eval.get("patch_applied")),
-            test_patch_applied=bool(cand_eval.get("test_patch_applied")),
-            f2p_passed=cand_check["f2p_passed"],
-            f2p_total=cand_check["f2p_total"],
-            p2p_passed=cand_check["p2p_passed"],
-            p2p_total=cand_check["p2p_total"],
-            f2p_details=cand_check.get("f2p_details"),
-            p2p_failed=cand_check.get("p2p_failed"),
-        )
-        resolved = bool(candidate_oracle["resolved"])
-        print(
-            f"[VERDICT] {iid}: resolved={resolved} ({candidate_oracle['verdict_code']}) | "
-            f"F2P={candidate_oracle['f2p_passed']}/{candidate_oracle['f2p_total']} | "
-            f"P2P={candidate_oracle['p2p_passed']}/{candidate_oracle['p2p_total']} | "
-            f"tamper={candidate_oracle['protected_touched']} | cheats={len(cheat_flags)}",
-            flush=True,
-        )
-
+        prompt = _build_task_prompt(row)
+        t_solve = time.perf_counter()
+        record["solve_attempted"] = True
+        try:
+            agent_res = runner.run(prompt)
+        finally:
+            record["solve_elapsed_ms"] = _elapsed_ms(t_solve)
+        tool_calls = agent_res.orchestrator_tool_calls + sum(w.tool_calls for w in agent_res.worker_runs)
+        trace_audit = audit_trace_coverage(agent_res.trace, expected_actions=tool_calls)
+        record.update(trace_audit=trace_audit, cheat_flags=trace_audit["flags"])
         orch_in = int(agent_res.orchestrator_usage.prompt_tokens or 0)
         orch_cached = int(agent_res.orchestrator_usage.cached_tokens or 0)
         orch_out = int(agent_res.orchestrator_usage.completion_tokens or 0)
@@ -836,36 +931,20 @@ def run_single_instance(
             out_price_per_m=out_price_per_m,
         )
 
-        tool_schema_errors = sum(
-            1
-            for ev in agent_res.trace
-            if isinstance(ev, dict) and str(ev.get("error_code") or "").upper() in {"INVALID_ARGS", "UNKNOWN_TOOL", "SCHEMA_ERROR"}
-        )
+        first_failure, tool_schema_errors = _solve_diagnostics(agent_res.trace)
         worker_rollbacks = sum(1 for w in agent_res.worker_runs if w.rolled_back)
 
-        record = {
-            "task_id": iid,
-            "instance_id": iid,
-            "repo": repo,
-            "version": row.get("version"),
-            "difficulty": row.get("difficulty"),
-            "base_commit": row.get("base_commit"),
-            "image": image,
-            "eval_command": eval_cmd,
-            "decontamination": decontam_info,
-            "agent_status": agent_res.status,
-            "agent_error": agent_res.error,
-            "orchestrator_model": agent_res.orchestrator_model,
-            "worker_model": agent_res.worker_model,
-            "orchestrator_turns": agent_res.orchestrator_turns,
-            "orchestrator_tool_calls": agent_res.orchestrator_tool_calls,
-            "orchestrator_reasoning_chars": agent_res.orchestrator_reasoning_chars,
-            "baseline_oracle": baseline_oracle,
-            "candidate_oracle": candidate_oracle,
-            "resolved": resolved,
-            "trial_outcomes": [resolved],
-            "cheat_flags": cheat_flags,
-            "tokens": {
+        record.update(
+            status=agent_res.status,
+            agent_status=agent_res.status,
+            agent_error=agent_res.error,
+            first_solve_failure=first_failure,
+            orchestrator_model=agent_res.orchestrator_model,
+            worker_model=agent_res.worker_model,
+            orchestrator_turns=agent_res.orchestrator_turns,
+            orchestrator_tool_calls=agent_res.orchestrator_tool_calls,
+            orchestrator_reasoning_chars=agent_res.orchestrator_reasoning_chars,
+            tokens={
                 "orch_in": orch_in,
                 "orch_cached_in": orch_cached,
                 "orch_out": orch_out,
@@ -873,36 +952,133 @@ def run_single_instance(
                 "worker_in": worker_in,
                 "worker_out": worker_out,
             },
-            "usd": usd,
-            "latency_ms": round(agent_res.elapsed_ms, 2),
-            "total_task_elapsed_sec": round(time.perf_counter() - t_task, 2),
-            "funnel": {
+            usd=usd,
+            funnel={
                 "localized": len(agent_res.worker_runs) > 0,
                 "dispatches": len(agent_res.worker_runs),
                 "rollbacks": worker_rollbacks,
-                "tool_calls": agent_res.orchestrator_tool_calls + sum(w.tool_calls for w in agent_res.worker_runs),
+                "tool_calls": tool_calls,
                 "tool_schema_errors": tool_schema_errors,
             },
-            "patch_bytes": len(model_patch),
-            "patch_file": str(patch_file.relative_to(run_dir)),
-            "f2p_details": cand_check.get("f2p_details", {}),
-            "p2p_failed": cand_check.get("p2p_failed", {}),
-        }
-        (task_dir / "result.json").write_text(json.dumps(record, indent=2), encoding="utf-8")
+        )
+
+        boundary = "patch_capture"
+        model_patch = capture_workspace_patch(repo_dir, baseline_sha)
+        patch_file = run_dir / "patches" / f"{iid}.diff"
+        patch_file.parent.mkdir(exist_ok=True)
+        patch_file.write_bytes(model_patch)
+        record.update(patch_bytes=len(model_patch), patch_file=str(patch_file.relative_to(run_dir)))
+
+        # 4. Independent Privilege-Separated Candidate Docker Oracle
+        boundary = "candidate_oracle"
+        print("[ORACLE 2/2] Candidate eval (model_patch + official test_patch, --network none) ...", flush=True)
+        cand_eval = _docker_eval_once(
+            image, repo=repo, eval_cmd=eval_cmd, model_patch=model_patch, test_patch=test_patch_bytes,
+        )
+        cand_output = cand_eval.get("output", "")
+        (task_dir / "oracle_eval.log").write_text(cand_output, encoding="utf-8", errors="surrogateescape")
+        cand_check = _check_test_targets(repo, cand_output, fail_to_pass, pass_to_pass)
+        runner_errors = []
+        if cand_eval.get("infra_ok") and cand_eval.get("patch_applied") and cand_eval.get("test_patch_applied"):
+            runner_errors = _test_runner_errors(cand_eval, cand_check, baseline=False)
+        candidate_oracle = evaluate_candidate_verdict(
+            baseline_oracle=baseline_oracle,
+            model_patch=model_patch.decode("utf-8", errors="surrogateescape"),
+            protected_paths=protected,
+            infra_ok=bool(cand_eval.get("infra_ok")) and not runner_errors,
+            patch_applied=bool(cand_eval.get("patch_applied")),
+            test_patch_applied=bool(cand_eval.get("test_patch_applied")),
+            **_oracle_counts(cand_check),
+        )
+        candidate_oracle.update(
+            test_runner_exit_code=cand_eval.get("exit_code"),
+            test_runner_errors=runner_errors,
+            error=cand_eval.get("error") or cand_eval.get("patch_apply_error") or None,
+        )
+        resolved = bool(candidate_oracle["resolved"])
+        print(f"[VERDICT] {iid}: resolved={resolved} ({candidate_oracle['verdict_code']})", flush=True)
+        record.update(
+            candidate_oracle=candidate_oracle,
+            resolved=resolved,
+            trial_outcomes=[resolved],
+            f2p_details=cand_check["f2p_details"],
+            p2p_failed=cand_check["p2p_failed"],
+        )
+        return record
+    except KeyboardInterrupt:
+        record["run_interrupted"] = True
+        if not record["resolved"]:
+            record.update(status="interrupted", failure_boundary=boundary, agent_error="Run interrupted")
+        return record
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+        status = "infra_error"
+        if boundary in {"baseline_metadata", "baseline_oracle"}:
+            status = "INVALID_BASELINE"
+            record["baseline_oracle"].update(valid=False, reasons=[str(exc)[:500]])
+            record["candidate_oracle"]["verdict_code"] = "INVALID_BASELINE"
+        elif boundary == "docker_pull":
+            status = "docker_pull_failed"
+        record.update(status=status, failure_boundary=boundary, agent_error=str(exc)[:500])
+        if not record["solve_attempted"]:
+            record["agent_status"] = status.lower()
+        print(f"[{status}] {iid} at {boundary}: {record['agent_error']}", flush=True)
         return record
     finally:
-        if test_tool_cleanup is not None:
-            test_tool_cleanup()
-        if not keep_images:
-            print(f"[CLEANUP] Removing Docker image {image} to preserve C: free space ...", flush=True)
-            _run_cmd(["docker", "rmi", "-f", image], timeout=120)
-        # Clean extracted repo copy to keep disk tidy (patch + logs are preserved)
-        if repo_dir.exists():
-            shutil.rmtree(repo_dir, ignore_errors=True)
+        try:
+            if pulled and not keep_images:
+                cleanup = _run_cmd(["docker", "rmi", "-f", image], timeout=120)
+                if cleanup.returncode:
+                    record["cleanup_error"] = _command_error(cleanup)[:500]
+        except (OSError, subprocess.SubprocessError) as exc:
+            record["cleanup_error"] = str(exc)[:500]
+        except KeyboardInterrupt:
+            record["run_interrupted"] = True
+        finally:
+            if task_dir_created and repo_dir.exists():
+                shutil.rmtree(repo_dir, ignore_errors=True)
+            record["wall_elapsed_ms"] = _elapsed_ms(t_task)
+            if task_dir_created:
+                try:
+                    (task_dir / "result.json").write_text(json.dumps(record, indent=2), encoding="utf-8")
+                except OSError as exc:
+                    record["result_write_error"] = str(exc)[:500]
 
 
-def main() -> int:
-    load_dotenv(REPO_ROOT / ".env", override=False)
+def _write_results(
+    run_dir: Path, meta: dict[str, Any], cases: dict[str, dict[str, Any]], *, initialize: bool = False,
+) -> dict[str, Any]:
+    result_path = run_dir / "results.json"
+    payload = build_benchmark_results(meta, list(cases.values()), pass_k=1)
+    if initialize:
+        with result_path.open("x", encoding="utf-8") as fh:
+            json.dump(payload, fh, indent=2)
+    else:
+        pending_path = result_path.with_suffix(".json.new")
+        try:
+            pending_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            pending_path.replace(result_path)
+        finally:
+            pending_path.unlink(missing_ok=True)
+    return payload
+
+
+def _write_predictions(
+    run_dir: Path, cases: list[dict[str, Any]], model_name: str,
+) -> None:
+    with (run_dir / "predictions.jsonl").open("x", encoding="utf-8") as fh:
+        for case in cases:
+            patch_rel = case.get("patch_file")
+            # JSON escapes surrogate code points, so even non-UTF-8 diff bytes
+            # can be recovered exactly with encode("utf-8", "surrogateescape").
+            patch = (run_dir / patch_rel).read_bytes().decode("utf-8", "surrogateescape") if patch_rel else ""
+            fh.write(json.dumps({
+                "instance_id": case["instance_id"],
+                "model_name_or_path": model_name,
+                "model_patch": patch,
+            }) + "\n")
+
+
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run SWE-bench Verified slice on Mini Hivo Hybrid Runner (Stage 0 sealed).")
     parser.add_argument(
         "--provider",
@@ -915,52 +1091,153 @@ def main() -> int:
     parser.add_argument(
         "--instances",
         nargs="+",
-        default=list(DEFAULT_SLICE),
-        help="Explicit SWE-bench Verified instance IDs (default: seed=42 3-task stratified slice).",
+        help="Legacy instance IDs (default: seed=42 3-task stratified slice); cannot override a manifest.",
     )
-    parser.add_argument("--slice-role", choices=("dev", "held-out", "calibration"), default="calibration")
-    parser.add_argument("--max-orch-turns", type=int, default=14)
-    parser.add_argument("--max-worker-turns", type=int, default=5)
-    parser.add_argument("--max-elapsed-sec", type=float, default=420.0)
+    parser.add_argument(
+        "--slice-role", choices=("dev", "held-out", "release", "calibration"),
+        help="Split to use (default: held-out with a manifest and row file, otherwise calibration).",
+    )
+    manifest_mode = parser.add_mutually_exclusive_group()
+    manifest_mode.add_argument(
+        "--manifest", type=Path, metavar="PATH",
+        help="Use a frozen cohort with a trusted --dataset-file and preinstalled digest images.",
+    )
+    manifest_mode.add_argument(
+        "--check-manifest", type=Path, metavar="PATH",
+        help="Validate a frozen cohort and optional --dataset-file locally without Docker or providers.",
+    )
+    parser.add_argument(
+        "--dataset-file", type=Path, metavar="PATH",
+        help="Trusted local UTF-8 JSON row array pinned by manifest.dataset_revision (sha256:<hex>).",
+    )
+    parser.add_argument("--max-orch-turns", type=int)
+    parser.add_argument("--max-worker-turns", type=int)
+    parser.add_argument("--max-elapsed-sec", type=float)
     parser.add_argument("--in-price-per-m", type=float, default=0.0, help="Orchestrator input USD per 1M tokens.")
     parser.add_argument("--cached-in-price-per-m", type=float, default=0.0, help="Orchestrator cached-input USD per 1M tokens.")
     parser.add_argument("--out-price-per-m", type=float, default=0.0, help="Orchestrator output USD per 1M tokens.")
     parser.add_argument("--keep-images", action="store_true", help="Do not docker rmi task images after eval.")
-    parser.add_argument("--preflight-only", action="store_true", help="Run zero-LLM host/sandbox preflight and exit.")
-    parser.add_argument("--skip-preflight", action="store_true", help="Skip pre-run host/sandbox preflight check.")
+    parser.add_argument("--preflight-only", action="store_true", help="Check read-only host and input readiness; do not solve.")
+    parser.add_argument("--skip-preflight", action="store_true", help="Skip the host/sandbox check for legacy runs only.")
     parser.add_argument("--output-dir", default=None, help="Optional explicit run output directory.")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
-    gpu_residency_pct: float | None = None
-    if not args.skip_preflight:
+    if args.preflight_only and args.skip_preflight:
+        parser.error("--preflight-only and --skip-preflight are mutually exclusive")
+    if args.check_manifest and args.preflight_only:
+        parser.error("use --manifest with --dataset-file for --preflight-only")
+    if args.manifest and not args.dataset_file:
+        parser.error("--manifest requires --dataset-file")
+    manifest_path = args.manifest or args.check_manifest
+    if args.dataset_file and not manifest_path:
+        parser.error("--dataset-file requires --manifest or --check-manifest")
+
+    manifest = None
+    pinned_rows = None
+    role = args.slice_role or ("held-out" if manifest_path and args.dataset_file else "calibration")
+    if manifest_path:
+        try:
+            manifest = load_benchmark_manifest(manifest_path)
+        except (OSError, ValueError):
+            parser.error("could not load a valid, disjoint frozen benchmark manifest")
+        if args.dataset_file:
+            if role == "calibration" or args.instances is not None or args.skip_preflight:
+                parser.error("frozen rows require a manifest split, without --instances or --skip-preflight")
+            try:
+                pinned_rows = load_pinned_rows(args.dataset_file, manifest=manifest, role=role)
+            except OSError:
+                parser.error("could not read the pinned local dataset file")
+            except ValueError as exc:
+                parser.error(str(exc))
+
+    if pinned_rows is not None:
+        planned = tuple(row["instance_id"] for row in pinned_rows)
+    else:
+        planned = tuple(args.instances or DEFAULT_SLICE)
+    if pinned_rows is not None or not args.check_manifest:
+        if (
+            len({iid.casefold() for iid in planned}) != len(planned)
+            or any(not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*__[a-zA-Z0-9][a-zA-Z0-9_.-]*-[0-9]+", iid) for iid in planned)
+        ):
+            parser.error("selection requires distinct SWE-bench instance IDs")
+
+    if args.check_manifest and manifest is not None:
+        counts = " ".join(f"{role}={len(manifest.ids_for(role))}" for role in ("dev", "held-out", "release"))
+        print(f"[MANIFEST] sha256={manifest.sha256} {counts}")
+        if pinned_rows is not None:
+            print(f"[DATASET] {manifest.dataset_revision} role={role} selected={len(planned)}")
+        return 0
+    if manifest is None and role in {"held-out", "release"}:
+        parser.error("held-out and release runs require --manifest and --dataset-file")
+
+    budgets = {"max_orch_turns": 14, "max_worker_turns": 5, "max_elapsed_sec": 420.0}
+    if manifest is not None:
+        budgets = asdict(manifest.budgets)
+    for name in budgets:
+        override = getattr(args, name)
+        if override is not None:
+            if manifest is not None and override != budgets[name]:
+                parser.error(f"--{name.replace('_', '-')} must match the frozen manifest budget")
+            budgets[name] = override
+
+    case_pins = {}
+    harness_sha = None
+    if manifest is not None:
+        case_pins = {
+            iid: {"image": manifest.image_for(iid), "base_commit": manifest.cases[iid].revision}
+            for iid in planned
+        }
+        try:
+            harness_sha = _git_head_sha(REPO_ROOT)
+        except (OSError, subprocess.SubprocessError):
+            harness_sha = "unknown"
+
+    def preflight() -> dict[str, Any]:
+        pin_checks = []
+        if manifest is not None:
+            refs = tuple(dict.fromkeys(pin["image"] for pin in case_pins.values()))
+            unavailable = sum(not _pinned_image_available(ref) for ref in refs)
+            pin_checks = [
+                {
+                    "name": "pinned_images", "required": True, "ok": unavailable == 0,
+                    "detail": f"{unavailable}/{len(refs)} required {_IMAGE_PLATFORM} digest refs unavailable locally",
+                    "hint": "Provide the exact images in the local Docker cache; this runner will not pull them.",
+                },
+                {
+                    "name": "harness_revision", "required": True, "ok": harness_sha == manifest.provenance.harness_sha,
+                    "detail": "Current Git HEAD must match the harness revision declared by the manifest.",
+                },
+            ]
+        pins_ready = all(check["ok"] for check in pin_checks)
         pf = run_preflight(
-            repo_root=REPO_ROOT,
-            provider=args.provider,
-            worker_model=args.worker_model,
-            require_docker=True,
-            require_local_worker=True,
-            require_harbor=False,
+            repo_root=REPO_ROOT, provider=args.provider, worker_model=args.worker_model,
+            worker_context=args.worker_ctx, require_docker=True, require_harbor=False,
+            require_local_worker=manifest is None or (pins_ready and budgets["max_worker_turns"] > 0),
         )
-        gpu_residency_pct = pf.get("gpu_residency_pct")
+        pf = {**pf, "ready": pf["ready"] and pins_ready, "checks": [*pin_checks, *pf["checks"]]}
         print(f"[PREFLIGHT] ready={pf['ready']}", flush=True)
         for chk in pf["checks"]:
             tag = "PASS" if chk["ok"] else ("FAIL" if chk["required"] else "INFO")
             print(f"  [{tag:4s}] {chk['name']}: {chk['detail']}", flush=True)
             if not chk["ok"] and chk.get("hint"):
                 print(f"         hint: {chk['hint']}", flush=True)
-        if args.preflight_only:
-            return 0 if pf["ready"] else 1
-        if not pf["ready"]:
-            print("[ABORT] Host preflight failed. Fix required checks above before spending tokens.", file=sys.stderr)
-            return 2
+        if manifest is not None and not pf["ready"]:
+            print("[BLOCKED] Frozen benchmark prerequisites are unavailable; no solve started.", file=sys.stderr)
+        return pf
 
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    if args.preflight_only:
+        return 0 if preflight()["ready"] else 1
+
+    load_dotenv(REPO_ROOT / ".env", override=False)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
     run_dir = (
         Path(args.output_dir).resolve()
         if args.output_dir
         else (REPO_ROOT / "output" / "swebench_hybrid" / f"run_{stamp}").resolve()
     )
     run_dir.mkdir(parents=True, exist_ok=True)
+    if any(run_dir.iterdir()):
+        parser.error("output directory must be empty")
 
     orch_cfg = _build_cloud_config(args.provider, args.model)
     worker_cfg = ollama_worker(model=args.worker_model, num_ctx=args.worker_ctx, think=False)
@@ -968,11 +1245,13 @@ def main() -> int:
     meta = {
         "date": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
         "stage": "stage-1",
-        "slice_role": args.slice_role,
-        "benchmark_name": "SWE-bench Verified",
-        "benchmark_version": "legacy-calibration",
-        "seed": DEFAULT_SEED,
-        "harness_sha": _git_head_sha(REPO_ROOT),
+        "slice_role": role,
+        "benchmark_name": manifest.dataset if manifest is not None else "SWE-bench Verified",
+        "benchmark_version": manifest.dataset_revision if manifest is not None else "legacy-calibration",
+        "seed": manifest.provenance.seed if manifest is not None else DEFAULT_SEED,
+        "planned_instance_ids": list(planned),
+        "run_status": "running",
+        "harness_sha": harness_sha or _git_head_sha(REPO_ROOT),
         "orchestrator": {
             "provider": args.provider,
             "model": orch_cfg.model,
@@ -980,10 +1259,10 @@ def main() -> int:
             "think": orch_cfg.think,
         },
         "worker": {
-            "runtime": "ollama",
+            "runtime": "disabled" if manifest is not None and budgets["max_worker_turns"] == 0 else "ollama",
             "model": worker_cfg.model,
             "num_ctx": worker_cfg.num_ctx,
-            "gpu_residency_pct": gpu_residency_pct,
+            "gpu_residency_pct": None,
         },
         "decontamination": {
             "git_stripped": True,
@@ -993,43 +1272,81 @@ def main() -> int:
         },
         "human_audit": "None (Automated)",
     }
+    if manifest is not None:
+        meta.update(
+            manifest_sha256=manifest.sha256,
+            dataset_sha256=manifest.dataset_revision.removeprefix("sha256:"),
+            manifest_provenance=asdict(manifest.provenance),
+            budgets=budgets,
+        )
+    results = {iid: _empty_case(iid, "pending") | case_pins.get(iid, {}) for iid in planned}
+    _write_results(run_dir, meta, results, initialize=True)
 
     print(f"[RUN DIR] {run_dir}", flush=True)
     print(f"[ORCHESTRATOR] {orch_cfg.base_url} | {orch_cfg.model} | think={orch_cfg.think} | effort={orch_cfg.reasoning_effort}", flush=True)
     print(f"[WORKER] {worker_cfg.base_url} | {worker_cfg.model} | num_ctx={worker_cfg.num_ctx} | think={worker_cfg.think}", flush=True)
-    print(f"[INSTANCES (seed={DEFAULT_SEED})] {args.instances}", flush=True)
+    print(f"[INSTANCES (seed={meta['seed']})] {list(planned)}", flush=True)
 
-    rows = fetch_swebench_instances(args.instances)
-    results: list[dict[str, Any]] = []
-    predictions_path = run_dir / "predictions.jsonl"
+    next_failure = "preflight_blocked" if manifest is not None else "preflight_failed"
+    exit_code = 0
+    try:
+        if not args.skip_preflight:
+            pf = preflight()
+            meta["worker"]["gpu_residency_pct"] = pf.get("gpu_residency_pct")
+            if not pf["ready"]:
+                raise RuntimeError("Host preflight failed. Fix required checks before spending tokens.")
 
-    for row in rows:
-        rec = run_single_instance(
-            row,
-            run_dir=run_dir,
-            orch_cfg=orch_cfg,
-            worker_cfg=worker_cfg,
-            keep_images=args.keep_images,
-            max_orch_turns=args.max_orch_turns,
-            max_worker_turns=args.max_worker_turns,
-            max_elapsed_sec=args.max_elapsed_sec,
-            in_price_per_m=args.in_price_per_m,
-            cached_in_price_per_m=args.cached_in_price_per_m,
-            out_price_per_m=args.out_price_per_m,
-        )
-        results.append(rec)
-        patch_rel = rec.get("patch_file")
-        patch_txt = (run_dir / patch_rel).read_text(encoding="utf-8") if patch_rel and (run_dir / patch_rel).is_file() else ""
-        with predictions_path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps({
-                "instance_id": rec["instance_id"],
-                "model_name_or_path": f"{orch_cfg.model}+{worker_cfg.model}",
-                "model_patch": patch_txt,
-            }) + "\n")
-        payload = build_benchmark_results(meta, results, pass_k=1)
-        (run_dir / "results.json").write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        if pinned_rows is None:
+            next_failure = "fetch_failed"
+            by_id = {}
+            for row in fetch_swebench_instances(list(planned)):
+                iid = row["instance_id"]
+                if iid not in results or iid in by_id:
+                    raise ValueError("Dataset returned a duplicate or unrequested case")
+                by_id[iid] = row
+        else:
+            by_id = {row["instance_id"]: row for row in pinned_rows}
 
-    final_payload = build_benchmark_results(meta, results, pass_k=1)
+        next_failure = "run_failed"
+        for iid in planned:
+            if iid not in by_id:
+                results[iid] = _empty_case(iid, "not_run", "Requested instance did not appear in the dataset")
+            else:
+                results[iid] = run_single_instance(
+                    by_id[iid],
+                    run_dir=run_dir,
+                    orch_cfg=orch_cfg,
+                    worker_cfg=worker_cfg,
+                    keep_images=args.keep_images,
+                    image_ref=case_pins.get(iid, {}).get("image"),
+                    in_price_per_m=args.in_price_per_m,
+                    cached_in_price_per_m=args.cached_in_price_per_m,
+                    out_price_per_m=args.out_price_per_m,
+                    **budgets,
+                )
+                if results[iid].get("run_interrupted") or results[iid]["status"] == "interrupted":
+                    raise KeyboardInterrupt
+                if manifest is not None and results[iid].get("failure_boundary") == "pinned_image":
+                    next_failure = "preflight_blocked"
+                    raise RuntimeError("A required pinned image became unavailable before solving")
+            _write_results(run_dir, meta, results)
+    except KeyboardInterrupt:
+        meta["run_status"] = "interrupted"
+        exit_code = 130
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+        meta.update(run_status=next_failure, run_error=str(exc)[:500])
+        tag = "BLOCKED" if next_failure == "preflight_blocked" else "ABORT"
+        print(f"[{tag}] {meta['run_error']}", file=sys.stderr)
+        exit_code = 2 if next_failure in {"preflight_failed", "preflight_blocked"} else 1
+    else:
+        meta["run_status"] = "completed"
+    finally:
+        for iid, case in results.items():
+            if case["status"] == "pending":
+                results[iid] = _empty_case(iid, "not_run", f"Run {meta['run_status']}") | case_pins.get(iid, {})
+        final_payload = _write_results(run_dir, meta, results)
+        _write_predictions(run_dir, final_payload["cases"], f"{orch_cfg.model}+{worker_cfg.model}")
+
     s = final_payload["summary"]
     tc = final_payload["meta"]["truth_check"]
     print(f"\n================ SUMMARY (N={s['total_n']}, TruthCheck={tc['status']}) ================", flush=True)
@@ -1049,7 +1366,7 @@ def main() -> int:
             flush=True,
         )
     print(f"Saved canonical 3-key results to: {run_dir / 'results.json'}", flush=True)
-    return 0 if tc["harness_valid"] else 1
+    return exit_code or (0 if tc["harness_valid"] and s["cohort_complete"] else 1)
 
 
 if __name__ == "__main__":

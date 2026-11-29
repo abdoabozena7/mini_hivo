@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import dataclass
 import json
 import re
@@ -11,6 +12,7 @@ from .base import ERR_TOOL_SCHEMA, ToolContext, ToolSpec, err_result, format_too
 from .registry import execute_tool, export_native_tools
 
 _TOOL_CALL_TAG_RE = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.DOTALL)
+_TOOL_CALL_MARKER_RE = re.compile(r"</?tool_call\b", re.IGNORECASE)
 _CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*(.*?)\s*```$", re.DOTALL)
 
 
@@ -25,19 +27,73 @@ class ParsedToolCall:
 
 
 def build_grammar_json_schema(specs: Sequence[ToolSpec]) -> dict[str, Any]:
-    """Build a strict JSON Schema constraining a response to one active tool call."""
+    """Constrain a response to one active tool call or one terminal summary."""
     variants = []
     for spec in specs:
         variants.append({
             "type": "object",
             "properties": {
                 "tool": {"type": "string", "const": spec.name},
-                "arguments": spec.parameters,
+                "arguments": deepcopy(spec.parameters),
             },
             "required": ["tool", "arguments"],
             "additionalProperties": False,
         })
+    variants.append({
+        "type": "object",
+        "properties": {"final": {"type": "string"}},
+        "required": ["final"],
+        "additionalProperties": False,
+    })
     return {"type": "object", "oneOf": variants}
+
+
+def _unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate object key {key!r}")
+        obj[key] = value
+    return obj
+
+
+def _reject_json_literal(literal: str) -> None:
+    raise ValueError(f"invalid JSON literal {literal}")
+
+
+def _load_grammar_json(raw_output: Any) -> Any:
+    if isinstance(raw_output, (dict, list)):
+        return raw_output
+    if not isinstance(raw_output, str):
+        raise ValueError("Expected JSON string, dict, or list")
+
+    text = raw_output.strip(" \t\r\n")
+    fence = _CODE_FENCE_RE.fullmatch(text)
+    if fence:
+        text = fence.group(1).strip(" \t\r\n")
+    try:
+        return json.loads(text, object_pairs_hook=_unique_json_object, parse_constant=_reject_json_literal)
+    except (ValueError, RecursionError) as exc:
+        raise ValueError(f"Invalid JSON payload: {exc}") from exc
+
+
+def _grammar_final(obj: Any) -> str | None:
+    if isinstance(obj, dict) and obj.keys() == {"final"} and isinstance(obj["final"], str):
+        return obj["final"]
+    return None
+
+
+def _parse_grammar_tool(obj: dict[str, Any], location: str = "") -> ParsedToolCall:
+    if "final" in obj:
+        return ParsedToolCall(
+            name="",
+            arguments={},
+            parse_error="Terminal response must be a single JSON object with only a string 'final' field",
+        )
+    name = obj.get("tool") if "tool" in obj else obj.get("name")
+    if not isinstance(name, str) or not name.strip():
+        return ParsedToolCall(name="", arguments={}, parse_error=f"Missing string 'tool' field in JSON object{location}")
+    return ParsedToolCall(name=name.strip(), arguments=obj.get("arguments", {}))
 
 
 def _gbnf_escape_key(text: str) -> str:
@@ -138,9 +194,7 @@ def _emit_object_rule(
 
 
 def build_gbnf_grammar(specs: Sequence[ToolSpec]) -> str:
-    """Build a llama.cpp-compatible GBNF grammar constraining JSON tool calls and exact parameter schemas."""
-    if not specs:
-        return 'root ::= "{}"\n'
+    """Build a GBNF grammar for schema-constrained JSON tool calls and terminal summaries."""
     tool_alts: list[str] = []
     rule_defs: list[str] = []
     for idx, spec in enumerate(specs):
@@ -153,9 +207,11 @@ def build_gbnf_grammar(specs: Sequence[ToolSpec]) -> str:
         )
         _emit_object_rule(args_rule, spec.parameters, rule_defs)
 
+    tool_alts.append("final")
     lines = [
         f"root ::= {' | '.join(tool_alts)}",
         *rule_defs,
+        'final ::= "{" ws "\\"final\\":" ws string "}"',
         'object ::= "{" ws ( pair ( "," ws pair )* )? ws "}"',
         'pair ::= string ":" ws value',
         'value ::= object | array | string | number | boolean | "null" ws',
@@ -194,20 +250,21 @@ class ToolProtocolAdapter:
         if self.protocol == "native":
             return {
                 "protocol": "native",
-                "tools": export_native_tools(specs),
+                "tools": deepcopy(export_native_tools(specs)),
                 "prompt_instructions": "",
                 "grammar": None,
                 "json_schema": None,
             }
         if self.protocol == "grammar_json":
-            schema = build_grammar_json_schema(specs)
-            grammar = build_gbnf_grammar(specs)
+            instructions = 'When finished, emit {"final": "<summary>"}. Emit one JSON object with no surrounding text.'
+            if specs:
+                instructions = 'To call a tool, emit {"tool": "<name>", "arguments": {...}}. ' + instructions
             return {
                 "protocol": "grammar_json",
                 "tools": [],
-                "prompt_instructions": 'Respond with a JSON object matching {"tool": "<name>", "arguments": {...}}.',
-                "grammar": grammar,
-                "json_schema": schema,
+                "prompt_instructions": instructions,
+                "grammar": build_gbnf_grammar(specs),
+                "json_schema": build_grammar_json_schema(specs),
             }
         return {
             "protocol": "xml_tags",
@@ -223,6 +280,27 @@ class ToolProtocolAdapter:
         if self.protocol == "grammar_json":
             return self._parse_grammar_json(raw_output)
         return self._parse_xml_tags(raw_output)
+
+    def final_response(self, raw_output: Any) -> str | None:
+        """Return terminal content, or None for tool calls and invalid responses."""
+        if self.protocol == "native":
+            if isinstance(raw_output, dict):
+                if "tool_calls" in raw_output:
+                    calls = raw_output["tool_calls"]
+                    if calls is not None and (not isinstance(calls, (list, tuple)) or calls):
+                        return None
+                elif "function" in raw_output or "name" in raw_output:
+                    return None
+                raw_output = raw_output.get("content")
+            return raw_output if isinstance(raw_output, str) else None
+        if self.protocol == "xml_tags":
+            if isinstance(raw_output, str) and raw_output.strip() and not _TOOL_CALL_MARKER_RE.search(raw_output):
+                return raw_output
+            return None
+        try:
+            return _grammar_final(_load_grammar_json(raw_output))
+        except ValueError:
+            return None
 
     @staticmethod
     def _parse_native(raw_output: Any) -> list[ParsedToolCall]:
@@ -264,23 +342,16 @@ class ToolProtocolAdapter:
 
     @staticmethod
     def _parse_grammar_json(raw_output: Any) -> list[ParsedToolCall]:
-        if isinstance(raw_output, (dict, list)):
-            obj = raw_output
-        elif isinstance(raw_output, str):
-            text = raw_output.strip()
-            if not text:
-                return []
-            fence = _CODE_FENCE_RE.match(text)
-            if fence:
-                text = fence.group(1).strip()
-            try:
-                obj = json.loads(text)
-            except json.JSONDecodeError as exc:
-                return [ParsedToolCall(name="", arguments={}, parse_error=f"Invalid JSON payload: {exc}")]
-        else:
-            return [ParsedToolCall(name="", arguments={}, parse_error="Expected JSON string, dict, or list")]
+        try:
+            obj = _load_grammar_json(raw_output)
+        except ValueError as exc:
+            return [ParsedToolCall(name="", arguments={}, parse_error=str(exc))]
 
+        if isinstance(obj, dict):
+            return [] if _grammar_final(obj) is not None else [_parse_grammar_tool(obj)]
         if isinstance(obj, list):
+            if not obj:
+                return [ParsedToolCall(name="", arguments={}, parse_error="Grammar JSON array has no tool calls")]
             calls: list[ParsedToolCall] = []
             for idx, item in enumerate(obj):
                 if not isinstance(item, dict):
@@ -292,25 +363,10 @@ class ToolProtocolAdapter:
                         )
                     )
                     continue
-                name = item.get("tool") if "tool" in item else item.get("name")
-                if not isinstance(name, str) or not name.strip():
-                    calls.append(
-                        ParsedToolCall(
-                            name="",
-                            arguments={},
-                            parse_error=f"Missing string 'tool' field in JSON object at index {idx}",
-                        )
-                    )
-                    continue
-                calls.append(ParsedToolCall(name=name.strip(), arguments=item.get("arguments", {})))
+                calls.append(_parse_grammar_tool(item, f" at index {idx}"))
             return calls
 
-        if not isinstance(obj, dict):
-            return [ParsedToolCall(name="", arguments={}, parse_error="Grammar JSON root must be an object or array")]
-        name = obj.get("tool") if "tool" in obj else obj.get("name")
-        if not isinstance(name, str) or not name.strip():
-            return [ParsedToolCall(name="", arguments={}, parse_error="Missing string 'tool' field in JSON object")]
-        return [ParsedToolCall(name=name.strip(), arguments=obj.get("arguments", {}))]
+        return [ParsedToolCall(name="", arguments={}, parse_error="Grammar JSON root must be an object or array")]
 
     @staticmethod
     def _parse_xml_tags(raw_output: Any) -> list[ParsedToolCall]:
