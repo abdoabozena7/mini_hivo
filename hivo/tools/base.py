@@ -6,7 +6,6 @@ or legacy global state.
 
 from __future__ import annotations
 
-import ast
 import copy
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -17,10 +16,11 @@ import os
 from pathlib import Path
 import re
 import shutil
-import subprocess
 import tempfile
 from typing import Any, Callable, Literal, Mapping, Sequence
 import uuid
+
+from .syntax import check_syntax as check_syntax
 
 EffectType = Literal["read", "write", "exec", "control"]
 ModelTier = Literal["slm_safe", "orchestrator_only"]
@@ -556,6 +556,41 @@ def parse_anchor(anchor: str) -> tuple[int, str] | None:
     return int(line_part), hash_part.lower()
 
 
+def split_physical_lines(text: str) -> list[str]:
+    """Split on CRLF, LF, and CR only; Unicode separators remain line content."""
+    lines = re.split(r"\r\n?|\n", text)
+    if not lines[-1]:
+        lines.pop()
+    return lines
+
+
+def splice_physical_lines(
+    raw_lines: list[bytes], start: int, stop: int, replacement: Sequence[str], newline: str,
+) -> None:
+    """Replace a half-open range of line byte spans, retaining all other bytes."""
+    if not replacement:
+        del raw_lines[start:stop]
+        return
+
+    separator = newline.encode("ascii")
+    if start < stop:
+        last = raw_lines[stop - 1]
+        terminator = last[len(last.rstrip(b"\r\n")):]
+    elif start == len(raw_lines) and start > 0 and not raw_lines[-1].endswith((b"\r", b"\n")):
+        # Appending to an unterminated line adds a boundary, not a trailing newline.
+        raw_lines[-1] += separator
+        terminator = b""
+    else:
+        terminator = separator
+
+    added = [line.encode("utf-8") + separator for line in replacement[:-1]]
+    added.append(replacement[-1].encode("utf-8") + terminator)
+    if start and raw_lines[start - 1].endswith(b"\r") and added[0] == b"\n":
+        # Do not let a new blank line merge into an existing bare CR.
+        added[0] = b"\r\n"
+    raw_lines[start:stop] = added
+
+
 def read_text_safe(path: Path, rel_posix: str) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     """Read a UTF-8 text file safely, preserving line endings and rejecting binary/invalid UTF-8."""
     try:
@@ -586,15 +621,13 @@ def read_text_safe(path: Path, rel_posix: str) -> tuple[dict[str, Any] | None, d
     crlf_count = raw.count(b"\r\n")
     lf_only = raw.count(b"\n") - crlf_count
     newline = "\r\n" if crlf_count > 0 and crlf_count >= lf_only else "\n"
-    has_trailing_newline = True if not text else text.endswith(("\n", "\r"))
-    lines = text.splitlines()
 
     return {
         "raw": raw,
         "text": text,
-        "lines": lines,
+        "lines": split_physical_lines(text),
         "newline": newline,
-        "has_trailing_newline": has_trailing_newline,
+        "has_trailing_newline": not text or text.endswith(("\n", "\r")),
     }, None
 
 
@@ -643,45 +676,6 @@ def atomic_write_bytes(target: Path, data: bytes) -> None:
                 tmp_path.unlink()
             except OSError:
                 pass
-
-
-def check_syntax(rel_posix: str, content: str) -> str | None:
-    """Run a fast, non-blocking syntax check for supported file types."""
-    suffix = Path(rel_posix).suffix.casefold()
-    if suffix == ".py":
-        try:
-            ast.parse(content, filename=rel_posix)
-        except SyntaxError as exc:
-            line_info = f"line {exc.lineno}" if exc.lineno else "unknown line"
-            return f"Python SyntaxError at {line_info}: {exc.msg}"
-        return None
-    if suffix == ".json":
-        try:
-            json.loads(content)
-        except json.JSONDecodeError as exc:
-            return f"JSONDecodeError at line {exc.lineno}, col {exc.colno}: {exc.msg}"
-        return None
-    if suffix in {".js", ".mjs", ".cjs"}:
-        node = shutil.which("node")
-        if not node:
-            return None
-        try:
-            proc = subprocess.run(
-                [node, "--check", "-"],
-                input=content,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                stdin=None,
-                capture_output=True,
-                timeout=5,
-            )
-            if proc.returncode != 0:
-                msg = (proc.stderr or proc.stdout or "").strip()
-                return f"JavaScript syntax check failed: {msg[:500]}"
-        except (OSError, subprocess.TimeoutExpired):
-            return None
-    return None
 
 
 @dataclass(frozen=True)

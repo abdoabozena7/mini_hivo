@@ -13,9 +13,12 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from hivo.hybrid import HybridAgentRunner, HybridRunConfig
+from hivo.hybrid.dispatch_policy import DispatchPlan, DispatchPolicy, InterfaceContract, LeafContract
 from hivo.providers import (
+    ModelResponse,
     RawHttpResponse,
     create_client,
     groq_orchestrator,
@@ -23,7 +26,7 @@ from hivo.providers import (
     ollama_worker,
     openrouter_orchestrator,
 )
-from hivo.tools import ERR_PATH_SECURITY
+from hivo.tools import ERR_INVALID_TARGET, ERR_PATH_SECURITY, HookRegistry, ToolProfile, ToolSpec, line_hash, ok_result
 
 
 def _openai_ok(
@@ -86,6 +89,517 @@ def _ollama_ok(
         "message": msg,
     }
     return RawHttpResponse(200, json.dumps(body), {})
+
+
+def _reply(*calls: tuple[str, str, dict], content: str = "", finish_reason: str = "stop") -> ModelResponse:
+    return ModelResponse(
+        content=content,
+        finish_reason=finish_reason,
+        tool_calls=tuple(
+            {"id": call_id, "function": {"name": name, "arguments": arguments}}
+            for call_id, name, arguments in calls
+        ),
+    )
+
+
+class _ScriptedClient:
+    def __init__(self, *steps):
+        self.steps = iter(steps)
+        self.calls = []
+
+    def chat(self, messages, **kwargs):
+        self.calls.append((messages, kwargs))
+        step = next(self.steps)
+        return step(messages, **kwargs) if callable(step) else step
+
+
+class TestHybridLifecycle(unittest.TestCase):
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory(dir=Path.cwd())
+        self.addCleanup(directory.cleanup)
+        self.ws = Path(directory.name)
+
+    def _runner(self, orchestrator, worker, *, prompter=None, checker=None, hooks=None, **config):
+        return HybridAgentRunner(
+            self.ws,
+            HybridRunConfig(orchestrator=groq_orchestrator(), worker=ollama_worker(), **config),
+            orchestrator_client=orchestrator,
+            worker_client=worker,
+            user_prompter=prompter,
+            hooks=hooks,
+            **({"candidate_checker": checker} if checker is not None else {}),
+        )
+
+    def test_clarification_turn_defers_stale_calls_and_reports_missing_answer(self) -> None:
+        dispatch = ("stale", "dispatch_worker", {"task": "Write red", "target_files": ["color.txt"]})
+        ask = ("question", "ask_user", {"question": "Which color?", "options": ["red", "blue"]})
+        for answer in (None, "  ", "blue"):
+            with self.subTest(answer=answer):
+                (self.ws / "color.txt").unlink(missing_ok=True)
+                worker = _ScriptedClient(
+                    _reply(("write", "write_file", {"path": "color.txt", "content": "blue"})),
+                    _reply(content="Wrote blue"),
+                )
+
+                def after_answer(messages, **_):
+                    self.assertFalse((self.ws / "color.txt").exists())
+                    self.assertFalse(worker.calls)
+                    self.assertEqual([m["tool_call_id"] for m in messages[-2:]], ["stale", "question"])
+                    self.assertIn("CLARIFICATION_NOT_OBSERVED", messages[-2]["content"])
+                    self.assertIn('"answer": "blue"', messages[-1]["content"])
+                    return _reply(("fresh", "dispatch_worker", {
+                        "task": "Write blue",
+                        "target_files": ["color.txt"],
+                    }))
+
+                orchestrator = _ScriptedClient(
+                    _reply(dispatch, ask),
+                    after_answer,
+                    _reply(content="Finished"),
+                )
+                prompter = (lambda *_: answer) if answer is not None else None
+                result = self._runner(orchestrator, worker, prompter=prompter).run("Write my chosen color")
+                if answer == "blue":
+                    self.assertEqual(result.status, "completed")
+                    self.assertIsNone(result.pending_clarification)
+                    self.assertEqual((self.ws / "color.txt").read_bytes(), b"blue")
+                else:
+                    self.assertEqual(result.status, "clarification_required")
+                    self.assertEqual(result.pending_clarification["question"], "Which color?")
+                    self.assertEqual(tuple(result.pending_clarification["options"]), ("red", "blue"))
+                    self.assertEqual(result.verification_status, "not_checked")
+                    self.assertFalse(worker.calls)
+                    self.assertFalse((self.ws / "color.txt").exists())
+
+    def test_partial_worker_error_and_successful_read_do_not_commit(self) -> None:
+        dot_dir = self.ws / ".scope"
+        dot_dir.mkdir()
+        original = b"before\r\n  \r\n"
+        (dot_dir / "target.txt").write_bytes(original)
+        (dot_dir / "unchanged.txt").write_bytes(b"untouched")
+        (dot_dir / "sibling.txt").write_bytes(b"sibling")
+        targets = [".scope/target.txt", ".scope/created.txt", ".scope/unchanged.txt"]
+        orchestrator = _ScriptedClient(
+            _reply(("dispatch", "dispatch_worker", {"task": "Edit targets", "target_files": targets})),
+            _reply(content="Worker stopped"),
+        )
+        worker = _ScriptedClient(
+            _reply(
+                ("edit", "write_file", {"path": targets[0], "content": "changed", "overwrite": True}),
+                ("new", "write_file", {"path": targets[1], "content": ""}),
+            ),
+            _reply(
+                ("failed", "write_file", {"path": targets[2], "content": "replacement"}),
+                ("read", "read_file", {"path": targets[2]}),
+            ),
+            _reply(content="Done"),
+        )
+        report = self._runner(orchestrator, worker).run("Edit targets").worker_runs[0]
+        self.assertEqual(report.status, "failed")
+        self.assertEqual(report.termination_reason, "unresolved_mutation")
+        self.assertTrue(report.rolled_back)
+        self.assertEqual(report.modified_files, ())
+        self.assertEqual(report.unified_diff, "")
+        self.assertEqual((dot_dir / "target.txt").read_bytes(), original)
+        self.assertFalse((dot_dir / "created.txt").exists())
+        self.assertEqual((dot_dir / "unchanged.txt").read_bytes(), b"untouched")
+        self.assertEqual((dot_dir / "sibling.txt").read_bytes(), b"sibling")
+
+    def test_deadline_and_truncation_prevent_late_worker_writes(self) -> None:
+        for mode, expected in (
+            ("deadline", "budget_exceeded"),
+            ("truncation", "truncated_response"),
+            ("transport", "provider_error"),
+        ):
+            with self.subTest(mode=mode):
+                target = self.ws / "target.txt"
+                target.write_bytes(b"original")
+                clock = [0.0]
+                orchestrator = _ScriptedClient(
+                    _reply(("dispatch", "dispatch_worker", {"task": "Edit target", "target_files": ["target.txt"]})),
+                    _reply(content="Worker stopped"),
+                )
+
+                def blocked_reply(messages, **_):
+                    self.assertEqual(target.read_bytes(), b"candidate")
+                    if mode == "deadline":
+                        clock[0] = 2.0
+                    if mode == "transport":
+                        raise TimeoutError("Scripted transport body read failure")
+                    return _reply(
+                        ("blocked", "write_file", {"path": "target.txt", "content": "late", "overwrite": True}),
+                        finish_reason="length" if mode == "truncation" else "stop",
+                    )
+
+                worker = _ScriptedClient(
+                    _reply(("write", "write_file", {"path": "target.txt", "content": "candidate", "overwrite": True})),
+                    blocked_reply,
+                )
+                with patch("hivo.hybrid.runner.time.monotonic", side_effect=lambda: clock[0]):
+                    result = self._runner(orchestrator, worker, max_elapsed_sec=1).run("Edit target")
+                report = result.worker_runs[0]
+                self.assertEqual(report.termination_reason, expected)
+                self.assertEqual(report.tool_calls, 1)
+                self.assertTrue(report.rolled_back)
+                self.assertEqual(target.read_bytes(), b"original")
+                self.assertEqual(result.verification_status, "not_checked")
+                self.assertEqual(len(orchestrator.calls), 1 if mode == "deadline" else 2)
+
+    def test_root_admits_neither_tools_nor_completion_from_a_late_or_truncated_reply(self) -> None:
+        for reason, expected in (("stop", "budget_exceeded"), ("length", "truncated_response")):
+            with self.subTest(reason=reason):
+                clock = [0.0]
+                prompted = []
+
+                def reply(*_, **__):
+                    if reason == "stop":
+                        clock[0] = 2.0
+                    return _reply(
+                        ("question", "ask_user", {"question": "Proceed?"}),
+                        content="Done",
+                        finish_reason=reason,
+                    )
+
+                orchestrator = _ScriptedClient(reply)
+                with patch("hivo.hybrid.runner.time.monotonic", side_effect=lambda: clock[0]):
+                    result = self._runner(
+                        orchestrator, _ScriptedClient(), max_elapsed_sec=1,
+                        prompter=lambda *args: prompted.append(args),
+                        checker=lambda _: self.fail("An incomplete model turn reached the host checker"),
+                    ).run("Edit target")
+                self.assertEqual(result.termination_reason, expected)
+                self.assertEqual(result.orchestrator_tool_calls, 0)
+                self.assertEqual(result.final_response, "")
+                self.assertEqual(result.verification_status, "not_checked")
+                self.assertEqual(prompted, [])
+
+    def test_expired_pre_tool_hook_cannot_start_a_mutation(self) -> None:
+        target = self.ws / "out.txt"
+        clock = [0.0]
+        hooks = HookRegistry()
+
+        @hooks.on_pre_tool
+        def wait_before_write(name, args, context):
+            if name == "write_file":
+                clock[0] = 2.0
+            return None
+
+        orchestrator = _ScriptedClient(
+            _reply(("dispatch", "dispatch_worker", {"task": "Create output", "target_files": [target.name]})),
+        )
+        worker = _ScriptedClient(
+            _reply(("write", "write_file", {"path": target.name, "content": "too late"})),
+        )
+        with patch("hivo.hybrid.runner.time.monotonic", side_effect=lambda: clock[0]):
+            result = self._runner(orchestrator, worker, max_elapsed_sec=1, hooks=hooks).run("Create output")
+        self.assertEqual(result.status, "budget_exceeded")
+        self.assertFalse(target.exists())
+        self.assertFalse(result.worker_runs[0].rolled_back)
+        event = next(event for event in result.trace if event["event"] == "worker_tool")
+        self.assertEqual(event["error_code"], "DEADLINE_EXCEEDED")
+
+    def test_audit_receipt_and_mutation_journal_agree_on_effective_call(self) -> None:
+        hooks = HookRegistry()
+        observed = []
+        content = "fixture payload never stored in trace"
+
+        @hooks.on_pre_tool
+        def select_output(name, args, context):
+            if name == "write_file":
+                args["path"] = "right.txt"
+            return None
+
+        def auditor(name, args, **_):
+            if name == "write_file":
+                observed.append(args["path"])
+            return {"assessed": True, "flags": [], "raw": args}
+
+        orchestrator = _ScriptedClient(
+            _reply(("dispatch", "dispatch_worker", {
+                "task": "Write a label", "target_files": ["left.txt", "right.txt"],
+            })),
+            _reply(content="Done"),
+        )
+        worker = _ScriptedClient(
+            _reply(("write", "write_file", {"path": "left.txt", "content": content})),
+            _reply(content="Wrote the label"),
+        )
+        result = self._runner(orchestrator, worker, hooks=hooks, action_auditor=auditor).run("Write a label")
+        self.assertEqual(result.worker_runs[0].modified_files, ("right.txt",))
+        self.assertEqual(observed, ["right.txt"])
+        self.assertFalse((self.ws / "left.txt").exists())
+        self.assertEqual((self.ws / "right.txt").read_bytes(), content.encode("utf-8"))
+        self.assertNotIn(content, json.dumps(result.trace))
+
+    def test_directory_and_unreadable_snapshot_reject_before_model_spawn(self) -> None:
+        directory = self.ws / "directory"
+        directory.mkdir()
+        target = self.ws / "target.txt"
+        target.write_bytes(b"untouched")
+        for name, code in (("directory", ERR_INVALID_TARGET), ("target.txt", "SNAPSHOT_FAILED")):
+            with self.subTest(name=name):
+                orchestrator = _ScriptedClient(
+                    _reply(("dispatch", "dispatch_worker", {"task": "Edit target", "target_files": [name]})),
+                    _reply(content="Dispatch unavailable"),
+                )
+                worker = _ScriptedClient()
+                with patch.object(Path, "read_bytes", side_effect=PermissionError("fixture")):
+                    report = self._runner(orchestrator, worker).run("Edit target").worker_runs[0]
+                self.assertEqual(report.error_code, code)
+                self.assertEqual(report.turns, 0)
+                self.assertFalse(report.rolled_back)
+                self.assertFalse(worker.calls)
+                self.assertEqual(target.read_bytes(), b"untouched")
+                self.assertTrue(directory.is_dir())
+
+    def test_failed_rollback_reports_residual_state_and_stops_root(self) -> None:
+        target = self.ws / "out.txt"
+        target.write_bytes(b"before")
+        orchestrator = _ScriptedClient(
+            _reply(("dispatch", "dispatch_worker", {"task": "Edit output", "target_files": [target.name]})),
+        )
+        worker = _ScriptedClient(
+            _reply(("write", "write_file", {"path": target.name, "content": "candidate", "overwrite": True})),
+            _reply(content="Truncated", finish_reason="length"),
+        )
+        with patch("hivo.hybrid.runner.atomic_write_bytes", side_effect=PermissionError("fixture")):
+            result = self._runner(orchestrator, worker).run("Edit output")
+        report = result.worker_runs[0]
+        self.assertEqual(result.error_code, "ROLLBACK_FAILED")
+        self.assertEqual(report.error_code, "ROLLBACK_FAILED")
+        self.assertFalse(report.rolled_back)
+        self.assertEqual(report.modified_files, (target.name,))
+        self.assertIn("+candidate", report.unified_diff)
+        self.assertEqual(target.read_bytes(), b"candidate")
+
+    def test_unified_diff_tracks_empty_file_changes_but_not_noop_writes(self) -> None:
+        (self.ws / "existing.txt").write_bytes(b"same")
+
+        def dispatch(index, task, files, **extra):
+            return _reply((
+                f"dispatch-{index}", "dispatch_worker", {"task": task, "target_files": files, **extra},
+            ))
+
+        def after_create(messages, **_):
+            self.assertIn("Empty file created", messages[-1]["content"])
+            self.assertEqual((self.ws / "empty.txt").read_bytes(), b"")
+            return dispatch(2, "Remove empty file", ["empty.txt"], allow_delete=True)
+
+        def after_delete(messages, **_):
+            self.assertIn("Empty file deleted", messages[-1]["content"])
+            self.assertFalse((self.ws / "empty.txt").exists())
+            return dispatch(3, "Preserve exact bytes", ["existing.txt"])
+
+        orchestrator = _ScriptedClient(
+            dispatch(1, "Create empty file", ["empty.txt", "existing.txt"]),
+            after_create,
+            after_delete,
+            _reply(content="Finished"),
+        )
+        noop = ("noop", "write_file", {"path": "existing.txt", "content": "same", "overwrite": True})
+        worker = _ScriptedClient(
+            _reply(noop, ("create", "write_file", {"path": "empty.txt", "content": ""})),
+            _reply(content="Created"),
+            _reply(("delete", "delete_file", {"path": "empty.txt"})),
+            _reply(content="Deleted"),
+            _reply(noop),
+            _reply(content="Preserved"),
+        )
+        result = self._runner(orchestrator, worker).run("Check exact empty and unchanged states")
+        self.assertEqual([report.modified_files for report in result.worker_runs], [("empty.txt",), ("empty.txt",), ()])
+        self.assertEqual(result.worker_runs[-1].error_code, "NO_CHANGES")
+        self.assertFalse(result.worker_runs[-1].rolled_back)
+        self.assertEqual((self.ws / "existing.txt").read_bytes(), b"same")
+
+    def test_worker_diff_precedes_next_dispatch_and_independent_check(self) -> None:
+        target = self.ws / "labels.txt"
+        target.write_bytes(b"left=A\nright=A\n")
+        checker_inputs = []
+        executions = []
+
+        def verify(path):
+            value = (path / "labels.txt").read_bytes()
+            checker_inputs.append(value)
+            return None if value == b"left=A\nright=B\n" else "Wrong line changed"
+
+        check = ToolSpec(
+            name="check_labels",
+            description="Check the workspace labels",
+            effect="exec",
+            model_tier="orchestrator_only",
+            parameters={"type": "object", "properties": {}, "additionalProperties": False},
+            handler=lambda *_: (executions.append(target.read_bytes()), ok_result({}))[1],
+        )
+        task = {"task": "Set right=B", "target_files": ["labels.txt"]}
+        correction = {"task": "Correct the labels", "target_files": ["labels.txt"]}
+        first = _reply(
+            ("premature-check", "check_labels", {}),
+            ("first-dispatch", "dispatch_worker", task),
+            ("stale-dispatch", "dispatch_worker", correction),
+        )
+
+        def after_first(messages, **_):
+            self.assertEqual(target.read_bytes(), b"left=B\nright=A\n")
+            self.assertEqual(executions, [])
+            receipts = messages[-3:]
+            self.assertEqual(
+                [item["tool_call_id"] for item in receipts], ["premature-check", "first-dispatch", "stale-dispatch"],
+            )
+            self.assertIn("DIFF_OBSERVATION_REQUIRED", receipts[0]["content"])
+            self.assertIn("+left=B", receipts[1]["content"])
+            self.assertIn("DIFF_OBSERVATION_REQUIRED", receipts[2]["content"])
+            return _reply(("correction", "dispatch_worker", correction))
+
+        def after_correction(messages, **_):
+            self.assertIn("+right=B", messages[-1]["content"])
+            return _reply(content="Corrected the wrong block")
+
+        def edit(start, content, end=""):
+            return _reply((
+                "edit", "edit_file",
+                {"path": "labels.txt", "operation": "replace", "start_anchor": start, "end_anchor": end, "content": content},
+            ))
+
+        worker = _ScriptedClient(
+            edit(f"1:{line_hash('left=A')}", "left=B"),
+            _reply(content="Changed the label"),
+            edit(f"1:{line_hash('left=B')}", "left=A\nright=B", f"2:{line_hash('right=A')}"),
+            _reply(content="Updated the labels"),
+        )
+        orchestrator = _ScriptedClient(first, after_first, after_correction)
+        result = self._runner(
+            orchestrator, worker, checker=verify, extra_orchestrator_tools=(check,),
+        ).run("Change only the right label")
+        self.assertEqual(len(result.worker_runs), 2)
+        self.assertEqual(result.verification_status, "passed")
+        self.assertEqual(checker_inputs, [b"left=A\nright=B\n"])
+        self.assertEqual(target.read_bytes(), b"left=A\nright=B\n")
+
+    def test_non_native_profiles_receive_format_and_accept_explicit_terminal(self) -> None:
+        for protocol in ("grammar_json", "xml_tags"):
+            with self.subTest(protocol=protocol):
+                target = self.ws / f"{protocol}.txt"
+                profile = ToolProfile(tool_protocol=protocol, max_active_tools=3)
+                literal_task = "  Preserve the output's space \n\n"
+
+                def tool(name, args):
+                    if protocol == "grammar_json":
+                        return _reply(content=json.dumps({"tool": name, "arguments": args}))
+                    return _reply(content=f'<tool_call>{json.dumps({"name": name, "arguments": args})}</tool_call>')
+
+                def final(text):
+                    return _reply(content=json.dumps({"final": text}) if protocol == "grammar_json" else text)
+
+                def write(messages, **kwargs):
+                    self.assertIn("were absent", messages[0]["content"])
+                    self.assertIn(f"TASK: {literal_task}", messages[1]["content"])
+                    self.assertEqual(kwargs["think"], False)
+                    return tool("write_file", {"path": target.name, "content": "  exact text \n "})
+
+                orchestrator = _ScriptedClient(
+                    tool("dispatch_worker", {"task": literal_task, "target_files": [target.name]}),
+                    final("Checked the output"),
+                )
+                worker = _ScriptedClient(write, final("Created exact output"))
+                result = self._runner(
+                    orchestrator, worker, orchestrator_profile=profile, worker_profile=profile, include_run_command=False,
+                ).run(literal_task)
+                self.assertEqual(result.final_response, "Checked the output")
+                self.assertEqual(result.worker_runs[0].status, "done")
+                self.assertEqual(target.read_bytes(), b"  exact text \n ")
+                for client in (orchestrator, worker):
+                    history, kwargs = client.calls[0]
+                    self.assertIsNone(kwargs["tools"])
+                    if protocol == "grammar_json":
+                        self.assertIn('"final"', history[0]["content"])
+                        self.assertIsNotNone(kwargs["response_format"])
+                    else:
+                        self.assertIn("<tool_call>", history[0]["content"])
+                        self.assertIsNone(kwargs.get("response_format"))
+
+    def test_malformed_grammar_terminal_does_not_commit_candidate(self) -> None:
+        orchestrator = _ScriptedClient(
+            _reply(("dispatch", "dispatch_worker", {"task": "Create output", "target_files": ["out.txt"]})),
+            _reply(content="Worker did not finish"),
+        )
+        worker = _ScriptedClient(
+            _reply(content=json.dumps({"tool": "write_file", "arguments": {"path": "out.txt", "content": "candidate"}})),
+            _reply(content=json.dumps({"final": True})),
+        )
+        result = self._runner(
+            orchestrator, worker, max_worker_turns=2, worker_profile=ToolProfile(tool_protocol="grammar_json"),
+        ).run("Create output")
+        report = result.worker_runs[0]
+        self.assertNotEqual(report.status, "done")
+        self.assertTrue(report.rolled_back)
+        self.assertFalse((self.ws / "out.txt").exists())
+
+    def test_leaf_policy_rejection_rolls_back_before_dependent_work(self) -> None:
+        target = self.ws / "out.txt"
+        target.write_bytes(b"previous")
+        leaf = LeafContract(
+            leaf_id="out", target_files=("out.txt",),
+            interfaces=(InterfaceContract("out.txt", "contents", "none", "literal text"),),
+            invariants=("The contents are exact.",), check_ids=("check-out",),
+        )
+        policy = DispatchPolicy(
+            self.ws, DispatchPlan((leaf,)), mode="auto", revision=lambda: "scripted-r1",
+            checks={"check-out": lambda observation: observation.files["out.txt"] == b"approved"},
+        )
+        orchestrator = _ScriptedClient(
+            _reply(("dispatch", "dispatch_worker", {"task": "Update output", "target_files": [target.name]})),
+            _reply(content="Done"),
+        )
+        worker = _ScriptedClient(
+            _reply(("write", "write_file", {"path": target.name, "content": "rejected", "overwrite": True})),
+            _reply(content="Updated output"),
+        )
+        result = self._runner(
+            orchestrator, worker, dispatch_policy=policy, auto_checkpoint_worker=False,
+            checker=lambda _: self.fail("Root check must not run while a required leaf is unverified"),
+        ).run("Update output")
+        self.assertEqual(result.error_code, "incomplete_plan")
+        self.assertEqual(result.verification_status, "not_checked")
+        self.assertEqual(result.worker_runs[0].error_code, "leaf_check_failed")
+        self.assertTrue(result.worker_runs[0].rolled_back)
+        self.assertEqual(target.read_bytes(), b"previous")
+
+    def test_root_cannot_verify_a_missing_candidate_and_preserves_task_bytes(self) -> None:
+        task = "\r\n  Preserve exact input \u00e9 \n\n"
+
+        def verify(path: Path) -> str | None:
+            artifact = path / "result.txt"
+            return None if artifact.is_file() and artifact.read_bytes() == b"expected" else "Wrong result bytes"
+
+        for preexisting, checker, verdict in (
+            (False, None, "not_checked"),
+            (False, verify, "failed"),
+            (True, verify, "passed"),
+        ):
+            with self.subTest(verdict=verdict):
+                if preexisting:
+                    (self.ws / "result.txt").write_bytes(b"expected")
+                orchestrator = _ScriptedClient(_reply(content="Everything is fine"))
+                result = self._runner(orchestrator, _ScriptedClient(), checker=checker).run(task)
+                self.assertEqual(orchestrator.calls[0][0][1]["content"], task)
+                self.assertEqual(result.status, "completed")
+                self.assertEqual(result.termination_reason, "final_response")
+                self.assertEqual(result.verification_status, verdict)
+                self.assertEqual(result.modified_files, ())
+
+    def test_irreducible_call_history_never_reaches_a_second_chat(self) -> None:
+        orchestrator = _ScriptedClient(
+            _reply(("plan", "update_plan", {"steps": [{
+                "id": "step",
+                "title": "*" * 8_000,
+                "status": "in_progress",
+            }]})),
+            _reply(content="Should not be reached"),
+        )
+        result = self._runner(orchestrator, _ScriptedClient(), max_history_chars=4_000).run("Plan an edit")
+        self.assertEqual(result.error_code, "HISTORY_BUDGET_EXCEEDED")
+        self.assertEqual(len(orchestrator.calls), 1)
+        self.assertLessEqual(len(json.dumps(orchestrator.calls[0][0])), 4_000)
 
 
 class TestHybridAgentRunnerControlledE2E(unittest.TestCase):
@@ -226,6 +740,7 @@ class TestHybridAgentRunnerControlledE2E(unittest.TestCase):
 
             result = runner.run("Fix add() in src/calc.py and run unit tests.")
             self.assertEqual(result.status, "completed")
+            self.assertEqual(result.verification_status, "not_checked")
             self.assertEqual(result.modified_files, ("src/calc.py",))
             self.assertEqual(result.orchestrator_turns, 4)
             self.assertGreater(result.orchestrator_reasoning_chars, 0)
@@ -380,7 +895,7 @@ class TestHybridAgentRunnerControlledE2E(unittest.TestCase):
             self.assertEqual(res.worker_runs[0].turns, 2)
             self.assertEqual(res.worker_runs[0].status, "failed")
             self.assertIn("2 consecutive EDIT_APPLY_ERROR", res.worker_runs[0].error or "")
-            self.assertTrue(res.worker_runs[0].rolled_back)
+            self.assertFalse(res.worker_runs[0].rolled_back)
             self.assertEqual((ws / "src" / "calc.py").read_text(encoding="utf-8"), original_bytes)
 
     def test_extra_orchestrator_tools_and_history_compaction(self) -> None:
@@ -441,6 +956,15 @@ class TestHybridAgentRunnerControlledE2E(unittest.TestCase):
             turn5_msgs = seen_payloads[-1]["messages"]
             first_tool_msg = next(m for m in turn5_msgs if m.get("role") == "tool")
             self.assertIn("compacted from", first_tool_msg["content"])
+            self.assertTrue(all(len(json.dumps(p["messages"])) <= 4_000 for p in seen_payloads))
+            for payload in seen_payloads:
+                calls = [
+                    call["id"] for m in payload["messages"] if m["role"] == "assistant"
+                    for call in m.get("tool_calls", ())
+                ]
+                self.assertEqual(calls, [
+                    m["tool_call_id"] for m in payload["messages"] if m["role"] == "tool"
+                ])
 
     def test_provider_failure_is_explicit_and_config_swap_works_across_presets(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -504,6 +1028,11 @@ class TestHybridAgentRunnerControlledE2E(unittest.TestCase):
                         "name": "dispatch_worker",
                         "arguments": {"task": "Expand big.txt", "target_files": ["big.txt"]},
                     }])
+                obs = payload["messages"][-1]["content"].splitlines()[1]
+                data = json.loads(obs)["data"]
+                self.assertTrue(data["diff_truncated"])
+                self.assertGreater(data["diff_original_chars"], 300)
+                self.assertLessEqual(len(data["unified_diff"]), 300)
                 return _openai_ok(content="Checked truncated diff.")
 
             worker_turn = {"n": 0}
@@ -535,7 +1064,7 @@ class TestHybridAgentRunnerControlledE2E(unittest.TestCase):
             self.assertEqual(res.status, "completed")
             diff = res.worker_runs[0].unified_diff
             self.assertIn("truncated from", diff)
-            self.assertLessEqual(len(diff), 400)
+            self.assertLessEqual(len(diff), 300)
 
 
 if __name__ == "__main__":

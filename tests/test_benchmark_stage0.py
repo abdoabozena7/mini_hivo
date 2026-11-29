@@ -451,6 +451,11 @@ class BenchmarkStage0SelfTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             secret_token = "FAKE_SUPER_SECRET_TOKEN_987654321"
+            worker = {
+                "name": "qwen3.5:2b-q4_K_M",
+                "digest": "a" * 64,
+                "details": {"quantization_level": "Q4_K_M"},
+            }
 
             def ok_cmd(args: list[str], _to: int) -> tuple[int, str, str]:
                 if args[:2] == ["docker", "info"]:
@@ -463,9 +468,10 @@ class BenchmarkStage0SelfTests(unittest.TestCase):
 
             def ok_http(url: str, _to: float) -> dict[str, object]:
                 if url.endswith("/api/tags"):
-                    return {"models": [{"name": "qwen3.5:2b-q4_K_M"}]}
+                    return {"models": [worker]}
                 if url.endswith("/api/ps"):
-                    return {"models": [{"name": "qwen3.5:2b-q4_K_M", "size": 1_600_000_000, "size_vram": 1_600_000_000}]}
+                    return {"models": [{**worker, "context_length": 4096,
+                                        "size": 1_600_000_000, "size_vram": 1_600_000_000}]}
                 raise AssertionError(f"Unexpected URL: {url}")
 
             def ok_disk(_path: Path) -> tuple[int, int, int]:
@@ -489,14 +495,15 @@ class BenchmarkStage0SelfTests(unittest.TestCase):
             self.assertEqual(good["gpu_residency_pct"], 100.0)
             self.assertNotIn(secret_token, json.dumps(good))
 
-            # 2. Negative checks: Docker down, low disk, missing key, CPU spill (<99%), missing Harbor.
+            # 2. Negative checks: Docker down, low disk, missing key, CPU spill, missing Harbor.
             def bad_cmd(_args: list[str], _to: int) -> tuple[int, str, str]:
                 return 1, "", "Cannot connect to Docker daemon"
 
             def spill_http(url: str, _to: float) -> dict[str, object]:
                 if url.endswith("/api/tags"):
-                    return {"models": [{"name": "qwen3.5:2b-q4_K_M"}]}
-                return {"models": [{"name": "qwen3.5:2b-q4_K_M", "size": 2_000_000_000, "size_vram": 1_300_000_000}]}
+                    return {"models": [worker]}
+                return {"models": [{**worker, "context_length": 4096,
+                                    "size": 2_000_000_000, "size_vram": 1_300_000_000}]}
 
             def low_disk(_path: Path) -> tuple[int, int, int]:
                 return 100 * (1024**3), 99 * (1024**3), 1 * (1024**3)

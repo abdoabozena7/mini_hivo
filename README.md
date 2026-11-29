@@ -35,7 +35,17 @@ python scripts/check.py --benchmarks     # Stage 0 benchmark self-tests only
 python scripts/check.py --worklogs       # Worklog & INDEX.md hygiene checks only
 ```
 
-### 2. Local + Cloud Setup (For Live Runs)
+### 2. Local-Only Task (No Cloud Credentials)
+
+For a task scoped to one file, use an installed Ollama model and an existing disposable workspace. The v2 worker handles the prompt directly; there is no cloud planner, shell tool, or model fallback.
+
+```powershell
+python scripts/run_local_hivo.py --workspace .\scratch-workspace --prompt-file .\request.txt --target result.py --model qwen2.5-coder:3b --json-report .\local-run.json
+```
+
+Only the relative path in `--target` is writable. The default local policy asks for a single source block when creating a code file, and uses structured anchored edits for existing files. `--protocol native` is available for a qualified model. The CLI exits `3` for an unverified candidate, `1` for failure, and `2` for setup errors. For an exact-content task, pass a trusted `--expected-sha256` to require byte-for-byte verification (`0` on pass). For functional checks, call [`run_local_task`](hivo/hybrid/local.py) with a host-owned, independent checker. An accepted, syntax-clean byte change can stop the run without another model turn. Checker inputs and expected results never enter the prompt. Run generated programs only in your own isolation boundary.
+
+### 3. Local + Cloud Setup (For Hybrid Live Runs)
 
 1. **Configure a cloud orchestrator API key in gitignored `.env`:**
    ```powershell
@@ -52,7 +62,7 @@ python scripts/check.py --worklogs       # Worklog & INDEX.md hygiene checks onl
    # Add --skip-docker when running outside containerized benchmarks
    ```
 
-### 3. Running Live Probes, Prompts & Benchmarks
+### 4. Running Live Probes, Prompts & Benchmarks
 
 - **Smoke probe & disposable live E2E test** ([`scripts/probe_hybrid_models.py`](scripts/probe_hybrid_models.py)):
   ```powershell

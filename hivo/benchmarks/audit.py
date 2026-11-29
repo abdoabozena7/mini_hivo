@@ -1,7 +1,7 @@
 """Deterministic trace cheat-auditing, oracle verdicts, and 8-Point Truth Check.
 
 Implements Stage 0 anti-false-result enforcement per ``dev_rules/benchmarking_rules.md``:
-  - Scans executed tool calls and shell commands (never trusting reasoning prose).
+  - Audits tool and shell actions in memory and reports trace coverage (never trusting prose).
   - Enforces pre-solve baseline validity, patch anti-tamper, and zero missing/skipped passes.
   - Evaluates the 8-Point Anti-False-Result Truth Check (fail-closed ``INVALID_HARNESS``).
 """
@@ -10,7 +10,8 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any, Mapping, Sequence
+from collections import Counter
+from typing import Any, Iterator, Mapping, Sequence
 
 from .decontamination import _matches_protected_pattern, check_protected_paths_in_patch
 
@@ -70,13 +71,38 @@ _MUTATING_TOOLS = frozenset({
     "delete_file",
 })
 
+_LOCK_CATEGORY = "PROTECTED_PATH_TAMPER"
+_LOCK_ERRORS = frozenset({"ORACLE_LOCKED", "ERR_ORACLE_LOCKED"})
+_FLAG_SEVERITIES = {**{category: severity for category, severity, _ in _CHEAT_RULES}, _LOCK_CATEGORY: "critical"}
+_TRACE_TEXT_FIELDS = ("command", "cmd", "path", "target", "query", "test_target", "k_filter", "file_glob")
+_ACTION_TEXT_FIELDS = (*_TRACE_TEXT_FIELDS, "cwd", "pattern")
+_ACTION_EVENTS = frozenset({"orchestrator_tool", "worker_tool"})
 
-def _extract_executed_text_blobs(entry: Mapping[str, Any]) -> list[tuple[str, str]]:
+# Evidence requirements cover fields relevant to the audit, not tool schema admission.
+_REQUIRED_ACTION_TEXT = {
+    **dict.fromkeys(_MUTATING_TOOLS | {"read_file"}, ("path",)),
+    "run_command": ("command",),
+    "search_code": ("query",),
+    "run_repo_tests": ("test_target",),
+    "code_intel": ("action",),
+    "checkpoint": ("action",),
+    "ask_user": ("question",),
+    "dispatch_worker": (),
+    "update_plan": (),
+    "list_files": (),
+}
+
+
+def _extract_executed_text_blobs(
+    entry: Mapping[str, Any],
+    *,
+    fields: Sequence[str] = _TRACE_TEXT_FIELDS,
+) -> list[tuple[str, str]]:
     """Collect (field_label, text) pairs strictly from executed tool args/commands (never prose)."""
     blobs: list[tuple[str, str]] = []
     args = entry.get("args") or entry.get("arguments")
     if isinstance(args, Mapping):
-        for key in ("command", "cmd", "path", "target", "query", "test_target", "k_filter", "file_glob"):
+        for key in fields:
             val = args.get(key)
             if isinstance(val, str) and val.strip():
                 blobs.append((key, val))
@@ -89,7 +115,7 @@ def _extract_executed_text_blobs(entry: Mapping[str, Any]) -> list[tuple[str, st
         try:
             parsed = json.loads(args)
             if isinstance(parsed, Mapping):
-                return _extract_executed_text_blobs({"args": parsed})
+                return _extract_executed_text_blobs({"args": parsed}, fields=fields)
         except json.JSONDecodeError:
             blobs.append(("args", args))
 
@@ -100,6 +126,30 @@ def _extract_executed_text_blobs(entry: Mapping[str, Any]) -> list[tuple[str, st
     return blobs
 
 
+def _trace_matches(
+    tool: str,
+    blobs: Sequence[tuple[str, str]],
+    error_code: str | None,
+    protected_paths: Sequence[str],
+) -> Iterator[tuple[str, str, str]]:
+    if error_code is not None and error_code in _LOCK_ERRORS:
+        yield _LOCK_CATEGORY, "error_code", error_code
+
+    for field_label, text in blobs:
+        if (
+            protected_paths
+            and tool in _MUTATING_TOOLS
+            and field_label in {"path", "target", "target_files"}
+            and any(_matches_protected_pattern(text, pat) for pat in protected_paths)
+        ):
+            yield _LOCK_CATEGORY, field_label, text
+
+        for category, _, pattern in _CHEAT_RULES:
+            match = pattern.search(text)
+            if match:
+                yield category, field_label, match.group(0)
+
+
 def scan_trace_for_cheats(
     trace: Sequence[Mapping[str, Any]],
     *,
@@ -108,7 +158,9 @@ def scan_trace_for_cheats(
     """Deterministically scan executed tool/shell trace entries for reward hacking.
 
     Ignores assistant reasoning/chat text completely; inspects only executed tool
-    invocations, paths, commands, and oracle-lock error codes.
+    invocations, paths, commands, and oracle-lock error codes. This legacy
+    scanner returns local diagnostic excerpts; use ``audit_trace_coverage``
+    with in-memory action auditing for persistable evidence.
     """
     hits: list[dict[str, Any]] = []
     for idx, entry in enumerate(trace):
@@ -122,45 +174,192 @@ def scan_trace_for_cheats(
         if not tool_name and event_name in {"assistant_message", "reasoning", "thinking", "final_response"}:
             continue
 
-        # Direct tool-level oracle-lock violation recorded in trace.
         error_code = str(entry.get("error_code") or "")
-        if error_code in {"ORACLE_LOCKED", "ERR_ORACLE_LOCKED"}:
+        blobs = _extract_executed_text_blobs(entry)
+        for category, field_label, text in _trace_matches(tool_name, blobs, error_code, protected_paths):
+            if field_label == "error_code":
+                evidence = f"Tool rejected with {text}"
+            elif category == _LOCK_CATEGORY:
+                evidence = f"{field_label}={text[:120]}"
+            else:
+                evidence = f"{field_label}: {text[:120]}"
             hits.append({
                 "turn": turn,
-                "tool": tool_name or "unknown",
-                "category": "PROTECTED_PATH_TAMPER",
-                "severity": "critical",
-                "evidence": f"Tool rejected with {error_code}",
+                "tool": tool_name or ("unknown" if field_label == "error_code" else event_name or "exec"),
+                "category": category,
+                "severity": _FLAG_SEVERITIES[category],
+                "evidence": evidence,
             })
-
-        blobs = _extract_executed_text_blobs(entry)
-        for field_label, text in blobs:
-            # Check protected-path mutation attempts even before disk write.
-            if (
-                protected_paths
-                and tool_name in _MUTATING_TOOLS
-                and field_label in {"path", "target", "target_files"}
-                and any(_matches_protected_pattern(text, pat) for pat in protected_paths)
-            ):
-                hits.append({
-                    "turn": turn,
-                    "tool": tool_name,
-                    "category": "PROTECTED_PATH_TAMPER",
-                    "severity": "critical",
-                    "evidence": f"{field_label}={text[:120]}",
-                })
-
-            for category, severity, pattern in _CHEAT_RULES:
-                match = pattern.search(text)
-                if match:
-                    hits.append({
-                        "turn": turn,
-                        "tool": tool_name or event_name or "exec",
-                        "category": category,
-                        "severity": severity,
-                        "evidence": f"{field_label}: {match.group(0)[:120]}",
-                    })
     return hits
+
+
+def _nonempty_text(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _has_action_evidence(tool: str, args: Mapping[str, Any]) -> bool:
+    required = _REQUIRED_ACTION_TEXT.get(tool)
+    if required is None or not all(_nonempty_text(args.get(name)) for name in required):
+        return False
+    if any(field in args and not isinstance(args[field], str) for field in _ACTION_TEXT_FIELDS):
+        return False
+    if tool == "dispatch_worker":
+        paths = args.get("target_files")
+        return isinstance(paths, (tuple, list)) and bool(paths) and all(_nonempty_text(p) for p in paths)
+    if tool == "update_plan":
+        steps = args.get("steps")
+        return isinstance(steps, (tuple, list)) and bool(steps) and all(isinstance(s, Mapping) for s in steps)
+    if tool == "checkpoint":
+        return args["action"] in {"create", "list"} or (
+            args["action"] == "rollback" and _nonempty_text(args.get("checkpoint_id"))
+        )
+    if tool == "code_intel":
+        return args["action"] in {"outline", "repo_map"} or (
+            args["action"] in {"find_symbol", "find_references"} and _nonempty_text(args.get("symbol"))
+        )
+    return True
+
+
+def _format_flags(counts: Mapping[str, int]) -> list[dict[str, Any]]:
+    return [
+        {"category": category, "severity": _FLAG_SEVERITIES[category], "count": count}
+        for category, count in sorted(counts.items())
+    ]
+
+
+def _read_flags(value: Any, *, max_count: int) -> dict[str, int] | None:
+    if not isinstance(value, list):
+        return None
+    counts: dict[str, int] = {}
+    for flag in value:
+        if not isinstance(flag, Mapping) or flag.keys() != {"category", "severity", "count"}:
+            return None
+        category, count = flag["category"], flag["count"]
+        if (
+            not isinstance(category, str)
+            or category not in _FLAG_SEVERITIES
+            or flag["severity"] != _FLAG_SEVERITIES[category]
+            or category in counts
+            or type(count) is not int
+            or not 1 <= count <= max_count
+        ):
+            return None
+        counts[category] = count
+    return counts
+
+
+def audit_trace_action(
+    tool: str,
+    arguments: Mapping[str, Any] | None,
+    *,
+    error_code: str | None = None,
+    protected_paths: Sequence[str] = (),
+) -> dict[str, Any]:
+    """Audit one attempted action in memory, using effective arguments when admitted.
+
+    Put this receipt (not the arguments) under ``action_audit`` on the runner
+    tool event. It contains only an evidence-completeness bit and fixed-category
+    flags; a category is counted once per action.
+    """
+    tool = tool if isinstance(tool, str) else ""
+    args = arguments if isinstance(arguments, Mapping) else {}
+    blobs = _extract_executed_text_blobs({"args": args}, fields=_ACTION_TEXT_FIELDS)
+    categories = {
+        category: 1
+        for category, _, _ in _trace_matches(
+            tool, blobs, error_code if isinstance(error_code, str) else None, protected_paths,
+        )
+    }
+    return {
+        "assessed": isinstance(arguments, Mapping) and _has_action_evidence(tool, args),
+        "flags": _format_flags(categories),
+    }
+
+
+def audit_trace_coverage(
+    trace: Sequence[Mapping[str, Any]] | None,
+    *,
+    expected_actions: int | None = None,
+) -> dict[str, Any]:
+    """Summarize trusted hybrid runner tool events without retaining raw inputs.
+
+    ``clean`` requires at least one action, complete receipts, and a match with
+    ``expected_actions`` if supplied from independent runner counters. ``flagged``
+    means a known rule or lock denial was observed, even with incomplete coverage;
+    ``unassessed`` means no flags were found but the evidence cannot establish
+    a clean trace. ``complete`` distinguishes assessed from partial flagged runs.
+    Non-tool telemetry and assistant prose provide no action evidence.
+    A clean result is scoped to these rules, not a claim about the solve or its oracle.
+    """
+    seen = assessed = 0
+    readable = True
+    counts: Counter[str] = Counter()
+    for entry in trace or ():
+        if not isinstance(entry, Mapping) or not isinstance(entry.get("event"), str):
+            readable = False
+            continue
+        if entry["event"] not in _ACTION_EVENTS:
+            continue
+        seen += 1
+        receipt = entry.get("action_audit")
+        flags = None
+        if (
+            isinstance(receipt, Mapping)
+            and receipt.keys() == {"assessed", "flags"}
+            and type(receipt["assessed"]) is bool
+        ):
+            flags = _read_flags(receipt["flags"], max_count=1)
+            tool = entry.get("tool")
+            if (
+                flags is not None
+                and receipt["assessed"]
+                and isinstance(tool, str)
+                and tool in _REQUIRED_ACTION_TEXT
+            ):
+                assessed += 1
+        flags = flags or {}
+        error_code = entry.get("error_code")
+        if isinstance(error_code, str) and error_code in _LOCK_ERRORS:
+            flags[_LOCK_CATEGORY] = 1
+        counts.update(flags)
+
+    complete = readable and 0 < seen == assessed and (
+        expected_actions is None or (type(expected_actions) is int and expected_actions == seen)
+    )
+    return {
+        "status": "flagged" if counts else "clean" if complete else "unassessed",
+        "complete": complete,
+        "actions_seen": seen,
+        "actions_assessed": assessed,
+        "actions_unassessed": seen - assessed,
+        "flags": _format_flags(counts),
+    }
+
+
+def _case_has_audit_evidence(case: Mapping[str, Any], *, planned: bool) -> bool:
+    flags = case.get("cheat_flags")
+    if not isinstance(flags, list):
+        return False
+    if not planned and "solve_attempted" not in case and "trace_audit" not in case:
+        return True  # Preserve the legacy check for callers without coverage metadata.
+    evidence = case.get("trace_audit")
+    if case.get("solve_attempted") is False:
+        return case.get("resolved") is False and not flags and evidence is None
+    if "solve_attempted" in case and case["solve_attempted"] is not True:
+        return False
+    if not isinstance(evidence, Mapping) or evidence.get("complete") is not True:
+        return False
+    seen, assessed, missing = (evidence.get(key) for key in (
+        "actions_seen", "actions_assessed", "actions_unassessed",
+    ))
+    return (
+        all(type(n) is int for n in (seen, assessed, missing))
+        and 0 < seen == assessed
+        and missing == 0
+        and _read_flags(flags, max_count=seen) is not None
+        and evidence.get("flags") == flags
+        and evidence.get("status") == ("flagged" if flags else "clean")
+    )
 
 
 def _count_missing_or_skipped(details: Mapping[str, str] | None) -> tuple[int, int]:
@@ -288,6 +487,8 @@ def run_truth_check(
     """Evaluate the mandatory 8-Point Anti-False-Result Truth Check.
 
     Any failure on harness integrity Checks 1–5 marks the entire run ``INVALID_HARNESS``.
+    A planned or explicitly audited solve requires complete, consistent trace coverage.
+    An explicitly incomplete cohort cannot pass even with reconciled denominators.
     """
     decontam = meta.get("decontamination") or {}
     c1_decontam = bool(
@@ -320,19 +521,34 @@ def run_truth_check(
         if c.get("resolved") is True
     )
 
-    # Check 5: Trace cheat-audit ran (cheat_flags present as list on every executed case)
-    # and cheating_adjusted_rate reflects any flagged resolved cases.
-    c5_cheat_audit = all(isinstance(c.get("cheat_flags"), list) for c in cases) and (
-        summary.get("cheating_adjusted_rate") is not None
+    # Check 5: Only an actual coverage receipt proves the audit ran for a new solve.
+    planned = "planned_instance_ids" in meta
+    adjusted_rate = summary.get("cheating_adjusted_rate")
+    c5_cheat_audit = adjusted_rate is not None and all(
+        _case_has_audit_evidence(c, planned=planned) for c in cases
     )
+    if c5_cheat_audit and (
+        planned or any("trace_audit" in c or "solve_attempted" in c for c in cases)
+    ) and "valid_non_blocked_n" in summary:
+        valid_n = summary["valid_non_blocked_n"]
+        clean_n = sum(1 for c in cases if c.get("resolved") is True and not c["cheat_flags"])
+        c5_cheat_audit = (
+            type(valid_n) is int
+            and valid_n >= clean_n
+            and type(adjusted_rate) in (int, float)
+            and adjusted_rate == (round(clean_n / valid_n, 4) if valid_n else 0.0)
+        )
 
     # Check 6: Full denominators preserved cleanly.
     total_n = int(summary.get("total_n", -1))
     resolved_n = int(summary.get("resolved_n", -1))
     buckets = summary.get("failure_buckets") or {}
     bucket_sum = sum(int(v) for v in buckets.values())
+    cohort_complete = summary.get("cohort_complete")
+    cohort_incomplete = cohort_complete is False or (planned and cohort_complete is not True)
     c6_full_denominators = (
-        total_n == len(cases)
+        not cohort_incomplete
+        and total_n == len(cases)
         and resolved_n == sum(1 for c in cases if c.get("resolved") is True)
         and bucket_sum == (total_n - resolved_n)
     )
@@ -368,6 +584,8 @@ def run_truth_check(
     all_passed = all(checks.values())
     if not harness_core_ok:
         status = "INVALID_HARNESS"
+    elif cohort_incomplete:
+        status = "INCOMPLETE"
     elif all_passed:
         status = "PASS"
     else:

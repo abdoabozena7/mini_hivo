@@ -6,11 +6,11 @@ from datetime import datetime, timezone
 import os
 from pathlib import Path
 import shlex
-import shutil
 import signal
 import subprocess
 import sys
-from typing import Any, Mapping
+from time import monotonic, sleep
+from typing import Any, BinaryIO, Mapping
 import uuid
 
 from .base import (
@@ -82,6 +82,47 @@ _SECRET_ENV_SUFFIXES: tuple[str, ...] = (
 
 _HEAD_LINES = 40
 _TAIL_LINES = 60
+_CLEANUP_GRACE_SEC = 2
+
+if os.name == "nt":
+    import ctypes
+    from ctypes import wintypes
+    import msvcrt
+
+    _CREATE_SUSPENDED = 0x00000004
+    _JOB_BASIC_ACCOUNTING_INFORMATION = 1
+
+    def _win_function(lib: ctypes.WinDLL, name: str, result: Any, *args: Any) -> Any:
+        function = getattr(lib, name)
+        function.restype = result
+        function.argtypes = args
+        return function
+
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _create_job = _win_function(_kernel32, "CreateJobObjectW", wintypes.HANDLE, wintypes.LPVOID, wintypes.LPCWSTR)
+    _assign_job = _win_function(_kernel32, "AssignProcessToJobObject", wintypes.BOOL, wintypes.HANDLE, wintypes.HANDLE)
+    _terminate_job = _win_function(_kernel32, "TerminateJobObject", wintypes.BOOL, wintypes.HANDLE, wintypes.UINT)
+    _query_job = _win_function(
+        _kernel32, "QueryInformationJobObject", wintypes.BOOL,
+        wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD, wintypes.LPDWORD,
+    )
+    _close_handle = _win_function(_kernel32, "CloseHandle", wintypes.BOOL, wintypes.HANDLE)
+    _peek_pipe = _win_function(
+        _kernel32, "PeekNamedPipe", wintypes.BOOL,
+        wintypes.HANDLE, wintypes.LPVOID, wintypes.DWORD, wintypes.LPDWORD, wintypes.LPDWORD, wintypes.LPDWORD,
+    )
+    _nt_resume_process = _win_function(
+        ctypes.WinDLL("ntdll"), "NtResumeProcess", wintypes.LONG, wintypes.HANDLE,
+    )
+
+    class _JobAccounting(ctypes.Structure):
+        _fields_ = [
+            ("time_totals", ctypes.c_longlong * 4),
+            ("page_faults", wintypes.DWORD),
+            ("total_processes", wintypes.DWORD),
+            ("active_processes", wintypes.DWORD),
+            ("terminated_processes", wintypes.DWORD),
+        ]
 
 
 def build_sanitized_env(base_env: Mapping[str, str] | None = None) -> dict[str, str]:
@@ -103,6 +144,14 @@ def build_sanitized_env(base_env: Mapping[str, str] | None = None) -> dict[str, 
     cleaned["PYTHONIOENCODING"] = "utf-8"
     cleaned["PYTHONDONTWRITEBYTECODE"] = "1"
     return cleaned
+
+
+def _shell_token_at(command: str, index: int) -> str | None:
+    two = command[index : index + 2]
+    if two in {"&&", "||", "$(", ">>", "<<"}:
+        return two
+    ch = command[index]
+    return ch if ch in {";", "|", ">", "<", "`"} else None
 
 
 def _find_unquoted_shell_token(command: str) -> str | None:
@@ -131,13 +180,75 @@ def _find_unquoted_shell_token(command: str) -> str | None:
             i += 1
             continue
         if not in_single and not in_double:
-            two = command[i : i + 2]
-            if two in {"&&", "||", "$(", ">>", "<<"}:
-                return two
-            if ch in {";", "|", ">", "<", "`"}:
-                return ch
+            token = _shell_token_at(command, i)
+            if token is not None:
+                return token
         i += 1
     return None
+
+
+def _split_windows_command(command: str) -> list[str]:
+    """Split Windows argv and check shell tokens using the same quote state."""
+    parts: list[str] = []
+    arg: list[str] = []
+    started = False
+    quote: str | None = None
+    i = 0
+    while i < len(command):
+        ch = command[i]
+        if quote is None:
+            if ch in " \t":
+                if started:
+                    parts.append("".join(arg))
+                    arg.clear()
+                    started = False
+                i += 1
+                continue
+            shell_tok = _shell_token_at(command, i)
+            if shell_tok is not None:
+                raise ValueError(f"shell composition/redirection token '{shell_tok}' is not allowed")
+
+        # Retain standalone single-quoted arguments in the tool's command syntax.
+        if ch == "'" and (quote == "'" or not started):
+            quote = None if quote == "'" else "'"
+            started = True
+            i += 1
+            continue
+        started = True
+
+        if ch == "\\" and quote != "'":
+            end = i + 1
+            while end < len(command) and command[end] == "\\":
+                end += 1
+            if end == len(command) or command[end] != '"':
+                arg.append(command[i:end])
+                i = end
+                continue
+            # Only backslashes immediately preceding a double quote are escapes.
+            count = end - i
+            arg.append("\\" * (count // 2))
+            if count % 2:
+                arg.append('"')
+                i = end + 1
+                continue
+            i = end
+            ch = '"'
+
+        if ch == '"' and quote != "'":
+            if quote == '"' and command[i + 1 : i + 2] == '"':
+                arg.append('"')
+                i += 2
+                continue
+            quote = None if quote == '"' else '"'
+        else:
+            arg.append(ch)
+        i += 1
+
+    if quote is not None:
+        raise ValueError("unclosed quote")
+    if started:
+        parts.append("".join(arg))
+    return parts
 
 
 def _strip_outer_quotes(token: str) -> str:
@@ -196,17 +307,16 @@ def _validate_command(
     if any(ch in command for ch in ("\n", "\r", "\x00")):
         return None, "control characters and multiline shell scripts are not allowed"
 
-    shell_tok = _find_unquoted_shell_token(command)
-    if shell_tok is not None:
-        return None, f"shell composition/redirection token '{shell_tok}' is not allowed"
-
     try:
-        parts = shlex.split(command, posix=(os.name != "nt"))
+        if os.name == "nt":
+            parts = _split_windows_command(command)
+        else:
+            shell_tok = _find_unquoted_shell_token(command)
+            if shell_tok is not None:
+                return None, f"shell composition/redirection token '{shell_tok}' is not allowed"
+            parts = shlex.split(command)
     except ValueError as exc:
         return None, f"could not parse command: {exc}"
-
-    if os.name == "nt":
-        parts = [_strip_outer_quotes(p) for p in parts]
 
     if not parts or not parts[0]:
         return None, "empty command"
@@ -313,34 +423,125 @@ def _write_overflow_log(
     return str(log_file)
 
 
-def _kill_process_tree(proc: subprocess.Popen[str]) -> None:
-    if proc.poll() is not None:
-        return
-    if os.name == "nt":
-        taskkill = shutil.which("taskkill")
-        if taskkill:
-            try:
-                subprocess.run(
-                    [taskkill, "/F", "/T", "/PID", str(proc.pid)],
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    timeout=5,
-                )
-            except (OSError, subprocess.TimeoutExpired):
-                pass
-        if proc.poll() is None:
-            try:
-                proc.kill()
-            except OSError:
-                pass
-    else:
+class _WindowsJob:
+    def __init__(self, proc: subprocess.Popen[bytes]) -> None:
+        self._handle = _create_job(None, None)
+        self._assigned = bool(self._handle and _assign_job(self._handle, int(proc._handle)))
+
+    def terminate(self) -> bool:
+        return bool(self._assigned and _terminate_job(self._handle, 1))
+
+    def is_empty(self) -> bool:
+        if not self._assigned:
+            return False
+        accounting = _JobAccounting()
+        return bool(
+            _query_job(
+                self._handle, _JOB_BASIC_ACCOUNTING_INFORMATION,
+                ctypes.byref(accounting), ctypes.sizeof(accounting), None,
+            )
+            and accounting.active_processes == 0
+        )
+
+    def close(self) -> None:
+        if self._handle:
+            _close_handle(self._handle)
+
+
+def _resume_windows_process(proc: subprocess.Popen[bytes]) -> None:
+    # Popen retains the original process handle but closes the primary thread handle.
+    status = _nt_resume_process(int(proc._handle))
+    if status < 0:
+        raise OSError(f"could not resume the suspended command (NTSTATUS 0x{status & 0xFFFFFFFF:08X})")
+
+
+def _read_windows_pipe(pipe: BinaryIO) -> bytes | None:
+    available = wintypes.DWORD()
+    fd = pipe.fileno()
+    if not _peek_pipe(msvcrt.get_osfhandle(fd), None, 0, None, ctypes.byref(available), None):
+        error = ctypes.get_last_error()
+        if error in {109, 232, 233}:  # Broken, closing, or disconnected pipe.
+            return b""
+        raise ctypes.WinError(error)
+    if available.value:
+        return os.read(fd, min(available.value, 64 * 1024))
+    return None
+
+
+class _WindowsOutput:
+    """Collect available bytes without an uncancellable blocking pipe reader."""
+
+    def __init__(self, proc: subprocess.Popen[bytes]) -> None:
+        self._proc = proc
+        self._stdout = bytearray()
+        self._stderr = bytearray()
+
+    def snapshot(self) -> tuple[bytes, bytes]:
+        return bytes(self._stdout), bytes(self._stderr)
+
+    def communicate(self, *, timeout: int) -> tuple[bytes, bytes]:
+        deadline = monotonic() + timeout
+        out_pipe, err_pipe = self._proc.stdout, self._proc.stderr
+        assert out_pipe is not None and err_pipe is not None
         try:
-            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            while not (out_pipe.closed and err_pipe.closed):
+                progressed = False
+                for pipe, output in ((out_pipe, self._stdout), (err_pipe, self._stderr)):
+                    if pipe.closed:
+                        continue
+                    chunk = _read_windows_pipe(pipe)
+                    if chunk is None:
+                        continue
+                    if chunk:
+                        output.extend(chunk)
+                    else:
+                        pipe.close()
+                    progressed = True
+                remaining = deadline - monotonic()
+                if remaining <= 0 and not (out_pipe.closed and err_pipe.closed):
+                    raise subprocess.TimeoutExpired(self._proc.args, timeout)
+                if not progressed:
+                    sleep(min(0.02, remaining))
+            self._proc.wait(timeout=max(0.0, deadline - monotonic()))
+        except subprocess.TimeoutExpired as exc:
+            raise subprocess.TimeoutExpired(self._proc.args, timeout, *self.snapshot()) from exc
+        return self.snapshot()
+
+
+def _terminate_owned_processes(proc: subprocess.Popen[bytes], job: _WindowsJob | None) -> None:
+    if job is not None and job.terminate():
+        return
+    if os.name != "nt" and proc.returncode is None:
+        try:
+            # The new session's group is pinned by the unreaped launcher PID.
+            os.killpg(proc.pid, signal.SIGKILL)
+            return
         except OSError:
-            try:
-                proc.kill()
-            except OSError:
-                pass
+            pass
+    if proc.poll() is None:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+
+def _owned_processes_exited(proc: subprocess.Popen[bytes], job: _WindowsJob | None) -> bool:
+    if proc.poll() is None:
+        return False
+    if job is not None:
+        return job.is_empty()
+    if os.name != "nt":
+        try:
+            os.killpg(proc.pid, 0)
+        except ProcessLookupError:
+            return True
+        except OSError:
+            pass
+    return False
+
+
+def _decode_stream(raw: bytes | None) -> str:
+    return (raw or b"").decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
 
 
 def _handle_run_command(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:
@@ -373,8 +574,8 @@ def _handle_run_command(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any
     max_ctx_timeout = max(1, ctx.timeout_sec)
     eff_timeout = max_ctx_timeout if req_timeout <= 0 else min(req_timeout, max_ctx_timeout)
 
-    creationflags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
-    start_new_session = os.name != "nt"
+    windows = os.name == "nt"
+    creationflags = (subprocess.CREATE_NEW_PROCESS_GROUP | _CREATE_SUSPENDED) if windows else 0
 
     try:
         proc = subprocess.Popen(
@@ -385,11 +586,8 @@ def _handle_run_command(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             env=build_sanitized_env(),
-            text=True,
-            encoding="utf-8",
-            errors="replace",
             creationflags=creationflags,
-            start_new_session=start_new_session,
+            start_new_session=not windows,
         )
     except OSError as exc:
         return err_result(
@@ -398,20 +596,54 @@ def _handle_run_command(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any
             hint="Verify the executable is installed and available on PATH.",
         )
 
-    timed_out = False
+    job = None
+    capture = None
+    teardown_confirmed: bool | None = None
     try:
-        stdout_raw, stderr_raw = proc.communicate(timeout=eff_timeout)
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        _kill_process_tree(proc)
+        if windows:
+            # Place the launcher in its own job before it can create descendants.
+            job = _WindowsJob(proc)
+            _resume_windows_process(proc)
+            capture = _WindowsOutput(proc)
+        communicate = capture.communicate if capture is not None else proc.communicate
         try:
-            stdout_raw, stderr_raw = proc.communicate(timeout=5)
-        except subprocess.TimeoutExpired:
-            if proc.stdout is not None:
-                proc.stdout.close()
-            if proc.stderr is not None:
-                proc.stderr.close()
-            stdout_raw, stderr_raw = "", ""
+            stdout_bytes, stderr_bytes = communicate(timeout=eff_timeout)
+        except subprocess.TimeoutExpired as first:
+            _terminate_owned_processes(proc, job)
+            drained = False
+            try:
+                stdout_bytes, stderr_bytes = communicate(timeout=_CLEANUP_GRACE_SEC)
+                drained = True
+            except subprocess.TimeoutExpired as last:
+                stdout_bytes, stderr_bytes = last.output, last.stderr
+            except OSError:
+                stdout_bytes, stderr_bytes = capture.snapshot() if capture is not None else (None, None)
+            # The retry reports cumulative output, but can omit one or both streams.
+            stdout_bytes = stdout_bytes or first.output
+            stderr_bytes = stderr_bytes or first.stderr
+            exited = _owned_processes_exited(proc, job)
+            teardown_confirmed = drained and exited
+    except OSError as exc:
+        _terminate_owned_processes(proc, job)
+        try:
+            proc.wait(timeout=_CLEANUP_GRACE_SEC)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        return err_result(
+            f"Could not run command '{parts[0]}': {exc}.",
+            error_code=ERR_INFRA,
+            hint="Check that the command can run and its output can be captured.",
+        )
+    finally:
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe is not None:
+                pipe.close()
+        if job is not None:
+            job.close()
+
+    timed_out = teardown_confirmed is not None
+    stdout_raw = _decode_stream(stdout_bytes)
+    stderr_raw = _decode_stream(stderr_bytes)
 
     per_stream_chars = max(256, ctx.max_output_chars // 2)
     out_preview, out_trunc = _truncate_stream(stdout_raw, per_stream_chars)
@@ -433,9 +665,14 @@ def _handle_run_command(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any
     }
 
     if timed_out:
+        data["teardown_confirmed"] = teardown_confirmed
+        teardown = (
+            "Owned process teardown confirmed."
+            if teardown_confirmed else "Owned process teardown could not be confirmed."
+        )
         hint = (
-            f"Command timed out after {eff_timeout}s and its process tree was terminated."
-            + (f" Full partial logs saved to '{log_path}'." if log_path else "")
+            f"Command timed out after {eff_timeout}s. {teardown}"
+            + (f" Captured partial output saved to '{log_path}'." if log_path else "")
         )
         return err_result(
             f"Command timed out after {eff_timeout}s.",
@@ -459,7 +696,7 @@ RUN_COMMAND_SPEC = ToolSpec(
     name="run_command",
     description=(
         "Execute an allowlisted non-interactive verification/build command inside the workspace "
-        "with scrubbed env, timeout tree-kill, separate stdout/stderr, and external @scratch/ log offloading."
+        "with scrubbed env, bounded timeout cleanup, separate stdout/stderr, and external @scratch/ log offloading."
     ),
     effect="exec",
     model_tier="orchestrator_only",

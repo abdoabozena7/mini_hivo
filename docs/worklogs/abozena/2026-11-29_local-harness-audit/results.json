@@ -1,0 +1,46 @@
+{
+  "meta": {
+    "scope": "local functional development and one held-out task, not a public benchmark",
+    "max_worker_turns": 6,
+    "max_output_tokens_per_turn": 2048,
+    "max_elapsed_sec": 120,
+    "cloud_calls": 0,
+    "gpu_residency_pct": 100,
+    "final_prompt_sha256": "fd33fcebe78c58ce152a8f76ce414e8eb3d18a1fbe6906a6bf859ac167463be9"
+  },
+  "summary": {
+    "dev_attempts": 6,
+    "dev_verified": 2,
+    "dev_failed": 4,
+    "held_out_attempts": 1,
+    "held_out_verified": 1,
+    "held_out_required_checks": 9,
+    "held_out_passed_checks": 9,
+    "wrong_control_passed_checks": 0,
+    "offline_windows_total": 215,
+    "offline_windows_skipped": 3,
+    "offline_linux_total": 204,
+    "offline_linux_skipped": 4
+  },
+  "cases": [
+    {"id": "dev-json-native-01", "status": "failed", "checks_passed": 0, "checks_planned": 1, "turns": 1, "termination": "no_changes"},
+    {"id": "dev-json-grammar-02", "status": "verified", "checks_passed": 1, "checks_planned": 1, "turns": 2, "termination": "final_response"},
+    {"id": "dev-cli-grammar-03", "status": "failed", "checks_passed": 0, "checks_planned": 5, "turns": 6, "termination": "max_turns"},
+    {"id": "dev-cli-checkpoint-04", "status": "failed", "checks_passed": 0, "checks_planned": 5, "turns": 6, "termination": "max_turns"},
+    {"id": "dev-cli-lines-05", "status": "failed", "checks_passed": 0, "checks_planned": 5, "turns": 2, "termination": "repeated_tool_error"},
+    {"id": "dev-cli-source-06", "status": "verified", "checks_passed": 5, "checks_planned": 5, "turns": 1, "termination": "candidate_verified"},
+    {
+      "id": "final-07-scoreboard",
+      "status": "verified",
+      "checks_passed": 9,
+      "checks_planned": 9,
+      "turns": 1,
+      "tool_writes": 1,
+      "termination": "candidate_verified",
+      "artifact": "scoreboard.py",
+      "artifact_bytes": 1256,
+      "artifact_sha256": "d466b1ab613a451cec663e072d067c278fa939ac15493558b378db907d2fe228",
+      "sample_stdout": "amber,3\nblue,3\nred,3\nviolet,-1\n"
+    }
+  ]
+}

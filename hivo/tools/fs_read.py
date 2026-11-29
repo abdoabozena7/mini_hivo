@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 import fnmatch
 from functools import lru_cache
+from heapq import nsmallest
 import json
 import os
 from pathlib import Path
@@ -470,71 +472,90 @@ def _search_ripgrep(
     if proc.returncode not in (0, 1):
         return None
 
+    matcher = load_gitignore_matcher(ctx.workspace_root)
+    hit_paths: dict[str, tuple[Path, str] | None] = {}
     max_matches = max(1, ctx.max_search_matches)
     max_chars = max(256, ctx.max_output_chars)
     matches: list[dict[str, Any]] = []
     file_lines_cache: dict[str, list[str] | None] = {}
     total_matches = 0
     total_chars = 0
-    truncated = False
 
-    for raw_line in proc.stdout.splitlines():
-        if not raw_line.strip():
-            continue
+    def _eligible_path(path_text: str) -> tuple[Path, str] | None:
         try:
-            event = json.loads(raw_line)
-        except json.JSONDecodeError:
-            continue
-        if event.get("type") != "match":
-            continue
-        data = event.get("data") or {}
-        path_text = (data.get("path") or {}).get("text")
-        line_no = data.get("line_number")
-        line_raw = (data.get("lines") or {}).get("text")
-        if not isinstance(path_text, str) or not isinstance(line_no, int) or not isinstance(line_raw, str):
-            continue
-        resolved = Path(path_text)
-        if not resolved.is_absolute():
-            resolved = ctx.workspace_root / resolved
-        try:
-            resolved = resolved.resolve()
+            resolved = (ctx.workspace_root / path_text).resolve()
         except OSError:
-            continue
-        if not resolved.is_relative_to(ctx.workspace_root):
-            continue
+            return None
+        if not resolved.is_relative_to(ctx.workspace_root) or not resolved.is_relative_to(target):
+            return None
         rel_posix = resolved.relative_to(ctx.workspace_root).as_posix()
         if ctx.block_secret_files and is_secret_path(rel_posix):
-            continue
+            return None
         if file_glob and not _matches_glob(rel_posix, resolved.name, file_glob):
-            continue
-        line_clean = line_raw.rstrip("\r\n")
-        total_matches += 1
-        if len(matches) < max_matches and not truncated:
-            clipped = line_clean[:_MAX_MATCH_LINE_CHARS] + ("..." if len(line_clean) > _MAX_MATCH_LINE_CHARS else "")
-            entry: dict[str, Any] = {
-                "path": rel_posix,
-                "line": line_no,
-                "anchor": f"{line_no}:{line_hash(line_clean)}",
-                "text": clipped,
-            }
-            est_chars = len(rel_posix) + len(clipped) + 24
-            if context_lines > 0:
-                cached_lines = _read_lines_cached(resolved, rel_posix, file_lines_cache)
-                if cached_lines:
-                    ctx_start = max(1, line_no - context_lines)
-                    ctx_end = min(len(cached_lines), line_no + context_lines)
-                    ctx_block = format_hashline_range(cached_lines, ctx_start, ctx_end)
-                    entry["context"] = ctx_block
-                    est_chars += len(ctx_block) + 16
-            if matches and total_chars + est_chars > max_chars:
-                truncated = True
-            else:
-                matches.append(entry)
-                total_chars += est_chars
-        else:
-            truncated = True
+            return None
+        # A positive rg glob can override ignores. Mirror Python's directory-scan pruning.
+        if resolved != target:
+            if matcher.is_ignored(rel_posix, is_dir=False):
+                return None
+            for parent in resolved.parents:
+                if parent == target:
+                    break
+                if matcher.is_ignored(parent.relative_to(ctx.workspace_root).as_posix(), is_dir=True):
+                    return None
+        return resolved, rel_posix
 
-    return matches, total_matches, truncated
+    def _iter_hits() -> Iterator[tuple[str, int, Path, str]]:
+        nonlocal total_matches
+        for raw_line in proc.stdout.splitlines():
+            if not raw_line.strip():
+                continue
+            try:
+                event = json.loads(raw_line)
+            except json.JSONDecodeError:
+                continue
+            if event.get("type") != "match":
+                continue
+            data = event.get("data") or {}
+            path_text = (data.get("path") or {}).get("text")
+            line_no = data.get("line_number")
+            line_raw = (data.get("lines") or {}).get("text")
+            if not isinstance(path_text, str) or not isinstance(line_no, int) or not isinstance(line_raw, str):
+                continue
+            if path_text not in hit_paths:
+                hit_paths[path_text] = _eligible_path(path_text)
+            hit_file = hit_paths[path_text]
+            if hit_file is None:
+                continue
+            resolved, rel_posix = hit_file
+            total_matches += 1
+            yield rel_posix, line_no, resolved, line_raw.rstrip("\r\n")
+
+    # Keep only the path/line-ordered prefix, as in the Python backend.
+    for rel_posix, line_no, resolved, line_clean in nsmallest(
+        max_matches, _iter_hits(), key=lambda hit: (hit[0], hit[1])
+    ):
+        clipped = line_clean[:_MAX_MATCH_LINE_CHARS] + ("..." if len(line_clean) > _MAX_MATCH_LINE_CHARS else "")
+        entry: dict[str, Any] = {
+            "path": rel_posix,
+            "line": line_no,
+            "anchor": f"{line_no}:{line_hash(line_clean)}",
+            "text": clipped,
+        }
+        est_chars = len(rel_posix) + len(clipped) + 24
+        if context_lines > 0:
+            cached_lines = _read_lines_cached(resolved, rel_posix, file_lines_cache)
+            if cached_lines:
+                ctx_start = max(1, line_no - context_lines)
+                ctx_end = min(len(cached_lines), line_no + context_lines)
+                ctx_block = format_hashline_range(cached_lines, ctx_start, ctx_end)
+                entry["context"] = ctx_block
+                est_chars += len(ctx_block) + 16
+        if matches and total_chars + est_chars > max_chars:
+            break
+        matches.append(entry)
+        total_chars += est_chars
+
+    return matches, total_matches, len(matches) < total_matches
 
 
 def _handle_search_code(args: dict[str, Any], ctx: ToolContext) -> dict[str, Any]:

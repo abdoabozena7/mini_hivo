@@ -23,11 +23,17 @@
 | Module | Responsibility | Key Exports / Symbols |
 | :--- | :--- | :--- |
 | [`prompts.py`](../hivo/hybrid/prompts.py) | Role-specific compact system prompts and worker packet formatter (one-small-problem-at-a-time orchestrator planning/delegation/diff-audit rules; ultra-compact worker stop-on-success rules) | `build_orchestrator_system_prompt`, `build_worker_system_prompt`, `format_worker_task_prompt` |
-| [`runner.py`](../hivo/hybrid/runner.py) | End-to-end asymmetric loop over `hivo.tools.ToolBinding` and `hivo.providers`: orchestrator turn routing, two-pass anchor-pinned `_compact_history()`, `dispatch_worker` execution, `O(target_files)` atomic byte snapshot/rollback, computed pre/post `unified_diff` handoff (`_compute_snapshot_diff`), circuit breakers, and event callbacks | `HybridAgentRunner`, `HybridRunConfig`, `WorkerRunReport`, `HybridRunResult` |
+| [`runner.py`](../hivo/hybrid/runner.py) | Asymmetric loop with a hard serialized-history ceiling, call/result pairing, one dispatch per turn, exact target snapshots and rollback, and separate termination and verification states | `HybridAgentRunner`, `HybridRunConfig`, `WorkerRunReport`, `HybridRunResult` |
+| [`delta.py`](../hivo/hybrid/delta.py) | Byte-based changed-file inventory and bounded unified-diff feedback with explicit truncation metadata | `compute_worker_delta`, `WorkerDelta` |
+| [`dispatch_policy.py`](../hivo/hybrid/dispatch_policy.py) | Opt-in host plan, explicit review decisions, exact file ownership, dependency receipts, and independent leaf checks. The model cannot grant itself approval. | `DispatchPolicy`, `DispatchPlan`, `LeafContract` |
+| [`local.py`](../hivo/hybrid/local.py) | Opt-in direct v2 worker for one caller-authorized file, one loopback Ollama model, no model planner or shell. Verification is separate from successful tool execution. | `run_local_task`, `LocalTaskResult` |
+| [`local_plan.py`](../hivo/hybrid/local_plan.py) | Runs a host-declared local DAG one authorized file at a time. It stages outputs, requires verified producer receipts before dependent work, and runs an independent integration check before keeping the plan. | `run_local_plan`, `LocalPlanResult` |
+| [`local_repair.py`](../hivo/hybrid/local_repair.py) | Local repair of one reviewed line range. Feedback is an actual bounded diff of the rejected block; only bytes accepted by the independent checker are written. | `run_local_block_repair`, `LocalRepairResult` |
 | [`__init__.py`](../hivo/hybrid/__init__.py) | Public package surface | Re-exports runner, config/result dataclasses, and prompt builders |
 
 ### 1.3 Live Smoke & Benchmark Harnesses (`scripts/`)
-- [`scripts/probe_hybrid_models.py`](../scripts/probe_hybrid_models.py): Standalone smoke probe verifying local worker tool calling, cloud chat/thinking/tool-call/structured JSON + rate-limit headers, and optional `--live-e2e` toy bugfix run.
+- [`scripts/run_local_hivo.py`](../scripts/run_local_hivo.py): Single-file prompt CLI over the direct local route; emits an external run receipt and distinguishes a candidate from exact-byte verification.
+- [`scripts/probe_hybrid_models.py`](../scripts/probe_hybrid_models.py): Runs dependent tool calls, replays the prior tool result, and checks structured termination. `--local-only` skips cloud configuration.
 - [`scripts/run_swebench_hybrid.py`](../scripts/run_swebench_hybrid.py): Zero-leakage official `SWE-bench Verified` Docker runner with streaming `tarfile` extraction (preserving `.git` and Windows `core.symlinks=false` stubs), universal conda activation, pre-solve `[ENV OK]` + baseline oracle check, and 1-image-at-a-time cleanup.
 
 ---
@@ -39,15 +45,15 @@ User Task
   -> HybridAgentRunner.run(workspace_root, task)
      1. Build static orchestrator ToolBinding (auto-omits ask_user if headless; attaches extra_orchestrator_tools & optional run_command)
      2. Orchestrator Loop (up to max_orchestrator_turns, max_elapsed_sec):
-        - Run 2-pass anchor-pinned _compact_history() (preserves messages[0..1], shrinks older tool outputs first, then oversized tail outputs)
+        - Bound serialized history (including call arguments); keep the task and intact call/result groups or stop explicitly
         - Call cloud/orchestrator client (think=True, strips reasoning into telemetry)
         - Execute read/plan/verify tools or dispatch_worker(packet):
-            a. Snapshot exact bytes of ONLY packet.target_files (O(target_files))
+            a. Apply the optional host dispatch policy, then snapshot exact bytes of the fenced files
             b. Spawn fenced static coder worker ToolBinding (default 3 tools: read_file, edit_file, write_file)
             c. Run worker sub-loop (think=False, capped num_ctx, max_worker_turns, max_consecutive_worker_errors=2)
-            d. On failure/max-turns/error-abort: restore exact snapshotted bytes via atomic_write_bytes (delete newly created files) and emit empty unified_diff
-            e. On success: compute bounded pre/post unified_diff from target_snapshot vs. disk bytes (_compute_snapshot_diff) and return WorkerRunReport + unified_diff to orchestrator
-     3. Return HybridRunResult (status, modified_files, per-tier TokenUsage, WorkerRunReports, trace)
+            d. On failed writes/checks: restore the snapshot when rollback is enabled; report rollback errors explicitly
+            e. Return actual changed files and a bounded diff, with a truncation flag and original character count
+     3. Return loop termination separately from the result of the trusted host checker, if supplied
 ```
 
 ### Key Configuration Defaults (`HybridRunConfig`)
@@ -56,10 +62,9 @@ User Task
 - `max_history_chars = 20_000`, `worker_max_history_chars = 10_000`, `max_worker_diff_chars = 2_400`, `max_elapsed_sec = 300.0`, `auto_checkpoint_worker = True`
 - `protected_paths: tuple[str, ...] = ()`, `extra_orchestrator_tools: tuple[ToolSpec, ...] = ()`
 
-### Known Current Gaps (Tracked in `dev_rules/orchestration_rules.md` & Pending Rule Proposals)
-- `_compact_history()` currently counts only `message["content"]` length and does not yet include serialized `assistant.tool_calls` JSON payloads (exposed by Groq `7K` ITPM `HTTP 413` in [`2026-11-27_breakout-visual-repair-hybrid-ablation`](worklogs/kareem/2026-11-27_breakout-visual-repair-hybrid-ablation/REPORT.md)).
-- Inline post-edit syntax validation in `hivo/tools/base.py` covers `.py`, `.json`, and `.js`, but does not yet validate `.css` brace balance.
-- Contract-complete multi-file decomposition ($\kappa \ge 0.90$), declarative per-leaf verification oracles (DCVG), and `< ~60`-line greenfield whole-file atomic rewrite are not yet wired into `hivo/hybrid/runner.py`.
+### Evidence Boundary
+
+The host can opt into verified dependency ordering; default hybrid plans do not gain that authority automatically. Neither a successful tool action nor `completed` substitutes for independent functional verification. The local-only CLI is intentionally single-file. The separate local plan API requires host-declared interfaces and checks: it does not claim that a small local model discovered the decomposition itself. Provider-route comparisons and generalization to other local models require separate measurements.
 
 ---
 

@@ -19,36 +19,59 @@ def build_orchestrator_system_prompt(*, include_run_command: bool = True) -> str
         "Rules:\n"
         "- You CANNOT edit files directly. Delegate every file mutation via `dispatch_worker`.\n"
         "- Work ONE small problem at a time:\n"
-        "  1. For multi-part tasks, call `update_plan` first to break the task into small independent steps "
-        "(1 CSS rule or 1 function/bug per step).\n"
-        "  2. Before each step, call `read_file` ONLY on the exact file/lines needed for the current step so "
-        "line anchors and symbol names stay fresh in context. Never guess line numbers or function names from memory.\n"
-        "  3. Call `dispatch_worker` AT MOST ONCE per turn with ONLY ONE small atomic edit (1 CSS rule or 1 "
-        "function/bug) targeting 1 file.\n"
-        "  4. Keep the worker packet short and concrete: exact symbol/selector name, exact current behavior, "
-        "and exact target behavior (never bundle multiple bugs into one dispatch).\n"
-        "  5. Immediately inspect `unified_diff` in the `dispatch_worker` response. If the worker edited the wrong "
-        "selector/lines or missed a detail, dispatch a 1-edit fix right away before moving to the next step.\n"
+        "  1. For multi-part tasks, call `update_plan` first. Each step owns one small new file or one contiguous block "
+        "(one function, branch, or rule) in an existing file. Never bundle separate blocks.\n"
+        "  2. Before editing an existing file, call `read_file` on only the current block to ground the exact "
+        "symbol and boundaries. Never guess line numbers or anchors.\n"
+        "  3. Call `dispatch_worker` AT MOST ONCE per turn, targeting exactly one file and one step.\n"
+        "  4. Specify the exact current and desired behavior, interfaces, and verification criteria in a short packet. "
+        "Include fresh Hashline anchors in `context` when available. Specify the contract, not implementation code.\n"
+        "  5. Immediately inspect `unified_diff`. If `diff_truncated` is true or the diff is missing, use `read_file` "
+        "to check the affected lines; do not accept a partial diff as proof. If the edit is wrong, reread the affected "
+        "lines and dispatch one targeted correction before proceeding.\n"
         f"{verify_line}"
         "- If a worker fails or rolls back, inspect the error, narrow the task to a single smaller edit, and retry cleanly.\n"
-        "- When all plan steps are verified complete, respond with a concise factual summary (no further tool calls)."
+        "- When all plan steps are verified complete, give a concise factual summary in the required reply format "
+        "(no further tool calls)."
     )
 
 
-def build_worker_system_prompt(*, protocol: str = "native", protocol_instructions: str = "") -> str:
-    """Return an ultra-compact system prompt tuned for a 2B local non-thinking worker."""
+def build_worker_system_prompt(
+    *,
+    protocol: str = "native",
+    protocol_instructions: str = "",
+    allow_create_without_read: bool = False,
+) -> str:
+    """Build the worker prompt, opting into read-free creation only for confirmed absent targets."""
+    target_rule = (
+        "Call `read_file` first on the relevant target lines. If it returns `NOT_FOUND`, create the requested file "
+        "with `write_file` and `overwrite: false`."
+    )
+    if allow_create_without_read:
+        target_rule = (
+            "The harness confirmed these targets were absent. Create a requested file with `write_file` "
+            "and `overwrite: false` without a preliminary read. If a target exists or is uncertain: "
+            + target_rule
+        )
+    final_rule = "Reply with one short sentence summarizing the outcome."
+    if protocol == "grammar_json":
+        final_rule = 'Reply with only `{"final":"<one-sentence summary>"}` (no surrounding text).'
+        if not protocol_instructions:
+            protocol_instructions = 'For a tool call, return only one JSON object: {"tool": "<name>", "arguments": {...}}.'
     base = (
         "You are a scoped local coding worker.\n"
         "Rules:\n"
-        "1. First call `read_file` once on the target file to get Hashline anchors (`line:hash| code`).\n"
-        "2. Edit existing files with `edit_file` using exact anchors from `read_file` "
-        "(use `write_file` only for brand-new files). Do not explain before calling tools.\n"
-        "3. STOP IMMEDIATELY when `edit_file` or `write_file` returns `ok: true` and `syntax_ok: true` "
-        "and the requested change is done: reply with one short sentence summarizing the change. "
-        "NEVER call `edit_file` a second time with an old anchor.\n"
-        "4. Only retry if `ok` is false or `syntax_ok` is false — use ONLY the refreshed anchors from "
-        "`updated_window` (or call `read_file` again).\n"
-        "5. Stay strictly inside your assigned `target_files`."
+        "1. Stay inside your assigned `target_files`. Preserve required literal whitespace and line endings. "
+        "Do not explain before calling tools.\n"
+        f"2. {target_rule}\n"
+        "3. In an existing file, edit only one contiguous block using the provided edit tool. For `edit_file`, "
+        "copy exact start/end Hashline anchors (`line:hash| code`) from the latest `read_file` and check both boundaries. "
+        "Never overwrite an existing file with `write_file`.\n"
+        "4. Stop calling tools as soon as the requested change is done and the mutation returned `ok: true` "
+        "and `syntax_ok: true` if reported. If blocked, report the failure instead of claiming success. "
+        f"{final_rule}\n"
+        "5. Retry only after `ok: false` or `syntax_ok: false`. Use refreshed anchors from `updated_window` "
+        "or `read_file`; never reuse stale anchors."
     )
     if protocol != "native" and protocol_instructions:
         return f"{base}\n\nTool format:\n{protocol_instructions}"
@@ -56,14 +79,14 @@ def build_worker_system_prompt(*, protocol: str = "native", protocol_instruction
 
 
 def format_worker_task_prompt(packet: Mapping[str, Any]) -> str:
-    """Format a ``dispatch_worker`` packet into a clean, bounded prompt for the 2B worker."""
+    """Format a ``dispatch_worker`` packet while preserving literal task and context text."""
     targets = packet.get("target_files") or []
     target_list = ", ".join(str(t) for t in targets)
     lines = [
-        f"TASK: {str(packet.get('task', '')).strip()}",
+        f"TASK: {str(packet.get('task', ''))}",
         f"TARGET FILES: {target_list}",
     ]
-    context = str(packet.get("context") or "").strip()
+    context = str(packet.get("context") or "")
     if context:
         lines.append(f"CONTEXT:\n{context}")
     hint = str(packet.get("verification_hint") or "").strip()

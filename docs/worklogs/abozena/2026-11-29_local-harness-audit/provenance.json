@@ -1,0 +1,34 @@
+{
+  "date": "2026-11-29",
+  "author": "abozena",
+  "type": "experiment",
+  "subsystem": "v2 local execution and independent acceptance",
+  "branch": "fix/v2-local-harness-audit",
+  "base_commit": "6122da6d9f2a781175e866a8d165beea30f90a16",
+  "tested_revision": "6122da6 plus uncommitted worktree changes",
+  "source_sha256": {
+    "active_v2_runtime_tree": "ebb1eb9e619aaed1993d1a13a28c01d2860548c932185f7aeaa972d0e90a4261",
+    "session_experiment_driver": "48a5f790b4017c2e6ed1b795af597dfc452499b21af6a2a8f0187ee5145d660a"
+  },
+  "environment": {
+    "os": "Windows; independent Linux container grading",
+    "python": "3.13.7 host, 3.12.3 grader",
+    "gpu": "6 GiB host, 100% Ollama residency measured",
+    "runtime_tools": "Ollama 0.40.16, Docker 29.2.1",
+    "grader_image_id": "sha256:d66e41ab79751eb5471a3adea9abb577cae45612ab0377c73a07a44ed580157a"
+  },
+  "models": {
+    "orchestrator": "none: deterministic one-file controller",
+    "worker": "Ollama qwen2.5-coder:3b Q4_K_M",
+    "worker_digest": "f72c60cabf6237b07f6e632b2c48d533cef25eda2efbd34bed21c5e9c01e6225",
+    "worker_context": 4096,
+    "thinking": false,
+    "temperature": 0
+  },
+  "reproduction_commands": [
+    "python -B scripts/check.py",
+    "python -B scripts/check.py --tools --orchestration --benchmarks",
+    "python -B -m hivo.benchmarks.preflight --provider local --worker-model qwen2.5-coder:3b --worker-context 4096 --worker-digest f72c60cabf6237b07f6e632b2c48d533cef25eda2efbd34bed21c5e9c01e6225",
+    "python -B scripts/run_local_hivo.py --workspace scratch-workspace --prompt-file request.txt --target scoreboard.py --model qwen2.5-coder:3b --json-report local-run.json"
+  ]
+}
