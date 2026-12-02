@@ -11,6 +11,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import stat
 from tempfile import TemporaryDirectory
 import time
@@ -30,7 +31,8 @@ from .dispatch_policy import (
     VerificationInput,
     VerifiedLeafReceipt,
 )
-from .local import LocalTaskResult, _validate_local_model_tag, _validate_local_url, run_local_task
+from .local import LocalTaskResult, _SOURCE_SUFFIXES, _validate_local_model_tag, _validate_local_url, run_local_task
+from .prompts import validate_public_retry_feedback
 
 
 class LocalPlanStop(StrEnum):
@@ -164,6 +166,15 @@ class _Workspace:
                 continue
 
 
+_MAX_PREREQ_FILE_CHARS = 2400
+_MAX_PREREQ_SECTION_CHARS = 6000
+_PREREQ_SOURCES_HEADER = (
+    "\n\nVerified prerequisite files in workspace (READ-ONLY DATA — already loaded/available; "
+    "import or call their exact exports/globals/DOM IDs directly and NEVER redefine, shadow, "
+    "or copy them into your file):\n"
+)
+
+
 def _remaining(deadline: float) -> float:
     remaining = deadline - time.monotonic()
     if remaining <= 0:
@@ -171,7 +182,35 @@ def _remaining(deadline: float) -> float:
     return remaining
 
 
-def _scoped_task(task: str, leaf: LeafContract, leaves: Mapping[str, LeafContract]) -> str:
+def _combine_public_hints(mapped: list[str]) -> str | None:
+    if not mapped:
+        return None
+    if len(mapped) == 1:
+        return mapped[0]
+    joined = " | ".join(mapped)
+    if len(joined) <= 320:
+        return joined
+    limit = 317
+    acc = mapped[0][:limit].rstrip()
+    if len(mapped[0]) > limit:
+        return f"{acc}..."
+    for hint in mapped[1:]:
+        remaining = limit - len(acc)
+        if remaining < 4:
+            break
+        snippet = hint[: remaining - 3].rstrip()
+        acc = f"{acc} | {snippet}"
+        if len(snippet) < len(hint):
+            break
+    return f"{acc}..."
+
+
+def _scoped_task(
+    task: str,
+    leaf: LeafContract,
+    leaves: Mapping[str, LeafContract],
+    verified_files: Mapping[str, bytes] | None = None,
+) -> str:
     def declarations(contract: LeafContract) -> dict:
         return {
             "interfaces": [asdict(interface) for interface in contract.interfaces],
@@ -183,6 +222,28 @@ def _scoped_task(task: str, leaf: LeafContract, leaves: Mapping[str, LeafContrac
     if leaf.prerequisites:
         required = json.dumps([declarations(leaves[key]) for key in leaf.prerequisites], ensure_ascii=False)
         prompt += f"\n\nVerified prerequisite interfaces (reference only; do not read or modify):\n{required}"
+        if verified_files is not None:
+            blocks: list[str] = []
+            used_chars = len(_PREREQ_SOURCES_HEADER)
+            for dep_id in leaf.prerequisites:
+                dep_file = leaves[dep_id].target_files[0]
+                source = verified_files[dep_file].decode("utf-8", errors="replace")
+                if len(source) > _MAX_PREREQ_FILE_CHARS:
+                    continue
+                longest_backtick_run = max(
+                    (match.end() - match.start() for match in re.finditer(r"`+", source)),
+                    default=0,
+                )
+                fence = "`" * max(3, longest_backtick_run + 1)
+                closing = "" if source.endswith("\n") else "\n"
+                block = f"File: {dep_file}\n{fence}\n{source}{closing}{fence}"
+                added = len(block) + (2 if blocks else 0)
+                if used_chars + added > _MAX_PREREQ_SECTION_CHARS:
+                    continue
+                blocks.append(block)
+                used_chars += added
+            if blocks:
+                prompt += _PREREQ_SOURCES_HEADER + "\n\n".join(blocks)
     return prompt
 
 
@@ -248,6 +309,8 @@ def run_local_plan(
     max_turns_per_leaf: int = 4,
     max_elapsed_sec: float = 120,
     retry_rejected_drafts: bool = False,
+    public_check_hints: Mapping[str, str] | None = None,
+    include_prerequisite_sources: bool = False,
 ) -> LocalPlanResult:
     """Run one exactly fenced file per leaf, in verified dependency order.
 
@@ -258,8 +321,12 @@ def run_local_plan(
     Worker candidates are built in an isolated workspace; only their exact
     bytes are installed. Failed runs invalidate all receipts and roll back
     only still-attributable outputs. Opt-in draft retries check new-file bytes
-    in staging rather than publishing a rejected draft. A workspace must not have simultaneous
-    writers during the brief file replacement/unlink operations.
+    in staging rather than publishing a rejected draft. With those retries,
+    `public_check_hints` opts into focused source-draft recovery and maps
+    declared check IDs to public requirements, never private oracle details.
+    `include_prerequisite_sources` opts into bounded read-only source handoff
+    from verified direct prerequisites.
+    A workspace must not have simultaneous writers during replacement/unlink.
     """
     start = time.monotonic()
     workspace = None
@@ -281,6 +348,7 @@ def run_local_plan(
                 or type(max_turns_per_leaf) is not int or max_turns_per_leaf < 1
                 or type(max_elapsed_sec) not in (int, float) or not math.isfinite(deadline) or max_elapsed_sec <= 0
                 or type(retry_rejected_drafts) is not bool
+                or type(include_prerequisite_sources) is not bool
                 or not callable(integration_check)
             ):
                 raise ValueError
@@ -301,6 +369,17 @@ def run_local_plan(
             or any(len(leaf.target_files) != 1 or leaf.allow_delete for leaf in leaves.values())
         ):
             raise DispatchPolicyError("invalid_plan", "Supply one exact task and one writable, non-deletable file per leaf.")
+        hints: dict[str, str] = {}
+        if public_check_hints is not None:
+            declared_checks = {key for leaf in leaves.values() for key in leaf.check_ids}
+            if not retry_rejected_drafts or not isinstance(public_check_hints, Mapping):
+                raise DispatchPolicyError("invalid_configuration", "Public check hints require staged draft retries.")
+            if set(public_check_hints) - declared_checks:
+                raise DispatchPolicyError("invalid_configuration", "Public hints must refer to declared leaf checks.")
+            try:
+                hints = {key: validate_public_retry_feedback(text) for key, text in public_check_hints.items()}
+            except ValueError as exc:
+                raise DispatchPolicyError("invalid_configuration", str(exc)) from None
         _remaining(deadline)
         workspace = _Workspace(policy.workspace_root)
         order = TopologicalSorter({key: leaf.prerequisites for key, leaf in leaves.items()}).static_order()
@@ -314,7 +393,12 @@ def run_local_plan(
                 ancestors[failed_leaf].update(ancestors[dependency])
             relative = leaf.target_files[0]
             before = workspace.snapshot(relative)
-            task = _scoped_task(task_map[failed_leaf], leaf, leaves)
+            verified_files = (
+                _outputs_for_root(workspace, outputs, deadline)
+                if include_prerequisite_sources and leaf.prerequisites
+                else None
+            )
+            task = _scoped_task(task_map[failed_leaf], leaf, leaves, verified_files)
             packet = {"leaf_id": failed_leaf, "task": task, "target_files": leaf.target_files}
             ticket = policy.check_dispatch(packet, deadline=deadline)
             if pinned_revision is None:
@@ -331,9 +415,10 @@ def run_local_plan(
                     atomic_write_bytes(source, before.data)
                 use_draft_check = retry_rejected_drafts and before.data is None
                 rejected_draft = False
+                public_rejection: tuple[bytes, str | None] | None = None
 
                 def check_staged(data: bytes) -> str | None:
-                    nonlocal rejected_draft
+                    nonlocal rejected_draft, public_rejection
                     if policy.prepare_dispatch(packet, deadline=deadline) != ticket.request:
                         raise DispatchPolicyError("verification_stale", "The leaf preconditions changed during drafting.")
                     files = _outputs_for_root(workspace, outputs, deadline)
@@ -342,20 +427,32 @@ def run_local_plan(
                         leaf, MappingProxyType({**{name: files[name] for name in declared}, relative: data}),
                         (relative,), ticket.request.revision,
                     )
+                    failed_ids: list[str] = []
                     for check_id in leaf.check_ids:
                         _remaining(deadline)
                         if checks[check_id](provisional) is not True:
-                            rejected_draft = True
-                            return "The leaf's independent check rejected the draft."
+                            failed_ids.append(check_id)
                     _remaining(deadline)
+                    if failed_ids:
+                        rejected_draft = True
+                        mapped = list(dict.fromkeys(hints[cid] for cid in failed_ids if cid in hints and hints[cid]))
+                        public_rejection = (data, _combine_public_hints(mapped))
+                        return "The leaf's independent check rejected the draft."
                     return None
 
+                def staged_hint(data: bytes) -> str | None:
+                    return public_rejection[1] if public_rejection is not None and public_rejection[0] == data else None
+
+                use_focused_recovery = (
+                    use_draft_check and public_check_hints is not None and source.suffix.casefold() in _SOURCE_SUFFIXES
+                )
                 try:
                     result = run_local_task(
                         staging.root, task, target_file=relative, model=model, base_url=endpoint,
                         num_ctx=num_ctx, max_tokens=max_tokens, max_turns=max_turns_per_leaf,
                         max_elapsed_sec=_remaining(deadline),
                         check=check_staged if use_draft_check else None,
+                        **({"public_retry_feedback": staged_hint} if use_focused_recovery else {}),
                     )
                 except DispatchPolicyError:
                     raise

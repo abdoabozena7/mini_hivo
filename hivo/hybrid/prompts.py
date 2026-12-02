@@ -5,6 +5,13 @@ from __future__ import annotations
 from typing import Any, Mapping
 
 
+def validate_public_retry_feedback(text: str) -> str:
+    """Validate a host-approved public requirement, never an oracle diagnostic."""
+    if type(text) is not str or not 1 <= len(text) <= 320 or text != text.strip() or not text.isprintable():
+        raise ValueError("Public retry feedback must be a nonempty printable line of at most 320 characters.")
+    return text
+
+
 def build_orchestrator_system_prompt(*, include_run_command: bool = True) -> str:
     """Return a concise system prompt for the cloud thinking orchestrator."""
     verify_line = (

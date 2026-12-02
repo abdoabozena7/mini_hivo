@@ -1,0 +1,1307 @@
+{
+  "meta": {
+    "base_commit": "8325b67d062f7e0405111598dbef6a09e3644ec7",
+    "scope": "development only; one trial per case and arm",
+    "cloud_requests": 0
+  },
+  "summary": {
+    "arms": {
+      "matched_legacy": {
+        "total": 8,
+        "verified": 0,
+        "model_turns": 27,
+        "recovered_steps": 0,
+        "model": "qwen2.5-coder:3b"
+      },
+      "matched_focused": {
+        "total": 8,
+        "verified": 0,
+        "model_turns": 33,
+        "recovered_steps": 3,
+        "model": "qwen2.5-coder:3b"
+      },
+      "projected": {
+        "total": 8,
+        "verified": 1,
+        "model_turns": 54,
+        "recovered_steps": 4,
+        "model": "qwen2.5-coder:3b"
+      },
+      "witness": {
+        "total": 8,
+        "verified": 1,
+        "model_turns": 49,
+        "recovered_steps": 3,
+        "model": "qwen2.5-coder:3b"
+      },
+      "exact_calls_3b": {
+        "total": 8,
+        "verified": 1,
+        "model_turns": 54,
+        "recovered_steps": 4,
+        "model": "qwen2.5-coder:3b"
+      },
+      "exact_calls_2b": {
+        "total": 8,
+        "verified": 0,
+        "model_turns": 48,
+        "recovered_steps": 2,
+        "model": "qwen3.5:2b-q4_K_M"
+      },
+      "two_statement": {
+        "total": 2,
+        "verified": 1,
+        "model_turns": 14,
+        "recovered_steps": null,
+        "model": "qwen2.5-coder:3b"
+      },
+      "start_declaration": {
+        "total": 2,
+        "verified": 1,
+        "model_turns": 13,
+        "recovered_steps": null,
+        "model": "qwen2.5-coder:3b"
+      },
+      "v2_iter_01": {
+        "total": 8,
+        "verified": 1,
+        "model_turns": 61,
+        "recovered_steps": 4,
+        "model": "qwen2.5-coder:3b"
+      },
+      "v2_iter_02": {
+        "total": 8,
+        "verified": 1,
+        "model_turns": 54,
+        "recovered_steps": 1,
+        "model": "qwen2.5-coder:3b"
+      },
+      "v2_iter_03": {
+        "total": 8,
+        "verified": 3,
+        "model_turns": 59,
+        "recovered_steps": 5,
+        "model": "qwen2.5-coder:3b"
+      },
+      "v2_iter_04": {
+        "total": 8,
+        "verified": 4,
+        "model_turns": 45,
+        "recovered_steps": 3,
+        "model": "qwen2.5-coder:3b"
+      },
+      "v2_iter_05": {
+        "total": 8,
+        "verified": 7,
+        "model_turns": 39,
+        "recovered_steps": 5,
+        "model": "qwen2.5-coder:3b"
+      },
+      "v2_iter_06": {
+        "total": 8,
+        "verified": 7,
+        "model_turns": 34,
+        "recovered_steps": 2,
+        "model": "qwen2.5-coder:3b"
+      },
+      "v2_iter_07_final": {
+        "total": 8,
+        "verified": 8,
+        "model_turns": 33,
+        "recovered_steps": 4,
+        "model": "qwen2.5-coder:3b"
+      }
+    },
+    "checkout_final": {
+      "checks_verified": 6,
+      "artifact_sha256": {
+        "README.txt": "4007c7e3a32b01fac0e80882ae7b02cda028326694af6a9f2541159bbea65f71",
+        "discount.py": "74b1c4ea8b9e6f75c1955b028a22b2764fdfa2892e50ff6c9a5d2c6d8e20da04",
+        "quote.py": "17e2d87f69b92cde25e9fe53a7808bc645bc7f78751a00d0d797d62b552f25db",
+        "shipping.py": "fadba791e4c2547a5107873444db745b0f756767d99227f59cb875cd8b6bfc20"
+      },
+      "actual_cli_examples": [
+        {
+          "args": [
+            "5000",
+            "standard",
+            "SAVE10"
+          ],
+          "exit": 0,
+          "stdout": {
+            "shipping": 0,
+            "discount": 500,
+            "total": 4500
+          }
+        },
+        {
+          "args": [
+            "18370",
+            "standard",
+            "SAVE10"
+          ],
+          "exit": 0,
+          "stdout": {
+            "shipping": 0,
+            "discount": 1000,
+            "total": 17370
+          }
+        },
+        {
+          "args": [
+            "7200",
+            "express",
+            "SAVE10"
+          ],
+          "exit": 0,
+          "stdout": {
+            "shipping": 1200,
+            "discount": 720,
+            "total": 7680
+          }
+        }
+      ]
+    },
+    "final_cohort_07": {
+      "verified_tasks": 8,
+      "planned_tasks": 8,
+      "verified_checks": 61,
+      "planned_checks": 61,
+      "model_turns": 33,
+      "recovered_steps": 4,
+      "cli_live_demos": [
+        {
+          "id": "inventory-ledger",
+          "cmd": "py inventory.py events.jsonl",
+          "exit": 0,
+          "stdout": "sku,quantity\nBOLT9,8\nNUT4,5\n",
+          "stderr": ""
+        },
+        {
+          "id": "agenda-slots",
+          "cmd": "py agenda.py day.json",
+          "exit": 0,
+          "stdout": "10:00-12:00\n14:00-17:00\n",
+          "stderr": ""
+        },
+        {
+          "id": "parcel-routing",
+          "cmd": "js parcel.js edges.json A X",
+          "exit": 0,
+          "stdout": "{\"cost\":4,\"path\":[\"A\",\"B\",\"X\"]}\n",
+          "stderr": ""
+        },
+        {
+          "id": "checkout-regression",
+          "cmd": "py quote.py 18370 standard SAVE10",
+          "exit": 0,
+          "stdout": "{\"shipping\": 0, \"discount\": 1000, \"total\": 17370}\n",
+          "stderr": ""
+        },
+        {
+          "id": "persistent-queue",
+          "cmd": "js tickets.js q.json take",
+          "exit": 0,
+          "stdout": "{\"id\":\"T2\",\"priority\":3}\n",
+          "stderr": ""
+        },
+        {
+          "id": "event-cursor-regression",
+          "cmd": "js eventlog.js log.json E 2",
+          "exit": 0,
+          "stdout": "{\"items\":[{\"id\":\"J\",\"time\":2},{\"id\":\"K\",\"time\":10}],\"next\":null}\n",
+          "stderr": ""
+        }
+      ],
+      "screenshots": [
+        "output/expanded-cohort-v2-live-07/screenshots/cohort-summary-and-cli-runs.png",
+        "output/expanded-cohort-v2-live-07/screenshots/task-board-desktop.png",
+        "output/expanded-cohort-v2-live-07/screenshots/task-board-mobile.png",
+        "output/expanded-cohort-v2-live-07/screenshots/discount-cart-desktop.png",
+        "output/expanded-cohort-v2-live-07/screenshots/discount-cart-mobile.png"
+      ]
+    }
+  },
+  "cases": [
+    {
+      "arm": "matched_legacy",
+      "id": "inventory-ledger",
+      "status": "failed",
+      "stop": "leaf_check_failed",
+      "failed_leaf": "events.py",
+      "model_turns": 3,
+      "persisted_checks_passed": 0,
+      "persisted_checks_total": 0
+    },
+    {
+      "arm": "matched_legacy",
+      "id": "task-board",
+      "status": "failed",
+      "stop": "leaf_check_failed",
+      "failed_leaf": "model.js",
+      "model_turns": 4,
+      "persisted_checks_passed": 0,
+      "persisted_checks_total": 0
+    },
+    {
+      "arm": "matched_legacy",
+      "id": "parcel-routing",
+      "status": "failed",
+      "stop": "leaf_check_failed",
+      "failed_leaf": "network.js",
+      "model_turns": 3,
+      "persisted_checks_passed": 0,
+      "persisted_checks_total": 0
+    },
+    {
+      "arm": "matched_legacy",
+      "id": "checkout-regression",
+      "status": "failed",
+      "stop": "ATTEMPTS_EXHAUSTED",
+      "failed_leaf": "shipping.py",
+      "model_turns": 3,
+      "persisted_checks_passed": 3,
+      "persisted_checks_total": 6
+    },
+    {
+      "arm": "matched_legacy",
+      "id": "agenda-slots",
+      "status": "failed",
+      "stop": "leaf_check_failed",
+      "failed_leaf": "clock.py",
+      "model_turns": 3,
+      "persisted_checks_passed": 0,
+      "persisted_checks_total": 0
+    },
+    {
+      "arm": "matched_legacy",
+      "id": "discount-cart",
+      "status": "failed",
+      "stop": "leaf_check_failed",
+      "failed_leaf": "index.html",
+      "model_turns": 3,
+      "persisted_checks_passed": 0,
+      "persisted_checks_total": 0
+    },
+    {
+      "arm": "matched_legacy",
+      "id": "persistent-queue",
+      "status": "failed",
+      "stop": "max_turns",
+      "failed_leaf": "tickets.js",
+      "model_turns": 5,
+      "persisted_checks_passed": 0,
+      "persisted_checks_total": 0
+    },
+    {
+      "arm": "matched_legacy",
+      "id": "event-cursor-regression",
+      "status": "failed",
+      "stop": "ATTEMPTS_EXHAUSTED",
+      "failed_leaf": "events.js",
+      "model_turns": 3,
+      "persisted_checks_passed": 2,
+      "persisted_checks_total": 5
+    },
+    {
+      "arm": "matched_focused",
+      "id": "inventory-ledger",
+      "status": "failed",
+      "stop": "leaf_check_failed",
+      "failed_leaf": "events.py",
+      "model_turns": 3,
+      "persisted_checks_passed": 0,
+      "persisted_checks_total": 0
+    },
+    {
+      "arm": "matched_focused",
+      "id": "task-board",
+      "status": "failed",
+      "stop": "leaf_check_failed",
+      "failed_leaf": "styles.css",
+      "model_turns": 6,
+      "persisted_checks_passed": 0,
+      "persisted_checks_total": 0
+    },
+    {
+      "arm": "matched_focused",
+      "id": "parcel-routing",
+      "status": "failed",
+      "stop": "leaf_check_failed",
+      "failed_leaf": "network.js",
+      "model_turns": 3,
+      "persisted_checks_passed": 0,
+      "persisted_checks_total": 0
+    },
+    {
+      "arm": "matched_focused",
+      "id": "checkout-regression",
+      "status": "failed",
+      "stop": "ATTEMPTS_EXHAUSTED",
+      "failed_leaf": "shipping.py",
+      "model_turns": 3,
+      "persisted_checks_passed": 3,
+      "persisted_checks_total": 6
+    },
+    {
+      "arm": "matched_focused",
+      "id": "agenda-slots",
+      "status": "failed",
+      "stop": "leaf_check_failed",
+      "failed_leaf": "clock.py",
+      "model_turns": 3,
+      "persisted_checks_passed": 0,
+      "persisted_checks_total": 0
+    },
+    {
+      "arm": "matched_focused",
+      "id": "discount-cart",
+      "status": "failed",
+      "stop": "leaf_check_failed",
+      "failed_leaf": "model.js",
+      "model_turns": 5,
+      "persisted_checks_passed": 0,
+      "persisted_checks_total": 0
+    },
+    {
+      "arm": "matched_focused",
+      "id": "persistent-queue",
+      "status": "failed",
+      "stop": "leaf_check_failed",
+      "failed_leaf": "tickets.js",
+      "model_turns": 5,
+      "persisted_checks_passed": 0,
+      "persisted_checks_total": 0
+    },
+    {
+      "arm": "matched_focused",
+      "id": "event-cursor-regression",
+      "status": "failed",
+      "stop": "ATTEMPTS_EXHAUSTED",
+      "failed_leaf": "page.js",
+      "model_turns": 5,
+      "persisted_checks_passed": 3,
+      "persisted_checks_total": 5
+    },
+    {
+      "arm": "projected",
+      "id": "inventory-ledger",
+      "status": "failed",
+      "stop": "leaf_check_failed",
+      "failed_leaf": "events.py",
+      "model_turns": 5,
+      "persisted_checks_passed": 0,
+      "persisted_checks_total": 0
+    },
+    {
+      "arm": "projected",
+      "id": "task-board",
+      "status": "failed",
+      "stop": "leaf_check_failed",
+      "failed_leaf": "model.js",
+      "model_turns": 10,
+      "persisted_checks_passed": 0,
+      "persisted_checks_total": 0
+    },
+    {
+      "arm": "projected",
+      "id": "parcel-routing",
+      "status": "failed",
+      "stop": "leaf_check_failed",
+      "failed_leaf": "network.js",
+      "model_turns": 5,
+      "persisted_checks_passed": 0,
+      "persisted_checks_total": 0
+    },
+    {
+      "arm": "projected",
+      "id": "checkout-regression",
+      "status": "verified",
+      "stop": "completed",
+      "failed_leaf": null,
+      "model_turns": 3,
+      "persisted_checks_passed": 6,
+      "persisted_checks_total": 6
+    },
+    {
+      "arm": "projected",
+      "id": "agenda-slots",
+      "status": "failed",
+      "stop": "leaf_check_failed",
+      "failed_leaf": "clock.py",
+      "model_turns": 5,
+      "persisted_checks_passed": 0,
+      "persisted_checks_total": 0
+    },
+    {
+      "arm": "projected",
+      "id": "discount-cart",
+      "status": "failed",
+      "stop": "leaf_check_failed",
+      "failed_leaf": "styles.css",
+      "model_turns": 9,
+      "persisted_checks_passed": 0,
+      "persisted_checks_total": 0
+    },
+    {
+      "arm": "projected",
+      "id": "persistent-queue",
+      "status": "failed",
+      "stop": "leaf_check_failed",
+      "failed_leaf": "tickets.js",
+      "model_turns": 7,
+      "persisted_checks_passed": 0,
+      "persisted_checks_total": 0
+    },
+    {
+      "arm": "projected",
+      "id": "event-cursor-regression",
+      "status": "failed",
+      "stop": "ATTEMPTS_EXHAUSTED",
+      "failed_leaf": "page.js",
+      "model_turns": 10,
+      "persisted_checks_passed": 3,
+      "persisted_checks_total": 5
+    },
+    {
+      "arm": "witness",
+      "id": "inventory-ledger",
+      "status": "failed",
+      "stop": "leaf_check_failed",
+      "failed_leaf": "events.py",
+      "model_turns": 5,
+      "persisted_checks_passed": 0,
+      "persisted_checks_total": 0
+    },
+    {
+      "arm": "witness",
+      "id": "task-board",
+      "status": "failed",
+      "stop": "leaf_check_failed",
+      "failed_leaf": "index.html",
+      "model_turns": 5,
+      "persisted_checks_passed": 0,
+      "persisted_checks_total": 0
+    },
+    {
+      "arm": "witness",
+      "id": "parcel-routing",
+      "status": "failed",
+      "stop": "leaf_check_failed",
+      "failed_leaf": "routing.js",
+      "model_turns": 6,
+      "persisted_checks_passed": 0,
+      "persisted_checks_total": 0
+    },
+    {
+      "arm": "witness",
+      "id": "checkout-regression",
+      "status": "verified",
+      "stop": "completed",
+      "failed_leaf": null,
+      "model_turns": 4,
+      "persisted_checks_passed": 6,
+      "persisted_checks_total": 6
+    },
+    {
+      "arm": "witness",
+      "id": "agenda-slots",
+      "status": "failed",
+      "stop": "leaf_check_failed",
+      "failed_leaf": "clock.py",
+      "model_turns": 5,
+      "persisted_checks_passed": 0,
+      "persisted_checks_total": 0
+    },
+    {
+      "arm": "witness",
+      "id": "discount-cart",
+      "status": "failed",
+      "stop": "leaf_check_failed",
+      "failed_leaf": "app.js",
+      "model_turns": 10,
+      "persisted_checks_passed": 0,
+      "persisted_checks_total": 0
+    },
+    {
+      "arm": "witness",
+      "id": "persistent-queue",
+      "status": "failed",
+      "stop": "leaf_check_failed",
+      "failed_leaf": "tickets.js",
+      "model_turns": 7,
+      "persisted_checks_passed": 0,
+      "persisted_checks_total": 0
+    },
+    {
+      "arm": "witness",
+      "id": "event-cursor-regression",
+      "status": "failed",
+      "stop": "ATTEMPTS_EXHAUSTED",
+      "failed_leaf": "page.js",
+      "model_turns": 7,
+      "persisted_checks_passed": 3,
+      "persisted_checks_total": 5
+    },
+    {
+      "arm": "exact_calls_3b",
+      "id": "inventory-ledger",
+      "status": "failed",
+      "stop": "leaf_check_failed",
+      "failed_leaf": "events.py",
+      "model_turns": 5,
+      "persisted_checks_passed": 0,
+      "persisted_checks_total": 0
+    },
+    {
+      "arm": "exact_calls_3b",
+      "id": "task-board",
+      "status": "failed",
+      "stop": "leaf_check_failed",
+      "failed_leaf": "model.js",
+      "model_turns": 8,
+      "persisted_checks_passed": 0,
+      "persisted_checks_total": 0
+    },
+    {
+      "arm": "exact_calls_3b",
+      "id": "parcel-routing",
+      "status": "failed",
+      "stop": "leaf_check_failed",
+      "failed_leaf": "routing.js",
+      "model_turns": 6,
+      "persisted_checks_passed": 0,
+      "persisted_checks_total": 0
+    },
+    {
+      "arm": "exact_calls_3b",
+      "id": "checkout-regression",
+      "status": "verified",
+      "stop": "completed",
+      "failed_leaf": null,
+      "model_turns": 4,
+      "persisted_checks_passed": 6,
+      "persisted_checks_total": 6
+    },
+    {
+      "arm": "exact_calls_3b",
+      "id": "agenda-slots",
+      "status": "failed",
+      "stop": "leaf_check_failed",
+      "failed_leaf": "clock.py",
+      "model_turns": 5,
+      "persisted_checks_passed": 0,
+      "persisted_checks_total": 0
+    },
+    {
+      "arm": "exact_calls_3b",
+      "id": "discount-cart",
+      "status": "failed",
+      "stop": "leaf_check_failed",
+      "failed_leaf": "app.js",
+      "model_turns": 12,
+      "persisted_checks_passed": 0,
+      "persisted_checks_total": 0
+    },
+    {
+      "arm": "exact_calls_3b",
+      "id": "persistent-queue",
+      "status": "failed",
+      "stop": "leaf_check_failed",
+      "failed_leaf": "tickets.js",
+      "model_turns": 7,
+      "persisted_checks_passed": 0,
+      "persisted_checks_total": 0
+    },
+    {
+      "arm": "exact_calls_3b",
+      "id": "event-cursor-regression",
+      "status": "failed",
+      "stop": "ATTEMPTS_EXHAUSTED",
+      "failed_leaf": "page.js",
+      "model_turns": 7,
+      "persisted_checks_passed": 3,
+      "persisted_checks_total": 5
+    },
+    {
+      "arm": "exact_calls_2b",
+      "id": "inventory-ledger",
+      "status": "failed",
+      "stop": "leaf_check_failed",
+      "failed_leaf": "events.py",
+      "model_turns": 5,
+      "persisted_checks_passed": 0,
+      "persisted_checks_total": 0
+    },
+    {
+      "arm": "exact_calls_2b",
+      "id": "task-board",
+      "status": "failed",
+      "stop": "leaf_check_failed",
+      "failed_leaf": "index.html",
+      "model_turns": 5,
+      "persisted_checks_passed": 0,
+      "persisted_checks_total": 0
+    },
+    {
+      "arm": "exact_calls_2b",
+      "id": "parcel-routing",
+      "status": "failed",
+      "stop": "leaf_check_failed",
+      "failed_leaf": "network.js",
+      "model_turns": 5,
+      "persisted_checks_passed": 0,
+      "persisted_checks_total": 0
+    },
+    {
+      "arm": "exact_calls_2b",
+      "id": "checkout-regression",
+      "status": "failed",
+      "stop": "ATTEMPTS_EXHAUSTED",
+      "failed_leaf": "discount.py",
+      "model_turns": 6,
+      "persisted_checks_passed": 4,
+      "persisted_checks_total": 6
+    },
+    {
+      "arm": "exact_calls_2b",
+      "id": "agenda-slots",
+      "status": "failed",
+      "stop": "leaf_check_failed",
+      "failed_leaf": "gaps.py",
+      "model_turns": 7,
+      "persisted_checks_passed": 0,
+      "persisted_checks_total": 0
+    },
+    {
+      "arm": "exact_calls_2b",
+      "id": "discount-cart",
+      "status": "failed",
+      "stop": "leaf_check_failed",
+      "failed_leaf": "index.html",
+      "model_turns": 5,
+      "persisted_checks_passed": 0,
+      "persisted_checks_total": 0
+    },
+    {
+      "arm": "exact_calls_2b",
+      "id": "persistent-queue",
+      "status": "failed",
+      "stop": "leaf_check_failed",
+      "failed_leaf": "queue.js",
+      "model_turns": 5,
+      "persisted_checks_passed": 0,
+      "persisted_checks_total": 0
+    },
+    {
+      "arm": "exact_calls_2b",
+      "id": "event-cursor-regression",
+      "status": "failed",
+      "stop": "ATTEMPTS_EXHAUSTED",
+      "failed_leaf": "page.js",
+      "model_turns": 10,
+      "persisted_checks_passed": 3,
+      "persisted_checks_total": 5
+    },
+    {
+      "arm": "two_statement",
+      "id": "checkout-regression",
+      "status": "verified",
+      "stop": "completed",
+      "failed_leaf": null,
+      "model_turns": 5,
+      "persisted_checks_passed": 6,
+      "persisted_checks_total": 6
+    },
+    {
+      "arm": "two_statement",
+      "id": "event-cursor-regression",
+      "status": "failed",
+      "stop": "ATTEMPTS_EXHAUSTED",
+      "failed_leaf": null,
+      "model_turns": 9,
+      "persisted_checks_passed": 3,
+      "persisted_checks_total": 5
+    },
+    {
+      "arm": "start_declaration",
+      "id": "checkout-regression",
+      "status": "verified",
+      "stop": "completed",
+      "failed_leaf": null,
+      "model_turns": 6,
+      "persisted_checks_passed": 6,
+      "persisted_checks_total": 6
+    },
+    {
+      "arm": "start_declaration",
+      "id": "event-cursor-regression",
+      "status": "failed",
+      "stop": "ATTEMPTS_EXHAUSTED",
+      "failed_leaf": null,
+      "model_turns": 7,
+      "persisted_checks_passed": 3,
+      "persisted_checks_total": 5
+    },
+    {
+      "arm": "v2_iter_01",
+      "id": "inventory-ledger",
+      "status": "failed",
+      "stop": "leaf_check_failed",
+      "failed_leaf": "events.py",
+      "model_turns": 6,
+      "persisted_checks_passed": 0,
+      "persisted_checks_total": 0
+    },
+    {
+      "arm": "v2_iter_01",
+      "id": "task-board",
+      "status": "failed",
+      "stop": "leaf_check_failed",
+      "failed_leaf": "styles.css",
+      "model_turns": 12,
+      "persisted_checks_passed": 0,
+      "persisted_checks_total": 0
+    },
+    {
+      "arm": "v2_iter_01",
+      "id": "parcel-routing",
+      "status": "failed",
+      "stop": "leaf_check_failed",
+      "failed_leaf": "routing.js",
+      "model_turns": 7,
+      "persisted_checks_passed": 0,
+      "persisted_checks_total": 0
+    },
+    {
+      "arm": "v2_iter_01",
+      "id": "checkout-regression",
+      "status": "verified",
+      "stop": "completed",
+      "failed_leaf": null,
+      "model_turns": 3,
+      "persisted_checks_passed": 6,
+      "persisted_checks_total": 6
+    },
+    {
+      "arm": "v2_iter_01",
+      "id": "agenda-slots",
+      "status": "failed",
+      "stop": "leaf_check_failed",
+      "failed_leaf": "clock.py",
+      "model_turns": 6,
+      "persisted_checks_passed": 0,
+      "persisted_checks_total": 0
+    },
+    {
+      "arm": "v2_iter_01",
+      "id": "discount-cart",
+      "status": "failed",
+      "stop": "leaf_check_failed",
+      "failed_leaf": "app.js",
+      "model_turns": 9,
+      "persisted_checks_passed": 0,
+      "persisted_checks_total": 0
+    },
+    {
+      "arm": "v2_iter_01",
+      "id": "persistent-queue",
+      "status": "failed",
+      "stop": "leaf_check_failed",
+      "failed_leaf": "tickets.js",
+      "model_turns": 10,
+      "persisted_checks_passed": 0,
+      "persisted_checks_total": 0
+    },
+    {
+      "arm": "v2_iter_01",
+      "id": "event-cursor-regression",
+      "status": "failed",
+      "stop": "ATTEMPTS_EXHAUSTED",
+      "failed_leaf": "page.js",
+      "model_turns": 8,
+      "persisted_checks_passed": 3,
+      "persisted_checks_total": 5
+    },
+    {
+      "arm": "v2_iter_02",
+      "id": "inventory-ledger",
+      "status": "failed",
+      "stop": "leaf_check_failed",
+      "failed_leaf": "events.py",
+      "model_turns": 6,
+      "persisted_checks_passed": 0,
+      "persisted_checks_total": 0
+    },
+    {
+      "arm": "v2_iter_02",
+      "id": "task-board",
+      "status": "failed",
+      "stop": "leaf_check_failed",
+      "failed_leaf": "index.html",
+      "model_turns": 6,
+      "persisted_checks_passed": 0,
+      "persisted_checks_total": 0
+    },
+    {
+      "arm": "v2_iter_02",
+      "id": "parcel-routing",
+      "status": "failed",
+      "stop": "leaf_check_failed",
+      "failed_leaf": "routing.js",
+      "model_turns": 7,
+      "persisted_checks_passed": 0,
+      "persisted_checks_total": 0
+    },
+    {
+      "arm": "v2_iter_02",
+      "id": "checkout-regression",
+      "status": "verified",
+      "stop": "completed",
+      "failed_leaf": null,
+      "model_turns": 4,
+      "persisted_checks_passed": 6,
+      "persisted_checks_total": 6
+    },
+    {
+      "arm": "v2_iter_02",
+      "id": "agenda-slots",
+      "status": "failed",
+      "stop": "leaf_check_failed",
+      "failed_leaf": "clock.py",
+      "model_turns": 6,
+      "persisted_checks_passed": 0,
+      "persisted_checks_total": 0
+    },
+    {
+      "arm": "v2_iter_02",
+      "id": "discount-cart",
+      "status": "failed",
+      "stop": "leaf_check_failed",
+      "failed_leaf": "app.js",
+      "model_turns": 9,
+      "persisted_checks_passed": 0,
+      "persisted_checks_total": 0
+    },
+    {
+      "arm": "v2_iter_02",
+      "id": "persistent-queue",
+      "status": "failed",
+      "stop": "max_turns",
+      "failed_leaf": "tickets.js",
+      "model_turns": 8,
+      "persisted_checks_passed": 0,
+      "persisted_checks_total": 0
+    },
+    {
+      "arm": "v2_iter_02",
+      "id": "event-cursor-regression",
+      "status": "failed",
+      "stop": "ATTEMPTS_EXHAUSTED",
+      "failed_leaf": "page.js",
+      "model_turns": 8,
+      "persisted_checks_passed": 3,
+      "persisted_checks_total": 5
+    },
+    {
+      "arm": "v2_iter_03",
+      "id": "inventory-ledger",
+      "status": "failed",
+      "stop": "leaf_check_failed",
+      "failed_leaf": "stock.py",
+      "model_turns": 11,
+      "persisted_checks_passed": 0,
+      "persisted_checks_total": 0
+    },
+    {
+      "arm": "v2_iter_03",
+      "id": "task-board",
+      "status": "failed",
+      "stop": "leaf_check_failed",
+      "failed_leaf": "app.js",
+      "model_turns": 12,
+      "persisted_checks_passed": 0,
+      "persisted_checks_total": 0
+    },
+    {
+      "arm": "v2_iter_03",
+      "id": "parcel-routing",
+      "status": "failed",
+      "stop": "leaf_check_failed",
+      "failed_leaf": "routing.js",
+      "model_turns": 7,
+      "persisted_checks_passed": 0,
+      "persisted_checks_total": 0
+    },
+    {
+      "arm": "v2_iter_03",
+      "id": "checkout-regression",
+      "status": "verified",
+      "stop": "completed",
+      "failed_leaf": null,
+      "model_turns": 4,
+      "persisted_checks_passed": 6,
+      "persisted_checks_total": 6
+    },
+    {
+      "arm": "v2_iter_03",
+      "id": "agenda-slots",
+      "status": "failed",
+      "stop": "leaf_check_failed",
+      "failed_leaf": "clock.py",
+      "model_turns": 6,
+      "persisted_checks_passed": 0,
+      "persisted_checks_total": 0
+    },
+    {
+      "arm": "v2_iter_03",
+      "id": "discount-cart",
+      "status": "failed",
+      "stop": "leaf_check_failed",
+      "failed_leaf": "app.js",
+      "model_turns": 11,
+      "persisted_checks_passed": 0,
+      "persisted_checks_total": 0
+    },
+    {
+      "arm": "v2_iter_03",
+      "id": "persistent-queue",
+      "status": "verified",
+      "stop": "completed",
+      "failed_leaf": null,
+      "model_turns": 5,
+      "persisted_checks_passed": 7,
+      "persisted_checks_total": 7
+    },
+    {
+      "arm": "v2_iter_03",
+      "id": "event-cursor-regression",
+      "status": "verified",
+      "stop": "completed",
+      "failed_leaf": null,
+      "model_turns": 3,
+      "persisted_checks_passed": 5,
+      "persisted_checks_total": 5
+    },
+    {
+      "arm": "v2_iter_04",
+      "id": "inventory-ledger",
+      "status": "failed",
+      "stop": "leaf_check_failed",
+      "failed_leaf": "stock.py",
+      "model_turns": 7,
+      "persisted_checks_passed": 0,
+      "persisted_checks_total": 0
+    },
+    {
+      "arm": "v2_iter_04",
+      "id": "task-board",
+      "status": "verified",
+      "stop": "completed",
+      "failed_leaf": null,
+      "model_turns": 8,
+      "persisted_checks_passed": 8,
+      "persisted_checks_total": 8
+    },
+    {
+      "arm": "v2_iter_04",
+      "id": "parcel-routing",
+      "status": "failed",
+      "stop": "leaf_check_failed",
+      "failed_leaf": "parcel.js",
+      "model_turns": 8,
+      "persisted_checks_passed": 0,
+      "persisted_checks_total": 0
+    },
+    {
+      "arm": "v2_iter_04",
+      "id": "checkout-regression",
+      "status": "verified",
+      "stop": "completed",
+      "failed_leaf": null,
+      "model_turns": 3,
+      "persisted_checks_passed": 6,
+      "persisted_checks_total": 6
+    },
+    {
+      "arm": "v2_iter_04",
+      "id": "agenda-slots",
+      "status": "failed",
+      "stop": "leaf_check_failed",
+      "failed_leaf": "gaps.py",
+      "model_turns": 7,
+      "persisted_checks_passed": 0,
+      "persisted_checks_total": 0
+    },
+    {
+      "arm": "v2_iter_04",
+      "id": "discount-cart",
+      "status": "failed",
+      "stop": "leaf_check_failed",
+      "failed_leaf": "index.html",
+      "model_turns": 6,
+      "persisted_checks_passed": 0,
+      "persisted_checks_total": 0
+    },
+    {
+      "arm": "v2_iter_04",
+      "id": "persistent-queue",
+      "status": "verified",
+      "stop": "completed",
+      "failed_leaf": null,
+      "model_turns": 3,
+      "persisted_checks_passed": 7,
+      "persisted_checks_total": 7
+    },
+    {
+      "arm": "v2_iter_04",
+      "id": "event-cursor-regression",
+      "status": "verified",
+      "stop": "completed",
+      "failed_leaf": null,
+      "model_turns": 3,
+      "persisted_checks_passed": 5,
+      "persisted_checks_total": 5
+    },
+    {
+      "arm": "v2_iter_05",
+      "id": "inventory-ledger",
+      "status": "failed",
+      "stop": "leaf_check_failed",
+      "failed_leaf": "report.py",
+      "model_turns": 8,
+      "persisted_checks_passed": 0,
+      "persisted_checks_total": 0
+    },
+    {
+      "arm": "v2_iter_05",
+      "id": "task-board",
+      "status": "verified",
+      "stop": "completed",
+      "failed_leaf": null,
+      "model_turns": 6,
+      "persisted_checks_passed": 8,
+      "persisted_checks_total": 8
+    },
+    {
+      "arm": "v2_iter_05",
+      "id": "parcel-routing",
+      "status": "verified",
+      "stop": "completed",
+      "failed_leaf": null,
+      "model_turns": 3,
+      "persisted_checks_passed": 8,
+      "persisted_checks_total": 8
+    },
+    {
+      "arm": "v2_iter_05",
+      "id": "checkout-regression",
+      "status": "verified",
+      "stop": "completed",
+      "failed_leaf": null,
+      "model_turns": 7,
+      "persisted_checks_passed": 6,
+      "persisted_checks_total": 6
+    },
+    {
+      "arm": "v2_iter_05",
+      "id": "agenda-slots",
+      "status": "verified",
+      "stop": "completed",
+      "failed_leaf": null,
+      "model_turns": 3,
+      "persisted_checks_passed": 9,
+      "persisted_checks_total": 9
+    },
+    {
+      "arm": "v2_iter_05",
+      "id": "discount-cart",
+      "status": "verified",
+      "stop": "completed",
+      "failed_leaf": null,
+      "model_turns": 6,
+      "persisted_checks_passed": 7,
+      "persisted_checks_total": 7
+    },
+    {
+      "arm": "v2_iter_05",
+      "id": "persistent-queue",
+      "status": "verified",
+      "stop": "completed",
+      "failed_leaf": null,
+      "model_turns": 3,
+      "persisted_checks_passed": 7,
+      "persisted_checks_total": 7
+    },
+    {
+      "arm": "v2_iter_05",
+      "id": "event-cursor-regression",
+      "status": "verified",
+      "stop": "completed",
+      "failed_leaf": null,
+      "model_turns": 3,
+      "persisted_checks_passed": 5,
+      "persisted_checks_total": 5
+    },
+    {
+      "arm": "v2_iter_06",
+      "id": "inventory-ledger",
+      "status": "verified",
+      "stop": "completed",
+      "failed_leaf": null,
+      "model_turns": 4,
+      "persisted_checks_passed": 11,
+      "persisted_checks_total": 11
+    },
+    {
+      "arm": "v2_iter_06",
+      "id": "task-board",
+      "status": "failed",
+      "stop": "leaf_check_failed",
+      "failed_leaf": "model.js",
+      "model_turns": 7,
+      "persisted_checks_passed": 0,
+      "persisted_checks_total": 0
+    },
+    {
+      "arm": "v2_iter_06",
+      "id": "parcel-routing",
+      "status": "verified",
+      "stop": "completed",
+      "failed_leaf": null,
+      "model_turns": 3,
+      "persisted_checks_passed": 8,
+      "persisted_checks_total": 8
+    },
+    {
+      "arm": "v2_iter_06",
+      "id": "checkout-regression",
+      "status": "verified",
+      "stop": "completed",
+      "failed_leaf": null,
+      "model_turns": 5,
+      "persisted_checks_passed": 6,
+      "persisted_checks_total": 6
+    },
+    {
+      "arm": "v2_iter_06",
+      "id": "agenda-slots",
+      "status": "verified",
+      "stop": "completed",
+      "failed_leaf": null,
+      "model_turns": 3,
+      "persisted_checks_passed": 9,
+      "persisted_checks_total": 9
+    },
+    {
+      "arm": "v2_iter_06",
+      "id": "discount-cart",
+      "status": "verified",
+      "stop": "completed",
+      "failed_leaf": null,
+      "model_turns": 6,
+      "persisted_checks_passed": 7,
+      "persisted_checks_total": 7
+    },
+    {
+      "arm": "v2_iter_06",
+      "id": "persistent-queue",
+      "status": "verified",
+      "stop": "completed",
+      "failed_leaf": null,
+      "model_turns": 3,
+      "persisted_checks_passed": 7,
+      "persisted_checks_total": 7
+    },
+    {
+      "arm": "v2_iter_06",
+      "id": "event-cursor-regression",
+      "status": "verified",
+      "stop": "completed",
+      "failed_leaf": null,
+      "model_turns": 3,
+      "persisted_checks_passed": 5,
+      "persisted_checks_total": 5
+    },
+    {
+      "arm": "v2_iter_07_final",
+      "id": "inventory-ledger",
+      "status": "verified",
+      "stop": "completed",
+      "failed_leaf": null,
+      "model_turns": 4,
+      "persisted_checks_passed": 11,
+      "persisted_checks_total": 11
+    },
+    {
+      "arm": "v2_iter_07_final",
+      "id": "task-board",
+      "status": "verified",
+      "stop": "completed",
+      "failed_leaf": null,
+      "model_turns": 5,
+      "persisted_checks_passed": 8,
+      "persisted_checks_total": 8
+    },
+    {
+      "arm": "v2_iter_07_final",
+      "id": "parcel-routing",
+      "status": "verified",
+      "stop": "completed",
+      "failed_leaf": null,
+      "model_turns": 3,
+      "persisted_checks_passed": 8,
+      "persisted_checks_total": 8
+    },
+    {
+      "arm": "v2_iter_07_final",
+      "id": "checkout-regression",
+      "status": "verified",
+      "stop": "completed",
+      "failed_leaf": null,
+      "model_turns": 6,
+      "persisted_checks_passed": 6,
+      "persisted_checks_total": 6
+    },
+    {
+      "arm": "v2_iter_07_final",
+      "id": "agenda-slots",
+      "status": "verified",
+      "stop": "completed",
+      "failed_leaf": null,
+      "model_turns": 3,
+      "persisted_checks_passed": 9,
+      "persisted_checks_total": 9
+    },
+    {
+      "arm": "v2_iter_07_final",
+      "id": "discount-cart",
+      "status": "verified",
+      "stop": "completed",
+      "failed_leaf": null,
+      "model_turns": 6,
+      "persisted_checks_passed": 7,
+      "persisted_checks_total": 7
+    },
+    {
+      "arm": "v2_iter_07_final",
+      "id": "persistent-queue",
+      "status": "verified",
+      "stop": "completed",
+      "failed_leaf": null,
+      "model_turns": 3,
+      "persisted_checks_passed": 7,
+      "persisted_checks_total": 7
+    },
+    {
+      "arm": "v2_iter_07_final",
+      "id": "event-cursor-regression",
+      "status": "verified",
+      "stop": "completed",
+      "failed_leaf": null,
+      "model_turns": 3,
+      "persisted_checks_passed": 5,
+      "persisted_checks_total": 5
+    }
+  ]
+}

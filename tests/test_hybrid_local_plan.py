@@ -156,6 +156,224 @@ class LocalPlanTests(unittest.TestCase):
         self.assertEqual((self.root / "seed.py").read_bytes(), _SEED)
         self.assertEqual((self.root / "use.py").read_bytes(), _USE)
 
+    def test_public_retry_hint_is_bound_to_the_failed_staged_check(self):
+        wrong = b"def seed():\n    return -1\n"
+        failed_hint = "Return a positive integer from seed()."
+        other_hint = "Preserve the expected callable interface."
+        second = replace(self.seed, check_ids=("private-grader-seed", "private-grader-interface"))
+        client = _ScriptedClient(_draft(wrong), _draft(_SEED), _draft(_USE))
+        checked = []
+
+        def verify_seed(item):
+            candidate = item.files["seed.py"]
+            checked.append(candidate)
+            if candidate == wrong:
+                self.assertFalse((self.root / "seed.py").exists())
+                self.assertFalse((self.root / "use.py").exists())
+            return candidate == _SEED
+
+        result = self._run(
+            client, second, self.consumer, retry_rejected_drafts=True,
+            checks={"private-grader-seed": verify_seed, "private-grader-interface": lambda _: True,
+                    "private-grader-use": lambda item: item.files["seed.py"] == _SEED},
+            public_check_hints={"private-grader-seed": failed_hint, "private-grader-interface": other_hint},
+            integration_check=lambda files: files == {"seed.py": _SEED, "use.py": _USE},
+        )
+        self.assertEqual(result.status, "verified", result.error)
+        self.assertEqual(checked, [wrong, _SEED, _SEED])
+        first, retry, consumer = (str(messages) for messages, _ in client.calls)
+        self.assertNotIn(failed_hint, first)
+        self.assertIn(failed_hint, retry)
+        self.assertNotIn(other_hint, retry)
+        self.assertNotIn(failed_hint, consumer)
+        self.assertNotIn("private-grader", first + retry + consumer)
+        self.assertEqual((self.root / "use.py").read_bytes(), _USE)
+
+    def test_invalid_public_hint_configuration_stops_before_dispatch(self):
+        client = _ScriptedClient()
+        for enabled, hints in (
+            (False, {"private-grader-seed": "Public text."}),
+            (True, {"undeclared-check": "Public text."}),
+            (True, {"private-grader-seed": "Newline\nnot allowed."}),
+        ):
+            with self.subTest(enabled=enabled, hints=hints):
+                result = self._run(
+                    client, self.seed, retry_rejected_drafts=enabled, public_check_hints=hints,
+                )
+                self.assertIs(result.stop_reason, LocalPlanStop.INVALID_CONFIGURATION)
+        self.assertEqual(client.calls, [])
+        self.assertEqual(set(path.name for path in self.root.iterdir()), {"untouched.txt"})
+
+    def test_multiple_failed_staged_checks_aggregate_distinct_hints(self):
+        wrong_both = b"def seed():\n    return -2\n"
+        wrong_even = b"def seed():\n    return 8\n"
+        pos_hint = "Return a positive integer from seed()."
+        odd_hint = "Ensure seed() returns an odd integer."
+        multi = replace(
+            self.seed,
+            check_ids=("private-check-unmapped", "private-check-pos", "private-check-odd", "private-check-dup"),
+        )
+        evaluated = []
+
+        def record(cid, predicate):
+            def _check(item):
+                candidate = item.files["seed.py"]
+                evaluated.append((cid, candidate))
+                return predicate(candidate)
+
+            return _check
+
+        client = _ScriptedClient(_draft(wrong_both), _draft(wrong_even), _draft(_SEED), _draft(_USE))
+        result = self._run(
+            client, multi, self.consumer, retry_rejected_drafts=True,
+            checks={
+                "private-check-unmapped": record("private-check-unmapped", lambda c: c in (wrong_even, _SEED)),
+                "private-check-pos": record("private-check-pos", lambda c: c in (wrong_even, _SEED)),
+                "private-check-odd": record("private-check-odd", lambda c: c == _SEED),
+                "private-check-dup": record("private-check-dup", lambda c: c in (wrong_even, _SEED)),
+                "private-grader-use": lambda item: item.files["seed.py"] == _SEED,
+            },
+            public_check_hints={
+                "private-check-pos": pos_hint,
+                "private-check-odd": odd_hint,
+                "private-check-dup": pos_hint,
+            },
+            integration_check=lambda files: files == {"seed.py": _SEED, "use.py": _USE},
+        )
+        self.assertEqual(result.status, "verified", result.error)
+        self.assertEqual(
+            [cid for cid, candidate in evaluated if candidate == wrong_both],
+            list(multi.check_ids),
+        )
+        first_retry = client.calls[1][0][-1]["content"]
+        second_retry = client.calls[2][0][-1]["content"]
+        self.assertIn(f"Public obligation: {pos_hint} | {odd_hint}\n", first_retry)
+        self.assertEqual(first_retry.count(pos_hint), 1)
+        self.assertIn(f"Public obligation: {odd_hint}\n", second_retry)
+        self.assertNotIn(pos_hint, second_retry)
+        all_prompts = "\n".join(str(messages) for messages, _ in client.calls)
+        self.assertNotIn("private-check", all_prompts)
+        self.assertNotIn("private-grader", all_prompts)
+
+    def test_combined_public_retry_hints_exceeding_limit_are_cleanly_bounded(self):
+        wrong = b"def seed():\n    return -2\n"
+        long_a = "Obligation A: " + ("alpha " * 26).strip() + "."
+        long_b = "Obligation B: " + ("bravo " * 26).strip() + "."
+        long_c = "Obligation C: " + ("charlie " * 22).strip() + "."
+        cases = (
+            (long_a, long_b, long_c, f"{long_a} | Obligation B: "),
+            ("X" * 315, "Second hint.", "Third hint.", "X" * 315 + "..."),
+            ("Y" * 320, "Second hint.", "Third hint.", "Y" * 317 + "..."),
+        )
+        long_leaf = replace(
+            self.seed,
+            check_ids=("private-long-a", "private-long-b", "private-long-c"),
+        )
+        for first_hint, second_hint, third_hint, expected_prefix in cases:
+            with self.subTest(first_len=len(first_hint)):
+                self.assertGreater(len(f"{first_hint} | {second_hint} | {third_hint}"), 320)
+                client = _ScriptedClient(_draft(wrong), _draft(_SEED))
+                result = self._run(
+                    client, long_leaf, retry_rejected_drafts=True,
+                    checks={cid: (lambda item: item.files["seed.py"] == _SEED) for cid in long_leaf.check_ids},
+                    public_check_hints={
+                        "private-long-a": first_hint,
+                        "private-long-b": second_hint,
+                        "private-long-c": third_hint,
+                    },
+                    integration_check=lambda files: files == {"seed.py": _SEED},
+                )
+                self.assertEqual(result.status, "verified", result.error)
+                retry_prompt = client.calls[1][0][-1]["content"]
+                obligation_line = next(
+                    line.removeprefix("Public obligation: ")
+                    for line in retry_prompt.splitlines()
+                    if line.startswith("Public obligation: ")
+                )
+                self.assertLessEqual(len(obligation_line), 320)
+                self.assertEqual(obligation_line, obligation_line.strip())
+                self.assertTrue(obligation_line.isprintable())
+                self.assertTrue(obligation_line.startswith(expected_prefix))
+                self.assertTrue(obligation_line.endswith("..."))
+                self.assertNotIn(" |...", obligation_line)
+                self.assertNotIn("private-long", "\n".join(str(messages) for messages, _ in client.calls))
+                (self.root / "seed.py").unlink()
+
+    def test_include_prerequisite_sources_exposes_fenced_verified_sources_when_opted_in(self):
+        fenced_seed = (
+            b'DOC = "Example: ```py\\nseed()\\n```"\n'
+            b"def seed():\n"
+            b"    return 7  # IMPLEMENTATION_IN_OPT_IN_HANDOFF\n"
+        )
+        opt_in_client = _ScriptedClient(_draft(fenced_seed), _draft(_USE))
+        opt_in_res = self._run(
+            opt_in_client, self.seed, self.consumer,
+            include_prerequisite_sources=True,
+            checks={
+                "private-grader-seed": lambda item: item.files["seed.py"] == fenced_seed,
+                "private-grader-use": lambda item: item.files["use.py"] == _USE,
+            },
+            integration_check=lambda files: files == {"seed.py": fenced_seed, "use.py": _USE},
+        )
+        self.assertEqual(opt_in_res.status, "verified", opt_in_res.error)
+        producer_prompt = opt_in_client.calls[0][0][-1]["content"]
+        consumer_prompt = opt_in_client.calls[1][0][-1]["content"]
+        self.assertNotIn("Verified prerequisite files in workspace", producer_prompt)
+        expected_header = (
+            "Verified prerequisite files in workspace (READ-ONLY DATA — already loaded/available; "
+            "import or call their exact exports/globals/DOM IDs directly and NEVER redefine, shadow, "
+            "or copy them into your file):\n"
+        )
+        self.assertIn(expected_header, consumer_prompt)
+        self.assertIn(
+            f"File: seed.py\n````\n{fenced_seed.decode('utf-8')}````",
+            consumer_prompt,
+        )
+        self.assertNotIn("private-grader", producer_prompt + consumer_prompt)
+
+    def test_include_prerequisite_sources_enforces_size_caps_and_bool_config(self):
+        invalid_client = _ScriptedClient()
+        for bad_flag in (1, 0, "true", None):
+            with self.subTest(include_prerequisite_sources=bad_flag):
+                bad_res = self._run(invalid_client, self.seed, include_prerequisite_sources=bad_flag)
+                self.assertIs(bad_res.stop_reason, LocalPlanStop.INVALID_CONFIGURATION)
+        self.assertEqual(invalid_client.calls, [])
+        self.assertEqual(set(path.name for path in self.root.iterdir()), {"untouched.txt"})
+
+        oversized_body = ("# OVERSIZED_BODY_OMITTED\n" + "x = 1\n" * 420).encode("utf-8")
+        self.assertGreater(len(oversized_body.decode("utf-8")), 2400)
+        dep_a_body = ("# DEP_A_INCLUDED\n" + "a = 1\n" * 350).encode("utf-8")
+        dep_b_body = ("# DEP_B_INCLUDED\n" + "b = 2\n" * 350).encode("utf-8")
+        dep_c_body = ("# DEP_C_OMITTED_BY_TOTAL_CAP\n" + "c = 3\n" * 350).encode("utf-8")
+        for body in (dep_a_body, dep_b_body, dep_c_body):
+            self.assertLessEqual(len(body.decode("utf-8")), 2400)
+
+        leaf_over = _leaf("oversized", "oversized.py")
+        leaf_a = _leaf("dep_a", "dep_a.py")
+        leaf_b = _leaf("dep_b", "dep_b.py")
+        leaf_c = _leaf("dep_c", "dep_c.py")
+        leaf_join = _leaf("join", "join.py", "oversized", "dep_a", "dep_b", "dep_c")
+        join_body = b"def join():\n    return 1\n"
+        bounded_client = _ScriptedClient(
+            _draft(oversized_body), _draft(dep_a_body), _draft(dep_b_body), _draft(dep_c_body), _draft(join_body),
+        )
+        bounded_res = self._run(
+            bounded_client, leaf_over, leaf_a, leaf_b, leaf_c, leaf_join,
+            include_prerequisite_sources=True,
+            integration_check=lambda files: files["join.py"] == join_body,
+        )
+        self.assertEqual(bounded_res.status, "verified", bounded_res.error)
+        join_prompt = bounded_client.calls[-1][0][-1]["content"]
+        self.assertIn("oversized()", join_prompt)
+        self.assertNotIn("OVERSIZED_BODY_OMITTED", join_prompt)
+        self.assertIn("DEP_A_INCLUDED", join_prompt)
+        self.assertIn("DEP_B_INCLUDED", join_prompt)
+        self.assertNotIn("DEP_C_OMITTED_BY_TOTAL_CAP", join_prompt)
+        prereq_section = "\n\nVerified prerequisite files in workspace" + join_prompt.split(
+            "\n\nVerified prerequisite files in workspace", 1,
+        )[1]
+        self.assertLessEqual(len(prereq_section), 6000)
+
     def test_review_is_host_only_and_worker_cannot_write_a_neighbor(self):
         def deny(request):
             return DispatchApproval(

@@ -72,8 +72,15 @@ def run_local_task(
     max_turns: int = 6,
     max_elapsed_sec: float = 120.0,
     check: CandidateCheck | None = None,
+    public_retry_feedback: Callable[[bytes], str | None] | None = None,
 ) -> LocalTaskResult:
-    """Run the v2 worker with no model planner; only `check` can verify an artifact."""
+    """Run the v2 worker with no model planner; only `check` can verify an artifact.
+
+    For a new source draft, the trusted feedback callback receives exact bytes
+    only after syntax passes and `check` rejects them. Return one printable line
+    of at most 320 characters restating a public obligation, or None for generic
+    feedback. Invalid feedback stops the run. Never return private checker details.
+    """
     if not task.strip():
         raise ValueError("Task must contain a coding request.")
     _validate_local_model_tag(model)
@@ -100,6 +107,10 @@ def run_local_task(
     )
     if source_draft and before is not None:
         raise ValueError("Source drafts are only allowed for a new file.")
+    if public_retry_feedback is not None and (
+        not source_draft or not callable(check) or not callable(public_retry_feedback)
+    ):
+        raise ValueError("Public retry feedback requires a callable and an independent checker for a new source draft.")
     endpoint_config = ollama_worker(
         model=model, base_url=endpoint, num_ctx=num_ctx, max_tokens=max_tokens, think=False,
     )
@@ -129,9 +140,16 @@ def run_local_task(
             if check is None:
                 raise ValueError("No independent checker is configured.")
             try:
-                checked[fingerprint] = check(candidate)
+                verdict = check(candidate)
             except (OSError, TimeoutError, ValueError) as exc:
-                checked[fingerprint] = f"Independent checker could not complete: {exc}"
+                if public_retry_feedback is not None:
+                    raise
+                verdict = f"Independent checker could not complete: {exc}"
+            if public_retry_feedback is not None and verdict is not None:
+                if not isinstance(verdict, str):
+                    raise ValueError("The independent checker returned an invalid verdict.")
+                verdict = "The independent checker rejected the draft."
+            checked[fingerprint] = verdict
         return checked[fingerprint]
 
     start = time.monotonic()
@@ -144,6 +162,7 @@ def run_local_task(
         trace=trace,
         accept_candidate=(lambda candidate: assess(candidate) is None) if check is not None else None,
         source_draft=source_draft,
+        public_retry_feedback=public_retry_feedback,
     )
 
     status: Literal["verified", "unverified", "verification_failed", "failed"] = "failed"
@@ -159,7 +178,10 @@ def run_local_task(
         if check is None:
             status = "unverified"
         else:
-            failure = assess(after)
+            failure = (
+                assess(after) if public_retry_feedback is None
+                else checked.get(artifact_sha256, "The artifact changed during verification.")
+            )
             if target.is_file() and target.read_bytes() == after and failure is None:
                 status = "verified"
             else:
