@@ -16,6 +16,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import os
 from pathlib import Path, PurePosixPath
 import subprocess
 import sys
@@ -134,7 +135,14 @@ def discover_v2_test_modules(
 
 def _run_cmd(cmd: list[str], cwd: Path) -> int:
     print(f"[RUN] {' '.join(cmd)}", flush=True)
-    proc = subprocess.run(cmd, cwd=str(cwd))
+    # Test repositories need their own Git settings. On Windows, restoring an
+    # empty GIT_CONFIG_VALUE_* can also leave a broken override for child Git.
+    env = {
+        key: value for key, value in os.environ.items()
+        if key not in {"GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"}
+        and not key.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))
+    }
+    proc = subprocess.run(cmd, cwd=str(cwd), env=env)
     return proc.returncode
 
 

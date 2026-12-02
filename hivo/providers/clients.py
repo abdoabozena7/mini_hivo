@@ -2,19 +2,28 @@
 
 from __future__ import annotations
 
+from contextlib import closing, suppress
 from dataclasses import dataclass
 from functools import partial
 from http.client import HTTPException
 from ipaddress import ip_address
 import json
 import re
+from threading import Event
 import time
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener, urlopen
 
 from .env import resolve_api_key
+from .streaming import (
+    ProviderStreamInterruptedError,
+    ThinkTagStreamFilter,
+    ToolCallStreamAssembler,
+    _StreamFrames,
+    _load_stream_json,
+)
 from .types import (
     EndpointConfig,
     ModelResponse,
@@ -40,6 +49,7 @@ class RawHttpResponse:
 
 
 TransportFn = Callable[[str, dict[str, Any], dict[str, str], float], RawHttpResponse]
+StreamTransportFn = Callable[[str, str, dict[str, str], bytes, float], Iterable[bytes]]
 
 
 class _RejectRedirects(HTTPRedirectHandler):
@@ -198,6 +208,25 @@ def _coerce_int_opt(value: Any) -> int | None:
     if type(value) is int and value >= 0:
         return value
     return None
+
+
+def _openai_usage(raw_usage: Any) -> TokenUsage:
+    usage = raw_usage if isinstance(raw_usage, Mapping) else {}
+    completion = usage.get("completion_tokens_details")
+    prompt = usage.get("prompt_tokens_details")
+    return TokenUsage(
+        prompt_tokens=_coerce_int_opt(usage.get("prompt_tokens")),
+        completion_tokens=_coerce_int_opt(usage.get("completion_tokens")),
+        total_tokens=_coerce_int_opt(usage.get("total_tokens")),
+        reasoning_tokens=_coerce_int_opt(completion.get("reasoning_tokens")) if isinstance(completion, Mapping) else None,
+        cached_tokens=_coerce_int_opt(prompt.get("cached_tokens")) if isinstance(prompt, Mapping) else None,
+    )
+
+
+def _ollama_usage(body: Mapping[str, Any]) -> TokenUsage:
+    prompt = _coerce_int_opt(body.get("prompt_eval_count"))
+    completion = _coerce_int_opt(body.get("eval_count"))
+    return TokenUsage(prompt, completion, prompt + completion if prompt is not None and completion is not None else None)
 
 
 _DURATION_PART_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(ms|s|m|h)\b", re.IGNORECASE)
@@ -363,6 +392,261 @@ def _prepare_wire_messages(
     return prepared
 
 
+def _stream_opener(url: str, *, local: bool, headers: Mapping[str, str]) -> Callable[..., Any]:
+    if local and _is_literal_loopback(url):
+        return build_opener(ProxyHandler({}), _RejectRedirects()).open
+    if any(key.lower() == "authorization" for key in headers):
+        return build_opener(_RejectRedirects()).open
+    return urlopen
+
+
+def _default_stream_transport(
+    url: str, method: str, headers: dict[str, str], body: bytes, timeout: float,
+    *, open_url: Callable[..., Any], rate_headers: dict[str, str],
+) -> Iterator[bytes]:
+    request = Request(url, data=body, headers=headers, method=method)
+    with open_url(request, timeout=timeout) as response:
+        if response.status != 200:
+            raise HTTPError(url, response.status, "", response.headers, None)
+        rate_headers.update(extract_rate_limit_headers(response.headers))
+        read = getattr(response, "read1", None) or response.read
+        while chunk := read(1024):
+            yield chunk
+
+
+class _StreamReply:
+    def __init__(self, config: EndpointConfig, on_text_delta: Callable[[str], None] | None) -> None:
+        self.config = config
+        self.cloud = config.provider_type == "openai_compat"
+        self.frames = _StreamFrames(sse=self.cloud)
+        self.thinking = ThinkTagStreamFilter(self._emit)
+        self.tools = ToolCallStreamAssembler(config.provider_type)
+        self.visible: list[str] = []
+        self.on_text_delta = on_text_delta
+        self.emitted_any_delta = False
+        self.separate_reasoning_chars = 0
+        self.reported_model: str | None = None
+        self.reported_role: str | None = None
+        self.finish_reason = ""
+        self.usage = TokenUsage()
+        self.done = False
+
+    def interrupted(self, message: str, *, deadline_exceeded: bool = False) -> ProviderStreamInterruptedError:
+        return ProviderStreamInterruptedError(
+            message, partial_text="".join(self.visible), provider_type=self.config.provider_type,
+            deadline_exceeded=deadline_exceeded,
+        )
+
+    def feed(self, chunk: bytes, check_budget: Callable[[], float | None], *, final: bool = False) -> bool:
+        try:
+            records = self.frames.feed(chunk, final=final)
+        except (UnicodeDecodeError, TypeError):
+            raise self.interrupted("Provider stream contained invalid UTF-8 bytes.") from None
+        for record in records:
+            check_budget()
+            self._accept(record)
+            check_budget()
+            if self.done:
+                break
+        return self.done
+
+    def _accept(self, record: str) -> None:
+        if self.cloud and record.strip() == "[DONE]":
+            self.done = True
+            return
+        try:
+            body = _load_stream_json(record)
+        except (ValueError, RecursionError):
+            raise self.interrupted("Provider stream contained invalid JSON.") from None
+        if not isinstance(body, Mapping):
+            raise self.interrupted("Provider stream contained a non-object JSON record.")
+        if body.get("error") is not None:
+            raise self.interrupted("Provider reported an error while streaming.")
+        self.reported_model = _reported_string(body.get("model")) or self.reported_model
+        if self.cloud:
+            if isinstance(body.get("usage"), Mapping):
+                self.usage = _openai_usage(body["usage"])
+            choices = body.get("choices")
+            if choices is None:
+                return
+            if not isinstance(choices, list) or not all(isinstance(choice, Mapping) for choice in choices):
+                raise self.interrupted("Provider stream contained invalid choices.")
+            choice = next((choice for i, choice in enumerate(choices) if choice.get("index", i) == 0), None)
+            if choice is None:
+                return
+            message = choice.get("delta")
+            finish = _reported_string(choice.get("finish_reason"))
+        else:
+            message = body.get("message")
+            self.done = body.get("done") is True
+            finish = (_reported_string(body.get("done_reason")) or "stop") if self.done else None
+            if "prompt_eval_count" in body or "eval_count" in body:
+                self.usage = _ollama_usage(body)
+        if finish:
+            if self.finish_reason and self.finish_reason != finish:
+                raise self.interrupted("Provider stream reported conflicting finish reasons.")
+            self.finish_reason = finish
+        if message is None:
+            return
+        if not isinstance(message, Mapping):
+            raise self.interrupted("Provider stream contained an invalid message delta.")
+        self.reported_role = _reported_string(message.get("role")) or self.reported_role
+        reasoning, thinking = message.get("reasoning_content"), message.get("thinking")
+        primary, fallback = (reasoning, thinking) if self.cloud else (thinking, reasoning)
+        self.separate_reasoning_chars += len(str(primary or message.get("reasoning") or fallback or ""))
+        self.tools.add(message.get("tool_calls"))
+        content = message.get("content")
+        if content is not None:
+            self.thinking.feed(content if isinstance(content, str) else _wire_json(content))
+
+    def _emit(self, visible: str) -> None:
+        self.visible.append(visible)
+        if self.on_text_delta is not None:
+            self.emitted_any_delta = True
+            self.on_text_delta(visible)
+
+    def response(
+        self, latency_ms: float, rate_headers: dict[str, str], replay_owner: object | None,
+    ) -> ModelResponse:
+        if not self.done:
+            raise self.interrupted("Provider stream ended before its completion marker.")
+        visible = "".join(self.visible)
+        calls = self.tools.finalize(finish_reason=self.finish_reason, partial_text=visible, replay_owner=replay_owner)
+        visible += self.thinking.finish()
+        return ModelResponse(
+            role=self.reported_role or "assistant",
+            content=visible.strip() if self.thinking.had_inline_think else visible,
+            tool_calls=calls,
+            reasoning_chars=self.thinking.reasoning_chars + self.separate_reasoning_chars,
+            finish_reason=self.finish_reason,
+            usage=self.usage,
+            latency_ms=latency_ms,
+            model=self.reported_model or self.config.model,
+            provider_type=self.config.provider_type,
+            rate_limit_headers=rate_headers if self.cloud else {},
+            reported_model=self.reported_model,
+            reported_role=self.reported_role,
+            raw_tool_calls_valid=True if calls else None,
+        )
+
+
+class _StreamRequestError(ProviderError):
+    """Transport failure before any stream bytes arrived; may be retryable."""
+
+
+def _read_stream_chunks(
+    transport: StreamTransportFn, url: str, headers: dict[str, str], body: bytes, timeout: float,
+    *, reply: _StreamReply, check_budget: Callable[[], float | None], rate_headers: dict[str, str],
+) -> Iterator[bytes]:
+    source = iterator = None
+    started = False
+    try:
+        check_budget()
+        source = transport(url, "POST", headers, body, timeout)
+        iterator = iter(source)
+        while True:
+            check_budget()
+            try:
+                chunk = next(iterator)
+            except StopIteration:
+                check_budget()
+                return
+            check_budget()
+            if chunk:
+                started = True
+                yield chunk
+    except HTTPError as exc:
+        with suppress(OSError, HTTPException):
+            exc.close()
+        check_budget()
+        if started:
+            raise reply.interrupted("Provider HTTP stream was interrupted.") from None
+        rate_headers.update(extract_rate_limit_headers(exc.headers))
+        raise _StreamRequestError(
+            f"Provider stream HTTP {exc.code}.", status_code=exc.code,
+            retryable=exc.code in _RETRYABLE_STATUS_CODES, provider_type=reply.config.provider_type,
+        ) from None
+    except (OSError, HTTPException, ValueError) as exc:
+        check_budget()
+        failure = "timed out" if _is_timeout(exc) else "failed"
+        if started:
+            raise reply.interrupted(f"Provider stream read {failure}.") from None
+        raise _StreamRequestError(
+            f"Provider stream request {failure}.", retryable=not isinstance(exc, ValueError),
+            provider_type=reply.config.provider_type,
+        ) from None
+    finally:
+        for resource in (source,) if source is iterator else (iterator, source):
+            close = getattr(resource, "close", None)
+            if callable(close):
+                with suppress(OSError, HTTPException):
+                    close()
+
+
+def _chat_stream(
+    config: EndpointConfig, transport: StreamTransportFn | None, sleep: Callable[[float], None],
+    url: str, payload: dict[str, Any], headers: dict[str, str], *,
+    deadline_monotonic: float | None, on_text_delta: Callable[[str], None] | None,
+    cancel_event: Event | None, replay_owner: object | None = None,
+) -> ModelResponse:
+    cloud = config.provider_type == "openai_compat"
+    headers = {
+        "Accept": "text/event-stream" if cloud else "application/x-ndjson",
+        "Content-Type": "application/json",
+        "User-Agent": "MiniHivo/0.5",
+        **headers,
+    }
+    body = _wire_json(payload).encode("utf-8")
+    for attempt in range(config.max_retries + 1):
+        reply = _StreamReply(config, on_text_delta)
+        rate_headers: dict[str, str] = {}
+
+        def check_budget() -> float | None:
+            if cancel_event is not None and cancel_event.is_set():
+                raise reply.interrupted("Provider stream was cancelled.")
+            if deadline_monotonic is None:
+                return None
+            remaining = deadline_monotonic - time.monotonic()
+            if remaining <= 0:
+                raise reply.interrupted("Run deadline exceeded while streaming.", deadline_exceeded=True)
+            return remaining
+
+        remaining = check_budget()
+        timeout = config.timeout_sec if remaining is None else min(config.timeout_sec, remaining)
+        open_stream = transport if transport is not None else partial(
+            _default_stream_transport, open_url=_stream_opener(url, local=not cloud, headers=headers),
+            rate_headers=rate_headers,
+        )
+        started = time.perf_counter()
+        try:
+            with closing(_read_stream_chunks(
+                open_stream, url, headers, body, timeout, reply=reply, check_budget=check_budget,
+                rate_headers=rate_headers,
+            )) as chunks:
+                for chunk in chunks:
+                    if reply.feed(chunk, check_budget):
+                        break
+                else:
+                    reply.feed(b"", check_budget, final=True)
+        except _StreamRequestError as exc:
+            if reply.emitted_any_delta or not exc.retryable or attempt == config.max_retries:
+                raise
+            delay = config.retry_backoff_sec * (2 ** attempt if cloud else attempt + 1)
+            if cloud and exc.status_code is not None:
+                delay = _parse_retry_after(rate_headers, delay, status_code=exc.status_code)
+            remaining = check_budget()
+            if remaining is not None:
+                delay = min(delay, remaining)
+            if delay > 0:
+                sleep(delay)
+            continue
+        check_budget()
+        result = reply.response((time.perf_counter() - started) * 1000.0, rate_headers, replay_owner)
+        check_budget()
+        return result
+    raise AssertionError("Unreachable provider retry state.")
+
+
 class OpenAICompatClient:
     """Thin OpenAI-compatible ``/chat/completions`` client for cloud orchestrators."""
 
@@ -373,6 +657,7 @@ class OpenAICompatClient:
         api_key: str | None = None,
         dotenv_path: str | None = None,
         transport: TransportFn | None = None,
+        stream_transport: StreamTransportFn | None = None,
         sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
         if config.provider_type != "openai_compat":
@@ -384,6 +669,7 @@ class OpenAICompatClient:
         self._dotenv_path = dotenv_path
         self._transport = transport or _default_post_json
         self._sleep = sleep_fn
+        self._stream_transport = stream_transport
         self._replay_owner = object()
 
     def _auth_headers(self) -> dict[str, str]:
@@ -486,6 +772,30 @@ class OpenAICompatClient:
         _remaining_budget(deadline_monotonic, "openai_compat", phase="while decoding provider response")
         return result
 
+    def chat_stream(
+        self,
+        messages: Sequence[Mapping[str, Any]],
+        *,
+        tools: Sequence[Mapping[str, Any]] | None = None,
+        response_schema: Mapping[str, Any] | None = None,
+        max_tokens: int | None = None,
+        temperature: float | None = None,
+        deadline_monotonic: float | None = None,
+        on_text_delta: Callable[[str], None] | None = None,
+        cancel_event: Event | None = None,
+    ) -> ModelResponse:
+        """Stream visible text; return tool calls only after the terminal SSE event."""
+        payload = self._build_payload(
+            messages, tools=tools, response_format=response_schema, temperature=temperature, max_tokens=max_tokens,
+        )
+        payload["stream"] = True
+        payload.setdefault("stream_options", {"include_usage": True})
+        return _chat_stream(
+            self.config, self._stream_transport, self._sleep, f"{self.config.base_url}/chat/completions",
+            payload, self._auth_headers(), deadline_monotonic=deadline_monotonic, on_text_delta=on_text_delta,
+            cancel_event=cancel_event, replay_owner=self._replay_owner,
+        )
+
     def _parse_success(
         self,
         body: Mapping[str, Any],
@@ -532,24 +842,7 @@ class OpenAICompatClient:
         reported_model = _reported_string(body.get("model"))
         reported_role = _reported_string(msg.get("role"))
 
-        raw_usage = body.get("usage") if isinstance(body.get("usage"), Mapping) else {}
-        completion_details = (
-            raw_usage.get("completion_tokens_details")
-            if isinstance(raw_usage.get("completion_tokens_details"), Mapping)
-            else {}
-        )
-        prompt_details = (
-            raw_usage.get("prompt_tokens_details")
-            if isinstance(raw_usage.get("prompt_tokens_details"), Mapping)
-            else {}
-        )
-        usage = TokenUsage(
-            prompt_tokens=_coerce_int_opt(raw_usage.get("prompt_tokens")),
-            completion_tokens=_coerce_int_opt(raw_usage.get("completion_tokens")),
-            total_tokens=_coerce_int_opt(raw_usage.get("total_tokens")),
-            reasoning_tokens=_coerce_int_opt(completion_details.get("reasoning_tokens")),
-            cached_tokens=_coerce_int_opt(prompt_details.get("cached_tokens")),
-        )
+        usage = _openai_usage(body.get("usage"))
         return ModelResponse(
             role=reported_role or "assistant",
             content=clean_content,
@@ -576,6 +869,7 @@ class OllamaClient:
         config: EndpointConfig,
         *,
         transport: TransportFn | None = None,
+        stream_transport: StreamTransportFn | None = None,
         sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
         if config.provider_type != "ollama":
@@ -591,6 +885,7 @@ class OllamaClient:
         else:
             self._transport = _default_post_json
         self._sleep = sleep_fn
+        self._stream_transport = stream_transport
 
     def _build_payload(
         self,
@@ -661,6 +956,29 @@ class OllamaClient:
         _remaining_budget(deadline_monotonic, "ollama", phase="while decoding provider response")
         return result
 
+    def chat_stream(
+        self,
+        messages: Sequence[Mapping[str, Any]],
+        *,
+        tools: Sequence[Mapping[str, Any]] | None = None,
+        response_schema: Mapping[str, Any] | str | None = None,
+        max_tokens: int | None = None,
+        temperature: float | None = None,
+        deadline_monotonic: float | None = None,
+        on_text_delta: Callable[[str], None] | None = None,
+        cancel_event: Event | None = None,
+    ) -> ModelResponse:
+        """Stream visible text; return tool calls only once Ollama reports done."""
+        payload = self._build_payload(
+            messages, tools=tools, response_format=response_schema, temperature=temperature, max_tokens=max_tokens,
+        )
+        payload["stream"] = True
+        return _chat_stream(
+            self.config, self._stream_transport, self._sleep, f"{self.config.base_url}/api/chat",
+            payload, dict(self.config.extra_headers), deadline_monotonic=deadline_monotonic,
+            on_text_delta=on_text_delta, cancel_event=cancel_event,
+        )
+
     def _parse_success(self, body: Mapping[str, Any], *, latency_ms: float) -> ModelResponse:
         if body.get("error"):
             raise ProviderError(
@@ -691,24 +1009,13 @@ class OllamaClient:
             _reported_string(body.get("done_reason")) or ("stop" if done is True else "")
         )
 
-        prompt_tokens = _coerce_int_opt(body.get("prompt_eval_count"))
-        completion_tokens = _coerce_int_opt(body.get("eval_count"))
-        total_tokens = (
-            prompt_tokens + completion_tokens
-            if prompt_tokens is not None and completion_tokens is not None
-            else None
-        )
         return ModelResponse(
             role=reported_role or "assistant",
             content=clean_content,
             tool_calls=tool_calls,
             reasoning_chars=reasoning_chars,
             finish_reason=finish_reason,
-            usage=TokenUsage(
-                prompt_tokens=prompt_tokens,
-                completion_tokens=completion_tokens,
-                total_tokens=total_tokens,
-            ),
+            usage=_ollama_usage(body),
             latency_ms=latency_ms,
             model=reported_model or self.config.model,
             provider_type="ollama",
@@ -729,6 +1036,7 @@ def create_client(
     api_key: str | None = None,
     dotenv_path: str | None = None,
     transport: TransportFn | None = None,
+    stream_transport: StreamTransportFn | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> ModelClient:
     """Create the appropriate provider client strictly from ``EndpointConfig``."""
@@ -738,8 +1046,62 @@ def create_client(
             api_key=api_key,
             dotenv_path=dotenv_path,
             transport=transport,
+            stream_transport=stream_transport,
             sleep_fn=sleep_fn,
         )
     if config.provider_type == "ollama":
-        return OllamaClient(config, transport=transport, sleep_fn=sleep_fn)
+        return OllamaClient(config, transport=transport, stream_transport=stream_transport, sleep_fn=sleep_fn)
     raise ProviderConfigError(f"Unsupported provider_type: {config.provider_type!r}")
+
+
+def probe_endpoint_health(config: EndpointConfig, timeout_sec: float = 5.0) -> dict[str, Any]:
+    """Return metadata-route health without generating; ``model_present`` is Ollama-only."""
+    local = config.provider_type == "ollama"
+    report: dict[str, Any] = {
+        "ok": False, "provider_type": config.provider_type, "model": config.model,
+        "status_code": None, "model_present": None, "error": None,
+    }
+    try:
+        headers = dict(config.extra_headers) if local else OpenAICompatClient(config)._auth_headers()
+        url = f"{config.base_url}/api/tags" if local else f"{config.base_url}/models"
+        request = Request(url, headers={"Accept": "application/json", **headers}, method="GET")
+        open_url = _stream_opener(url, local=local, headers=headers)
+        with open_url(request, timeout=timeout_sec) as response:
+            report["status_code"] = response.status
+            if response.status != 200:
+                report["error"] = f"Provider HTTP {response.status}."
+                return report
+            body = _load_stream_json(response.read().decode("utf-8"))
+    except ProviderConfigError as exc:
+        report["error"] = str(exc)
+        return report
+    except HTTPError as exc:
+        with suppress(OSError, HTTPException):
+            exc.close()
+        report.update(status_code=exc.code, error=f"Provider HTTP {exc.code}.")
+        return report
+    except (OSError, HTTPException):
+        report["error"] = "Provider health request failed."
+        return report
+    except (ValueError, RecursionError):
+        report["error"] = "Invalid provider health response or request."
+        return report
+
+    models = body.get("models" if local else "data") if isinstance(body, Mapping) else None
+    if not isinstance(models, list) or body.get("error") is not None:
+        report["error"] = "Provider health response did not contain a model list."
+    elif local:
+        def with_default_tag(name: str) -> str:
+            return name if ":" in name.rsplit("/", 1)[-1] else f"{name}:latest"
+
+        requested = with_default_tag(config.model)
+        models_found = any(
+            isinstance(name, str) and with_default_tag(name) == requested
+            for item in models if isinstance(item, Mapping) for name in (item.get("name"), item.get("model"))
+        )
+        report.update(ok=models_found, model_present=models_found)
+        if not models_found:
+            report["error"] = "Configured Ollama model is not listed."
+    else:
+        report["ok"] = True
+    return report

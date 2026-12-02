@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 from pathlib import Path
+import subprocess
 import sys
+from tempfile import TemporaryDirectory
+from textwrap import dedent
 import unittest
 
 _SCRIPT_PATH = Path(__file__).resolve().parent.parent / "scripts" / "check.py"
@@ -82,6 +86,50 @@ class CheckRunnerTests(unittest.TestCase):
         self.assertIn("tests.test_benchmark_stage0", bench_only)
         self.assertIn("tests.test_benchmark_runner_boundaries", bench_only)
         self.assertTrue(all(module.startswith("tests.test_benchmark_") for module in bench_only))
+
+    def test_offline_suite_isolates_git_config_overrides(self) -> None:
+        env = os.environ.copy()
+        env.update({
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": "core.hooksPath",
+            "GIT_CONFIG_PARAMETERS": "'offline.inherited=legacy'",
+            "GIT_CONFIG_VALUE_1": "unused-fixture-value",
+            "HIVO_OFFLINE_CHECK_FIXTURE": "preserved",
+        })
+        env.pop("GIT_CONFIG_VALUE_0", None)
+
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            tests_dir = root / "tests"
+            tests_dir.mkdir()
+            (tests_dir / "__init__.py").touch()
+            (tests_dir / "test_tools_git_fixture.py").write_text(dedent("""\
+                import os
+                from pathlib import Path
+                import subprocess
+                import unittest
+
+                class GitFixtureTest(unittest.TestCase):
+                    def test_git_can_initialize_fixture(self):
+                        repo = Path("fixture")
+                        repo.mkdir()
+                        result = subprocess.run(
+                            ["git", "init", "-q"], cwd=repo, capture_output=True, text=True,
+                        )
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertTrue((repo / ".git").is_dir())
+                        self.assertNotIn("GIT_CONFIG_COUNT", os.environ)
+                        self.assertNotIn("GIT_CONFIG_KEY_0", os.environ)
+                        self.assertNotIn("GIT_CONFIG_PARAMETERS", os.environ)
+                        self.assertNotIn("GIT_CONFIG_VALUE_1", os.environ)
+                        self.assertEqual(os.environ["HIVO_OFFLINE_CHECK_FIXTURE"], "preserved")
+                """), encoding="utf-8")
+            result = subprocess.run(
+                [sys.executable, str(_SCRIPT_PATH), "--repo-root", str(root), "--tools"],
+                env=env, capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("Ran 1 test", result.stderr)
 
 
 if __name__ == "__main__":

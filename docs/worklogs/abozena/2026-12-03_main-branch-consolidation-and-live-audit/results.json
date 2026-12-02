@@ -1,0 +1,982 @@
+{
+  "meta": {
+    "mode": "live",
+    "started_at_utc": "2026-12-02T23:13:11.481158+00:00",
+    "finished_at_utc": "2026-12-02T23:16:29.511096+00:00",
+    "git_head": "4a3dc391736fffdb1f4bf42f4fa220427403c243",
+    "engine_worktree_dirty": true,
+    "runner_sha256": "c5efe50b68c08c22fd9b41336f340ed5384b1d27b0c16f4f50c71ba1a117d17f",
+    "models": [
+      "qwen2.5-coder:3b",
+      "qwen3.5:2b-q4_K_M"
+    ],
+    "selected_cases": [
+      "M1",
+      "M2",
+      "M3",
+      "M4",
+      "M5",
+      "M6"
+    ],
+    "ollama_base_url": "http://127.0.0.1:11434",
+    "m1_first_token_basis": "First non-empty visible-text callback, from the start of chat_stream",
+    "m1_tokens_per_sec_basis": "Ollama completion tokens / end-to-end wall seconds",
+    "preflight": {
+      "v2_imports": "ok",
+      "native_chat_stream": true,
+      "models": {
+        "qwen2.5-coder:3b": {
+          "ready": true,
+          "digest": "f72c60cabf6237b07f6e632b2c48d533cef25eda2efbd34bed21c5e9c01e6225"
+        },
+        "qwen3.5:2b-q4_K_M": {
+          "ready": true,
+          "digest": "1e2d21a4f03ab9e4a9c1976a4b7e88f21de61d65f2c5485d8fde8942be73f1e7"
+        }
+      },
+      "sealed_docker_images": {
+        "sha256:d66e41ab79751eb5471a3adea9abb577cae45612ab0377c73a07a44ed580157a": {
+          "ready": true
+        },
+        "sha256:3498f59223f88719a9e0967e84f801157178371b12ecada084ac8ea6ce7d2036": {
+          "ready": true
+        }
+      }
+    },
+    "dossier": "2026-12-03_main-branch-consolidation-and-live-audit",
+    "reported_run": "final",
+    "source": "output/main-live-verification-final/results.json (gitignored raw run; cases copied unmodified)"
+  },
+  "summary": {
+    "total": 12,
+    "verified": 8,
+    "failed": 4,
+    "blocked": 0,
+    "skipped": 0,
+    "interrupted": 0,
+    "per_model": {
+      "qwen2.5-coder:3b": {
+        "total": 6,
+        "verified": 5,
+        "failed": 1,
+        "verified_cases": [
+          "M1",
+          "M2",
+          "M4",
+          "M5",
+          "M6"
+        ],
+        "failed_cases": [
+          "M3"
+        ]
+      },
+      "qwen3.5:2b-q4_K_M": {
+        "total": 6,
+        "verified": 3,
+        "failed": 3,
+        "verified_cases": [
+          "M1",
+          "M2",
+          "M4"
+        ],
+        "failed_cases": [
+          "M3",
+          "M5",
+          "M6"
+        ]
+      }
+    },
+    "m1_streaming": {
+      "qwen2.5-coder:3b": {
+        "first_token_latency_ms": 7416.949,
+        "elapsed_ms": 7779.757,
+        "delta_count": 41,
+        "prompt_tokens": 92,
+        "completion_tokens": 42,
+        "tokens_per_sec": 5.399
+      },
+      "qwen3.5:2b-q4_K_M": {
+        "first_token_latency_ms": 7731.711,
+        "elapsed_ms": 7956.481,
+        "delta_count": 30,
+        "prompt_tokens": 67,
+        "completion_tokens": 32,
+        "tokens_per_sec": 4.022
+      }
+    },
+    "swarm_token_usage": {
+      "M5/qwen2.5-coder:3b": {
+        "prompt_tokens": 20441,
+        "completion_tokens": 3605,
+        "total_tokens": 24046,
+        "elapsed_ms": 52255.8
+      },
+      "M6/qwen2.5-coder:3b": {
+        "prompt_tokens": 10322,
+        "completion_tokens": 1868,
+        "total_tokens": 12190,
+        "elapsed_ms": 20362.5
+      },
+      "M5/qwen3.5:2b-q4_K_M": {
+        "prompt_tokens": 17258,
+        "completion_tokens": 3923,
+        "total_tokens": 21181,
+        "elapsed_ms": 39795.7
+      },
+      "M6/qwen3.5:2b-q4_K_M": {
+        "prompt_tokens": 6718,
+        "completion_tokens": 4353,
+        "total_tokens": 11071,
+        "elapsed_ms": 30432.6
+      }
+    },
+    "swarm_layer_catches": {
+      "M5/qwen2.5-coder:3b": {
+        "layer1_syntax": 2,
+        "layer2_linker": 0,
+        "layer3_sandbox": 0,
+        "layer4_falsifier": 8,
+        "layer4_5_integration": 2,
+        "layer5_browser": 0
+      },
+      "M6/qwen2.5-coder:3b": {
+        "layer1_syntax": 0,
+        "layer2_linker": 1,
+        "layer3_sandbox": 0,
+        "layer4_falsifier": 0,
+        "layer4_5_integration": 0,
+        "layer5_browser": 0
+      },
+      "M5/qwen3.5:2b-q4_K_M": {
+        "layer1_syntax": 5,
+        "layer2_linker": 3,
+        "layer3_sandbox": 0,
+        "layer4_falsifier": 2,
+        "layer4_5_integration": 0,
+        "layer5_browser": 0
+      },
+      "M6/qwen3.5:2b-q4_K_M": {
+        "layer1_syntax": 5,
+        "layer2_linker": 0,
+        "layer3_sandbox": 0,
+        "layer4_falsifier": 0,
+        "layer4_5_integration": 0,
+        "layer5_browser": 0
+      }
+    },
+    "runs": {
+      "v1": {
+        "started_at_utc": "2026-12-02T23:02:56.305684+00:00",
+        "finished_at_utc": "2026-12-02T23:06:16.962663+00:00",
+        "runner_sha256": "339f5ee266068d1aca5ebfb1d36584045cb4396cb18327427402f6e2f2926409",
+        "summary": {
+          "total": 12,
+          "verified": 7,
+          "failed": 5,
+          "blocked": 0,
+          "skipped": 0,
+          "interrupted": 0
+        },
+        "per_model": {
+          "qwen2.5-coder:3b": {
+            "total": 6,
+            "verified": 4,
+            "failed": 2,
+            "verified_cases": [
+              "M1",
+              "M2",
+              "M4",
+              "M6"
+            ],
+            "failed_cases": [
+              "M3",
+              "M5"
+            ]
+          },
+          "qwen3.5:2b-q4_K_M": {
+            "total": 6,
+            "verified": 3,
+            "failed": 3,
+            "verified_cases": [
+              "M1",
+              "M3",
+              "M4"
+            ],
+            "failed_cases": [
+              "M2",
+              "M5",
+              "M6"
+            ]
+          }
+        },
+        "cases": [
+          {
+            "case_id": "M1",
+            "model": "qwen2.5-coder:3b",
+            "status": "verified",
+            "stop_reason": "stop",
+            "elapsed_ms": 5560.0,
+            "failed_unit": null,
+            "error": null
+          },
+          {
+            "case_id": "M2",
+            "model": "qwen2.5-coder:3b",
+            "status": "verified",
+            "stop_reason": "candidate_verified",
+            "elapsed_ms": 2523.4,
+            "failed_unit": null,
+            "error": null
+          },
+          {
+            "case_id": "M3",
+            "model": "qwen2.5-coder:3b",
+            "status": "failed",
+            "stop_reason": "leaf_check_failed",
+            "elapsed_ms": 4574.9,
+            "failed_unit": "producer",
+            "error": "No staged draft passed independent leaf acceptance."
+          },
+          {
+            "case_id": "M4",
+            "model": "qwen2.5-coder:3b",
+            "status": "verified",
+            "stop_reason": null,
+            "elapsed_ms": 997.7,
+            "failed_unit": null,
+            "error": null
+          },
+          {
+            "case_id": "M5",
+            "model": "qwen2.5-coder:3b",
+            "status": "failed",
+            "stop_reason": "completed",
+            "elapsed_ms": 46879.7,
+            "failed_unit": null,
+            "error": "Independent Python oracle rejected the artifact (exit 1)."
+          },
+          {
+            "case_id": "M6",
+            "model": "qwen2.5-coder:3b",
+            "status": "verified",
+            "stop_reason": "completed",
+            "elapsed_ms": 20477.8,
+            "failed_unit": null,
+            "error": null
+          },
+          {
+            "case_id": "M1",
+            "model": "qwen3.5:2b-q4_K_M",
+            "status": "verified",
+            "stop_reason": "stop",
+            "elapsed_ms": 3820.2,
+            "failed_unit": null,
+            "error": null
+          },
+          {
+            "case_id": "M2",
+            "model": "qwen3.5:2b-q4_K_M",
+            "status": "failed",
+            "stop_reason": "max_turns",
+            "elapsed_ms": 16943.5,
+            "failed_unit": null,
+            "error": "Worker reached max_worker_turns (6) without finishing."
+          },
+          {
+            "case_id": "M3",
+            "model": "qwen3.5:2b-q4_K_M",
+            "status": "verified",
+            "stop_reason": "completed",
+            "elapsed_ms": 10675.3,
+            "failed_unit": null,
+            "error": null
+          },
+          {
+            "case_id": "M4",
+            "model": "qwen3.5:2b-q4_K_M",
+            "status": "verified",
+            "stop_reason": null,
+            "elapsed_ms": 1283.9,
+            "failed_unit": null,
+            "error": null
+          },
+          {
+            "case_id": "M5",
+            "model": "qwen3.5:2b-q4_K_M",
+            "status": "failed",
+            "stop_reason": "completed",
+            "elapsed_ms": 56583.8,
+            "failed_unit": null,
+            "error": "Independent Python oracle rejected the artifact (exit 1)."
+          },
+          {
+            "case_id": "M6",
+            "model": "qwen3.5:2b-q4_K_M",
+            "status": "failed",
+            "stop_reason": "leaf_verification_failed",
+            "elapsed_ms": 22158.8,
+            "failed_unit": "index.html",
+            "error": "External script '<script src=\"app.js\">' lacks 'defer' (and is neither type='module' nor placed at the end of <body>)."
+          }
+        ]
+      },
+      "v2": {
+        "started_at_utc": "2026-12-02T23:07:58.311123+00:00",
+        "finished_at_utc": "2026-12-02T23:11:59.118458+00:00",
+        "runner_sha256": "c8bd9304d8c05ee921b3bad850114f3a4cfd4197dce8dbd99c0a3ed46ad90850",
+        "summary": {
+          "total": 12,
+          "verified": 9,
+          "failed": 3,
+          "blocked": 0,
+          "skipped": 0,
+          "interrupted": 0
+        },
+        "per_model": {
+          "qwen2.5-coder:3b": {
+            "total": 6,
+            "verified": 5,
+            "failed": 1,
+            "verified_cases": [
+              "M1",
+              "M2",
+              "M4",
+              "M5",
+              "M6"
+            ],
+            "failed_cases": [
+              "M3"
+            ]
+          },
+          "qwen3.5:2b-q4_K_M": {
+            "total": 6,
+            "verified": 4,
+            "failed": 2,
+            "verified_cases": [
+              "M1",
+              "M2",
+              "M3",
+              "M4"
+            ],
+            "failed_cases": [
+              "M5",
+              "M6"
+            ]
+          }
+        },
+        "cases": [
+          {
+            "case_id": "M1",
+            "model": "qwen2.5-coder:3b",
+            "status": "verified",
+            "stop_reason": "stop",
+            "elapsed_ms": 9291.5,
+            "failed_unit": null,
+            "error": null
+          },
+          {
+            "case_id": "M2",
+            "model": "qwen2.5-coder:3b",
+            "status": "verified",
+            "stop_reason": "candidate_verified",
+            "elapsed_ms": 3004.8,
+            "failed_unit": null,
+            "error": null
+          },
+          {
+            "case_id": "M3",
+            "model": "qwen2.5-coder:3b",
+            "status": "failed",
+            "stop_reason": "leaf_check_failed",
+            "elapsed_ms": 9392.7,
+            "failed_unit": "producer",
+            "error": "No staged draft passed independent leaf acceptance."
+          },
+          {
+            "case_id": "M4",
+            "model": "qwen2.5-coder:3b",
+            "status": "verified",
+            "stop_reason": null,
+            "elapsed_ms": 1069.7,
+            "failed_unit": null,
+            "error": null
+          },
+          {
+            "case_id": "M5",
+            "model": "qwen2.5-coder:3b",
+            "status": "verified",
+            "stop_reason": "completed",
+            "elapsed_ms": 79886.8,
+            "failed_unit": null,
+            "error": null
+          },
+          {
+            "case_id": "M6",
+            "model": "qwen2.5-coder:3b",
+            "status": "verified",
+            "stop_reason": "completed",
+            "elapsed_ms": 22463.2,
+            "failed_unit": null,
+            "error": null
+          },
+          {
+            "case_id": "M1",
+            "model": "qwen3.5:2b-q4_K_M",
+            "status": "verified",
+            "stop_reason": "stop",
+            "elapsed_ms": 8789.1,
+            "failed_unit": null,
+            "error": null
+          },
+          {
+            "case_id": "M2",
+            "model": "qwen3.5:2b-q4_K_M",
+            "status": "verified",
+            "stop_reason": "candidate_verified",
+            "elapsed_ms": 14870.2,
+            "failed_unit": null,
+            "error": null
+          },
+          {
+            "case_id": "M3",
+            "model": "qwen3.5:2b-q4_K_M",
+            "status": "verified",
+            "stop_reason": "completed",
+            "elapsed_ms": 10754.8,
+            "failed_unit": null,
+            "error": null
+          },
+          {
+            "case_id": "M4",
+            "model": "qwen3.5:2b-q4_K_M",
+            "status": "verified",
+            "stop_reason": null,
+            "elapsed_ms": 1156.2,
+            "failed_unit": null,
+            "error": null
+          },
+          {
+            "case_id": "M5",
+            "model": "qwen3.5:2b-q4_K_M",
+            "status": "failed",
+            "stop_reason": "leaf_verification_failed",
+            "elapsed_ms": 41564.3,
+            "failed_unit": "cli_squares.py",
+            "error": "Module 'cli_squares.py' redefines/mocks upstream function(s) ['validate_int', 'square_sum'] already exported by declared dependency 'square_core.py'; remove inline mocks/duplicates and import from 'square_core'.; Module 'cli_squares.py' declares upstream dependency 'square_core.py' (exports: validate_int, square_sum, main, print_result) but never imports it; add 'from square_core import ...' and delegate to 'square_core.py' instead of mocking or duplicating upstream logic."
+          },
+          {
+            "case_id": "M6",
+            "model": "qwen3.5:2b-q4_K_M",
+            "status": "failed",
+            "stop_reason": "leaf_verification_failed",
+            "elapsed_ms": 27299.4,
+            "failed_unit": "index.html",
+            "error": "HTML 'index.html' is missing required element id(s) specified in Module Responsibility: '#count', '#increment', '#add-task', '#tasks' (use the exact specified id attributes).; HTML 'index.html' is missing a <label for=\"...\"> (or wrapping <label>) for required labeled control(s): '#task-input'."
+          }
+        ]
+      },
+      "final": {
+        "started_at_utc": "2026-12-02T23:13:11.481158+00:00",
+        "finished_at_utc": "2026-12-02T23:16:29.511096+00:00",
+        "runner_sha256": "c5efe50b68c08c22fd9b41336f340ed5384b1d27b0c16f4f50c71ba1a117d17f",
+        "summary": {
+          "total": 12,
+          "verified": 8,
+          "failed": 4,
+          "blocked": 0,
+          "skipped": 0,
+          "interrupted": 0
+        },
+        "per_model": {
+          "qwen2.5-coder:3b": {
+            "total": 6,
+            "verified": 5,
+            "failed": 1,
+            "verified_cases": [
+              "M1",
+              "M2",
+              "M4",
+              "M5",
+              "M6"
+            ],
+            "failed_cases": [
+              "M3"
+            ]
+          },
+          "qwen3.5:2b-q4_K_M": {
+            "total": 6,
+            "verified": 3,
+            "failed": 3,
+            "verified_cases": [
+              "M1",
+              "M2",
+              "M4"
+            ],
+            "failed_cases": [
+              "M3",
+              "M5",
+              "M6"
+            ]
+          }
+        },
+        "cases": [
+          {
+            "case_id": "M1",
+            "model": "qwen2.5-coder:3b",
+            "status": "verified",
+            "stop_reason": "stop",
+            "elapsed_ms": 7779.8,
+            "failed_unit": null,
+            "error": null
+          },
+          {
+            "case_id": "M2",
+            "model": "qwen2.5-coder:3b",
+            "status": "verified",
+            "stop_reason": "candidate_verified",
+            "elapsed_ms": 2580.2,
+            "failed_unit": null,
+            "error": null
+          },
+          {
+            "case_id": "M3",
+            "model": "qwen2.5-coder:3b",
+            "status": "failed",
+            "stop_reason": "leaf_check_failed",
+            "elapsed_ms": 8484.9,
+            "failed_unit": "producer",
+            "error": "No staged draft passed independent leaf acceptance."
+          },
+          {
+            "case_id": "M4",
+            "model": "qwen2.5-coder:3b",
+            "status": "verified",
+            "stop_reason": null,
+            "elapsed_ms": 944.0,
+            "failed_unit": null,
+            "error": null
+          },
+          {
+            "case_id": "M5",
+            "model": "qwen2.5-coder:3b",
+            "status": "verified",
+            "stop_reason": "completed",
+            "elapsed_ms": 52255.8,
+            "failed_unit": null,
+            "error": null
+          },
+          {
+            "case_id": "M6",
+            "model": "qwen2.5-coder:3b",
+            "status": "verified",
+            "stop_reason": "completed",
+            "elapsed_ms": 20362.5,
+            "failed_unit": null,
+            "error": null
+          },
+          {
+            "case_id": "M1",
+            "model": "qwen3.5:2b-q4_K_M",
+            "status": "verified",
+            "stop_reason": "stop",
+            "elapsed_ms": 7956.5,
+            "failed_unit": null,
+            "error": null
+          },
+          {
+            "case_id": "M2",
+            "model": "qwen3.5:2b-q4_K_M",
+            "status": "verified",
+            "stop_reason": "candidate_verified",
+            "elapsed_ms": 9670.8,
+            "failed_unit": null,
+            "error": null
+          },
+          {
+            "case_id": "M3",
+            "model": "qwen3.5:2b-q4_K_M",
+            "status": "failed",
+            "stop_reason": "leaf_check_failed",
+            "elapsed_ms": 10792.7,
+            "failed_unit": "consumer",
+            "error": "No staged draft passed independent leaf acceptance."
+          },
+          {
+            "case_id": "M4",
+            "model": "qwen3.5:2b-q4_K_M",
+            "status": "verified",
+            "stop_reason": null,
+            "elapsed_ms": 963.0,
+            "failed_unit": null,
+            "error": null
+          },
+          {
+            "case_id": "M5",
+            "model": "qwen3.5:2b-q4_K_M",
+            "status": "failed",
+            "stop_reason": "leaf_verification_failed",
+            "elapsed_ms": 39795.7,
+            "failed_unit": "cli_squares.py",
+            "error": "Module 'cli_squares.py' redefines/mocks upstream function(s) ['validate_int', 'square_sum', 'print_result'] already exported by declared dependency 'square_core.py'; remove inline mocks/duplicates and import from 'square_core'."
+          },
+          {
+            "case_id": "M6",
+            "model": "qwen3.5:2b-q4_K_M",
+            "status": "failed",
+            "stop_reason": "leaf_verification_failed",
+            "elapsed_ms": 30432.6,
+            "failed_unit": "index.html",
+            "error": "External script '<script src=\"app.js\">' lacks 'defer' (and is neither type='module' nor placed at the end of <body>).; Duplicate HTML id attribute(s) 'task-input': every element id in an HTML document must be unique so document.getElementById(...) targets the intended element."
+          }
+        ]
+      }
+    },
+    "note": "N=12 case runs per run, single trial per case; descriptive only. Runs v1 and v2 used earlier runner revisions (different runner_sha256) that were not retained; only 'final' is the reported cohort."
+  },
+  "cases": [
+    {
+      "case_id": "M1",
+      "name": "Live bilingual streaming",
+      "model": "qwen2.5-coder:3b",
+      "status": "verified",
+      "error": null,
+      "stop_reason": "stop",
+      "first_token_latency_ms": 7416.9495,
+      "elapsed_ms": 7779.7575,
+      "delta_count": 41,
+      "prompt_tokens": 92,
+      "completion_tokens": 42,
+      "tokens_per_sec": 5.39862585691135,
+      "has_english": true,
+      "has_arabic": true,
+      "think_tag_leak": false,
+      "wall_elapsed_ms": 7808.069
+    },
+    {
+      "case_id": "M2",
+      "name": "Direct single-file synthesis",
+      "model": "qwen2.5-coder:3b",
+      "status": "verified",
+      "stop_reason": "candidate_verified",
+      "artifact_sha256": "ea03301a10cb0024f44f0a407930e5b98da2d6f9fe548cd2b9b0b916729f6118",
+      "elapsed_ms": 2580.1953999325633,
+      "prompt_tokens": 183,
+      "completion_tokens": 201,
+      "error": null,
+      "engine_status": "verified",
+      "oracle": "Valid and invalid CLI arguments in sealed Docker subprocesses",
+      "installed_artifacts_verified": true,
+      "wall_elapsed_ms": 3283.0306
+    },
+    {
+      "case_id": "M3",
+      "name": "Multi-file dependency DAG",
+      "model": "qwen2.5-coder:3b",
+      "status": "failed",
+      "stop_reason": "leaf_check_failed",
+      "error": "No staged draft passed independent leaf acceptance.",
+      "elapsed_ms": 8484.909200109541,
+      "artifact_sha256": {},
+      "failed_leaf": "producer",
+      "rolled_back": [],
+      "rollback_conflicts": [],
+      "leaf_results": {
+        "producer": {
+          "status": "failed",
+          "stop_reason": "max_turns",
+          "artifact_sha256": null,
+          "elapsed_ms": 8463.13269995153,
+          "prompt_tokens": 2237,
+          "completion_tokens": 790,
+          "error": "Worker reached max_worker_turns (6) without finishing."
+        }
+      },
+      "verified_leaves": [],
+      "engine_status": "failed",
+      "oracle": "Producer and consumer leaf checks, CLI integration, and dependency substitution in sealed Docker",
+      "installed_artifacts_verified": null,
+      "wall_elapsed_ms": 8485.5022
+    },
+    {
+      "case_id": "M4",
+      "name": "Targeted brownfield line repair",
+      "model": "qwen2.5-coder:3b",
+      "status": "verified",
+      "error": null,
+      "stop_reason": null,
+      "elapsed_ms": 944.011399988085,
+      "authorized_lines": [
+        6,
+        7
+      ],
+      "source_sha256": "72f026cf7437b2d1af9fa13d666f894fbbca390a5629e03cf3bed001bc9855ba",
+      "artifact_sha256": "00c7d861e269db824214095bb02f0daf2c871d0736f391d5187a2e3ef56bfa73",
+      "attempt_outcomes": [
+        "accepted"
+      ],
+      "engine_status": "verified",
+      "oracle": "Exact host byte comparison outside the approved line range and sealed Docker behavior checks",
+      "installed_artifacts_verified": true,
+      "wall_elapsed_ms": 1506.8928
+    },
+    {
+      "case_id": "M5",
+      "name": "Python project swarm",
+      "model": "qwen2.5-coder:3b",
+      "status": "verified",
+      "stop_reason": "completed",
+      "failed_module": null,
+      "role_calls": {
+        "topology_planner": 0,
+        "interface_architect": 0,
+        "spec_checklist": 2,
+        "leaf_builder": 2,
+        "adversarial_falsifier": 2,
+        "function_falsifier": 0,
+        "integration_verifier": 2,
+        "failure_arbitrator": 4,
+        "browser_interaction_author": 0,
+        "root_cause_diagnostician": 0,
+        "diagnostic_repair": 10
+      },
+      "layer_catches": {
+        "layer1_syntax": 2,
+        "layer2_linker": 0,
+        "layer3_sandbox": 0,
+        "layer4_falsifier": 8,
+        "layer4_5_integration": 2,
+        "layer5_browser": 0
+      },
+      "artifact_sha256": {
+        "square_core.py": "4bb1a75478ee2e55d8c283bc21158b2c29039924edd574a1014d168fb2cbe0b4",
+        "cli_squares.py": "b38002c0a0e08ea44c8ebcccd851b5799ea3edb2c0c15a6b5f4917461d616575"
+      },
+      "prompt_tokens": 20441,
+      "completion_tokens": 3605,
+      "total_tokens": 24046,
+      "elapsed_ms": 52255.78760006465,
+      "error": null,
+      "engine_status": "verified",
+      "oracle": "Independent valid and invalid CLI invocations in sealed Docker",
+      "installed_artifacts_verified": true,
+      "wall_elapsed_ms": 52908.2661
+    },
+    {
+      "case_id": "M6",
+      "name": "Interactive web swarm with Chromium",
+      "model": "qwen2.5-coder:3b",
+      "status": "verified",
+      "stop_reason": "completed",
+      "failed_module": null,
+      "role_calls": {
+        "topology_planner": 0,
+        "interface_architect": 0,
+        "spec_checklist": 3,
+        "leaf_builder": 3,
+        "adversarial_falsifier": 0,
+        "function_falsifier": 0,
+        "integration_verifier": 0,
+        "failure_arbitrator": 0,
+        "browser_interaction_author": 1,
+        "root_cause_diagnostician": 0,
+        "diagnostic_repair": 1
+      },
+      "layer_catches": {
+        "layer1_syntax": 0,
+        "layer2_linker": 1,
+        "layer3_sandbox": 0,
+        "layer4_falsifier": 0,
+        "layer4_5_integration": 0,
+        "layer5_browser": 0
+      },
+      "artifact_sha256": {
+        "index.html": "6b217ae454abd55f1ca3b46b73dd0627a4569e00a5421cf17f13cf5c189d2364",
+        "styles.css": "90744dd62c730b5c891971f57e9c1b3f5ab851bd43d3e58a8887dec60e108b4f",
+        "app.js": "461aac5cde6c303ee1b064d53fda869237660f76885de7ea992c378cba547bf6"
+      },
+      "prompt_tokens": 10322,
+      "completion_tokens": 1868,
+      "total_tokens": 12190,
+      "elapsed_ms": 20362.45059990324,
+      "error": null,
+      "engine_status": "verified",
+      "oracle": "Sealed Layer 5 Chromium and a host-authored counter/task smoke sequence on the installed bytes",
+      "installed_artifacts_verified": true,
+      "wall_elapsed_ms": 22646.366
+    },
+    {
+      "case_id": "M1",
+      "name": "Live bilingual streaming",
+      "model": "qwen3.5:2b-q4_K_M",
+      "status": "verified",
+      "error": null,
+      "stop_reason": "stop",
+      "first_token_latency_ms": 7731.7106,
+      "elapsed_ms": 7956.4812,
+      "delta_count": 30,
+      "prompt_tokens": 67,
+      "completion_tokens": 32,
+      "tokens_per_sec": 4.021878415297456,
+      "has_english": true,
+      "has_arabic": true,
+      "think_tag_leak": false,
+      "wall_elapsed_ms": 7975.4523
+    },
+    {
+      "case_id": "M2",
+      "name": "Direct single-file synthesis",
+      "model": "qwen3.5:2b-q4_K_M",
+      "status": "verified",
+      "stop_reason": "candidate_verified",
+      "artifact_sha256": "8ada3b07fb235419fd626c4c38f434a4e1d62d44dd8addd6a6eb677756bffd76",
+      "elapsed_ms": 9670.75869999826,
+      "prompt_tokens": 1165,
+      "completion_tokens": 1174,
+      "error": null,
+      "engine_status": "verified",
+      "oracle": "Valid and invalid CLI arguments in sealed Docker subprocesses",
+      "installed_artifacts_verified": true,
+      "wall_elapsed_ms": 10507.1651
+    },
+    {
+      "case_id": "M3",
+      "name": "Multi-file dependency DAG",
+      "model": "qwen3.5:2b-q4_K_M",
+      "status": "failed",
+      "stop_reason": "leaf_check_failed",
+      "error": "No staged draft passed independent leaf acceptance.",
+      "elapsed_ms": 10792.696200078353,
+      "artifact_sha256": {},
+      "failed_leaf": "consumer",
+      "rolled_back": [
+        "slug_utils.py"
+      ],
+      "rollback_conflicts": [],
+      "leaf_results": {
+        "producer": {
+          "status": "verified",
+          "stop_reason": "candidate_verified",
+          "artifact_sha256": "2a06c040073f21a04de12e765cf0ec35c0d1b1996d8dd805231a51efe0d4560e",
+          "elapsed_ms": 2260.6581998988986,
+          "prompt_tokens": 274,
+          "completion_tokens": 211,
+          "error": null
+        },
+        "consumer": {
+          "status": "failed",
+          "stop_reason": "max_turns",
+          "artifact_sha256": null,
+          "elapsed_ms": 7870.208399835974,
+          "prompt_tokens": 4418,
+          "completion_tokens": 484,
+          "error": "Worker reached max_worker_turns (6) without finishing."
+        }
+      },
+      "verified_leaves": [],
+      "engine_status": "failed",
+      "oracle": "Producer and consumer leaf checks, CLI integration, and dependency substitution in sealed Docker",
+      "installed_artifacts_verified": null,
+      "wall_elapsed_ms": 10793.3096
+    },
+    {
+      "case_id": "M4",
+      "name": "Targeted brownfield line repair",
+      "model": "qwen3.5:2b-q4_K_M",
+      "status": "verified",
+      "error": null,
+      "stop_reason": null,
+      "elapsed_ms": 962.974000023678,
+      "authorized_lines": [
+        6,
+        7
+      ],
+      "source_sha256": "72f026cf7437b2d1af9fa13d666f894fbbca390a5629e03cf3bed001bc9855ba",
+      "artifact_sha256": "00c7d861e269db824214095bb02f0daf2c871d0736f391d5187a2e3ef56bfa73",
+      "attempt_outcomes": [
+        "accepted"
+      ],
+      "engine_status": "verified",
+      "oracle": "Exact host byte comparison outside the approved line range and sealed Docker behavior checks",
+      "installed_artifacts_verified": true,
+      "wall_elapsed_ms": 1593.206
+    },
+    {
+      "case_id": "M5",
+      "name": "Python project swarm",
+      "model": "qwen3.5:2b-q4_K_M",
+      "status": "failed",
+      "stop_reason": "leaf_verification_failed",
+      "failed_module": "cli_squares.py",
+      "role_calls": {
+        "topology_planner": 0,
+        "interface_architect": 0,
+        "spec_checklist": 2,
+        "leaf_builder": 2,
+        "adversarial_falsifier": 1,
+        "function_falsifier": 0,
+        "integration_verifier": 0,
+        "failure_arbitrator": 1,
+        "browser_interaction_author": 0,
+        "root_cause_diagnostician": 0,
+        "diagnostic_repair": 8
+      },
+      "layer_catches": {
+        "layer1_syntax": 5,
+        "layer2_linker": 3,
+        "layer3_sandbox": 0,
+        "layer4_falsifier": 2,
+        "layer4_5_integration": 0,
+        "layer5_browser": 0
+      },
+      "artifact_sha256": {},
+      "prompt_tokens": 17258,
+      "completion_tokens": 3923,
+      "total_tokens": 21181,
+      "elapsed_ms": 39795.68470013328,
+      "error": "Module 'cli_squares.py' redefines/mocks upstream function(s) ['validate_int', 'square_sum', 'print_result'] already exported by declared dependency 'square_core.py'; remove inline mocks/duplicates and import from 'square_core'.",
+      "engine_status": "failed",
+      "oracle": "Independent valid and invalid CLI invocations in sealed Docker",
+      "installed_artifacts_verified": null,
+      "wall_elapsed_ms": 39796.4513
+    },
+    {
+      "case_id": "M6",
+      "name": "Interactive web swarm with Chromium",
+      "model": "qwen3.5:2b-q4_K_M",
+      "status": "failed",
+      "stop_reason": "leaf_verification_failed",
+      "failed_module": "index.html",
+      "role_calls": {
+        "topology_planner": 0,
+        "interface_architect": 0,
+        "spec_checklist": 1,
+        "leaf_builder": 1,
+        "adversarial_falsifier": 0,
+        "function_falsifier": 0,
+        "integration_verifier": 0,
+        "failure_arbitrator": 0,
+        "browser_interaction_author": 0,
+        "root_cause_diagnostician": 0,
+        "diagnostic_repair": 4
+      },
+      "layer_catches": {
+        "layer1_syntax": 5,
+        "layer2_linker": 0,
+        "layer3_sandbox": 0,
+        "layer4_falsifier": 0,
+        "layer4_5_integration": 0,
+        "layer5_browser": 0
+      },
+      "artifact_sha256": {},
+      "prompt_tokens": 6718,
+      "completion_tokens": 4353,
+      "total_tokens": 11071,
+      "elapsed_ms": 30432.646200060844,
+      "error": "External script '<script src=\"app.js\">' lacks 'defer' (and is neither type='module' nor placed at the end of <body>).; Duplicate HTML id attribute(s) 'task-input': every element id in an HTML document must be unique so document.getElementById(...) targets the intended element.",
+      "engine_status": "failed",
+      "oracle": "Sealed Layer 5 Chromium and a host-authored counter/task smoke sequence on the installed bytes",
+      "installed_artifacts_verified": null,
+      "wall_elapsed_ms": 30433.3881
+    }
+  ]
+}

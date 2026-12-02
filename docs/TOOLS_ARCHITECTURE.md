@@ -18,12 +18,16 @@
 | [`code_intel.py`](../hivo/tools/code_intel.py) | Structural navigation & symbol outlines | `code_intel` (`repo_map`, `outline`, `find_symbol`, `find_references`) using Python `ast` (with regex fallback on `SyntaxError`) and `{}` brace-depth tracking for JS/TS/Go/Rust/C/C++/Java, emitting `start_anchor`/`end_anchor` |
 | [`exec_tool.py`](../hivo/tools/exec_tool.py) | Safe non-interactive command execution | `run_command`, `build_sanitized_env` — `stdin=DEVNULL`, unquoted shell-operator guard, path/secret checks across args/`--flag=value`/`git <rev>:<path>`, `timeout_sec` process-tree kill, separate `stdout`/`stderr`, head+tail truncation + `@scratch/` overflow offload |
 | [`checkpoint_tool.py`](../hivo/tools/checkpoint_tool.py) | External content-addressed workspace snapshots & rollback | `checkpoint` (`create`, `restore`, `list`) stored under `@scratch/`, streaming 64 KiB SHA-256 hashing, symlink skipping, tree-hash verification, `protected_paths` safety |
+| [`vcs_tool.py`](../hivo/tools/vcs_tool.py) | **Opt-in** read-only Git inspection (not in `ALL_TOOLS`/`CORE_TOOLS`; pass the spec as an extra tool) | `GIT_STATUS_SPEC` (`git_status`: branch + changes, optional `path`/`include_untracked`), `GET_DIFF_SPEC` (`get_diff`: bounded unified diff, `staged`, `max_lines`). Both are `effect="read"`, `model_tier="orchestrator_only"`, exclude blocked secret paths, require a Git worktree at `workspace_root`, and run Git with a sanitized environment (no global/system config, `GIT_TERMINAL_PROMPT=0`, `GIT_CONFIG_*` overrides that neutralize local `filter.*` clean/process commands and `core.fsmonitor`). Status overflow is reported via an `@scratch/` hint |
+| [`process_tool.py`](../hivo/tools/process_tool.py) | **Opt-in** workspace-scoped management of non-interactive background commands | `MANAGE_PROCESS_SPEC` / `make_manage_process_spec(manager)` (`manage_process`, actions `start`, `status`, `logs`, `stop`, `list`), `ProcessManager` (concurrency cap, logs under an external non-redirected scratch `tool_logs/` directory, owned process-group / Windows Job Object cleanup, `atexit` close of the default manager) |
 | [`orchestration.py`](../hivo/tools/orchestration.py) | Orchestrator-only control tools | `PlanState`, `update_plan`, `dispatch_worker`, `ask_user` |
 | [`hooks.py`](../hivo/tools/hooks.py) | Pre-tool and post-edit hook seams | `HookRegistry` (`pre_tool`, `post_edit`), `run_post_edit_sensors` |
 | [`protocol.py`](../hivo/tools/protocol.py) | 3-mode model tool-call protocol adapter | `ToolProtocolAdapter` (`native`, `grammar_json`, `xml_tags`), `ParsedToolCall`, `build_grammar_json_schema`, `build_gbnf_grammar` (per-tool `args_<idx>` schema-constrained GBNF), `execute_and_format` |
 | [`profile.py`](../hivo/tools/profile.py) | Data-driven tool profile config & drift fingerprinting | `ToolProfile` (`ModelProfile` alias), `ENGINE_VERSION`, `load_tool_profile`, `save_tool_profile`, `compute_tool_schema_hash`, `stamp_profile_fingerprint`, `check_profile_drift` (tolerant of unknown YAML keys, zero model-family string branches) |
 | [`registry.py`](../hivo/tools/registry.py) | Strict allowlist registry, role profiles, schema export & `ToolBinding` | `ALL_TOOLS` / `CORE_TOOLS` (15 specs), `ROLE_PROFILES`, `build_profile_tools`, `ToolBinding`, `create_tool_binding`, `ToolBinding.spawn_worker_binding`, `export_openai_tools`, `serialize_openai_tools`, `execute_tool` |
-| [`__init__.py`](../hivo/tools/__init__.py) | Public package surface | Re-exports all stable primitives, error codes, registry/binding APIs, protocol adapters, profiles, and hooks |
+| [`__init__.py`](../hivo/tools/__init__.py) | Public package surface | Re-exports all stable primitives, error codes, registry/binding APIs, protocol adapters, profiles, hooks, and the opt-in `GIT_STATUS_SPEC`, `GET_DIFF_SPEC`, `MANAGE_PROCESS_SPEC`, `ProcessManager`, `make_manage_process_spec` |
+
+> **Opt-in boundary:** `git_status`, `get_diff` and `manage_process` are exported specs, not registry members: the default registry stays at 15 specs and the built-in `ROLE_PROFILES` are unchanged. A host must add them explicitly (for example via `extra_orchestrator_tools`). The offline tests exercise them; no live-model run has used them.
 
 ---
 
@@ -69,7 +73,7 @@ Stable `error_code` constants (`hivo/tools/base.py`): `TOOL_SCHEMA_ERROR`, `EDIT
 
 ## 3. Standalone Offline Test Suite
 
-All tool contracts are verified offline (zero LLM calls) across 8 test modules:
+All tool contracts are verified offline (zero LLM calls) across the `test_tools_*.py` modules, including [`tests/test_tools_vcs_and_process.py`](../tests/test_tools_vcs_and_process.py) for the opt-in Git and process tools:
 
 ```powershell
 python -m unittest discover -s tests -p "test_tools_*.py" -v

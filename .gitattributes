@@ -16,6 +16,11 @@ evidence/agiss-swarm-research/**/*.json text eol=lf
 evidence/agiss-swarm-research/**/*.html text eol=lf
 evidence/agiss-swarm-research/**/*.py text eol=lf
 evidence/agiss-swarm-research/**/*.png binary
+evidence/asymmetric-decomposition-scaling/**/*.md text eol=lf
+evidence/asymmetric-decomposition-scaling/**/*.json text eol=lf
+evidence/asymmetric-decomposition-scaling/**/*.js text eol=lf
+evidence/asymmetric-decomposition-scaling/**/*.html text eol=lf
+evidence/asymmetric-decomposition-scaling/**/*.png binary
 AGENTS.md text eol=lf
 CLAUDE.md text eol=lf
 hivo/*/AGENTS.md text eol=lf

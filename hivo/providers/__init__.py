@@ -5,12 +5,20 @@ from .clients import (
     OllamaClient,
     OpenAICompatClient,
     RawHttpResponse,
+    StreamTransportFn,
     create_client,
     extract_rate_limit_headers,
     normalize_tool_calls,
+    probe_endpoint_health,
     strip_think_blocks,
 )
 from .env import load_dotenv, resolve_api_key
+from .streaming import (
+    ProviderStreamInterruptedError,
+    ThinkTagStreamFilter,
+    ToolCallStreamAssembler,
+    Utf8ChunkDecoder,
+)
 from .types import (
     DEFAULT_OLLAMA_BASE_URL,
     MAX_LOCAL_WORKER_CTX,
@@ -39,10 +47,15 @@ __all__ = [
     "OpenAICompatClient",
     "ProviderConfigError",
     "ProviderError",
+    "ProviderStreamInterruptedError",
     "ProviderType",
     "RawHttpResponse",
+    "StreamTransportFn",
     "StructuredMode",
+    "ThinkTagStreamFilter",
     "TokenUsage",
+    "ToolCallStreamAssembler",
+    "Utf8ChunkDecoder",
     "cerebras_orchestrator",
     "create_client",
     "extract_rate_limit_headers",
@@ -53,6 +66,7 @@ __all__ = [
     "nvidia_nim_orchestrator",
     "ollama_worker",
     "openrouter_orchestrator",
+    "probe_endpoint_health",
     "resolve_api_key",
     "strip_think_blocks",
 ]

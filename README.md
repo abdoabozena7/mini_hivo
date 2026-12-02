@@ -8,15 +8,26 @@ Mini Hivo is an **asymmetric two-tier coding-agent architecture (v2)** that pair
 
 ---
 
+## Two-Branch Repository Guide
+
+| Branch | Contents | Relationship |
+| :--- | :--- | :--- |
+| **`main`** | The standalone, headless **v2 engine**: `hivo/tools/`, `hivo/providers/` (including `chat_stream` SSE/NDJSON streaming), `hivo/hybrid/` (including the 5-layer swarm verifiers, `contract_completeness` $\kappa$ scorer and obligation/packet checks), `hivo/benchmarks/` and the benchmark suites, plus the offline gate (`scripts/check.py`) and live verification runner. No GUI code. | Source of truth for the engine; the offline gate (`python scripts/check.py`) and the live matrix runner target this branch. |
+| **`feat/studio-gui`** | The full **React 19 + Tauri v2 Desktop & Web Studio GUI**. | Builds directly on `main`: it consumes the engine above and adds the Studio front end. Engine changes land on `main` first. |
+
+Develop and verify engine work on `main`-based branches; keep Studio GUI work on `feat/studio-gui`.
+
+---
+
 ## Architecture (Active v2 Codebase)
 
 Mini Hivo is built as four stdlib-first Python packages under `hivo/`:
 
 | Package | Responsibility | Key Entrypoints / Specs |
 | :--- | :--- | :--- |
-| [`hivo/tools/`](hivo/tools/) | Standalone framework-free tool layer: Hashline `edit_file`, AST/brace `code_intel`, `@scratch/` checkpoints, `run_command` confinement, `ToolProtocolAdapter` (`native` / `grammar_json` / GBNF / `xml_tags`), static `ToolBinding`, and `spawn_worker_binding()` fencing | [`docs/TOOLS_ARCHITECTURE.md`](docs/TOOLS_ARCHITECTURE.md) |
-| [`hivo/providers/`](hivo/providers/) | Stdlib-only (`urllib.request`) provider-agnostic transport for OpenAI-compatible cloud endpoints (`groq`, `nvidia`, `openrouter`, `cerebras`, `gemini`) and local Ollama, with `.env` secret isolation, `<think>`/`reasoning_content` telemetry stripping, and deadline-clamped `429`/`5xx` backoff | [`docs/ORCHESTRATION_ARCHITECTURE.md`](docs/ORCHESTRATION_ARCHITECTURE.md), [`docs/HYBRID_MODEL_STRATEGY.md`](docs/HYBRID_MODEL_STRATEGY.md) |
-| [`hivo/hybrid/`](hivo/hybrid/) | Asymmetric two-tier runtime (`HybridAgentRunner`): cloud thinking Orchestrator (`think=True`, read/plan/verify/delegate only — never writes code directly) + fenced 3-tool local Worker (`read_file`, `edit_file`, `write_file`; `think=False`, capped `num_ctx`, `O(target_files)` atomic byte rollback, 2-pass anchor-pinned history compaction) | [`docs/ORCHESTRATION_ARCHITECTURE.md`](docs/ORCHESTRATION_ARCHITECTURE.md) |
+| [`hivo/tools/`](hivo/tools/) | Standalone framework-free tool layer: Hashline `edit_file`, AST/brace `code_intel`, `@scratch/` checkpoints, `run_command` confinement, `ToolProtocolAdapter` (`native` / `grammar_json` / GBNF / `xml_tags`), static `ToolBinding`, `spawn_worker_binding()` fencing, and opt-in `git_status` / `get_diff` / `manage_process` specs (not in the default 15-tool registry) | [`docs/TOOLS_ARCHITECTURE.md`](docs/TOOLS_ARCHITECTURE.md) |
+| [`hivo/providers/`](hivo/providers/) | Stdlib-only (`urllib.request`) provider-agnostic transport for OpenAI-compatible cloud endpoints (`groq`, `nvidia`, `openrouter`, `cerebras`, `gemini`) and local Ollama, with `.env` secret isolation, `<think>`/`reasoning_content` telemetry stripping, deadline-clamped `429`/`5xx` backoff, and `chat_stream` (OpenAI-compatible SSE, Ollama NDJSON; incremental visible-text callbacks, tool calls returned only after the terminal event) | [`docs/ORCHESTRATION_ARCHITECTURE.md`](docs/ORCHESTRATION_ARCHITECTURE.md), [`docs/HYBRID_MODEL_STRATEGY.md`](docs/HYBRID_MODEL_STRATEGY.md) |
+| [`hivo/hybrid/`](hivo/hybrid/) | Asymmetric two-tier runtime (`HybridAgentRunner`): cloud thinking Orchestrator (`think=True`, read/plan/verify/delegate only — never writes code directly) + fenced 3-tool local Worker (`read_file`, `edit_file`, `write_file`; `think=False`, capped `num_ctx`, `O(target_files)` atomic byte rollback, 2-pass anchor-pinned history compaction); local 5-layer swarm verifiers; standalone 5-dimension `contract_completeness` $\kappa$ scorer ([`docs/DECOMPOSITION_CAPABILITY_PAPER.md`](docs/DECOMPOSITION_CAPABILITY_PAPER.md), [`evidence/asymmetric-decomposition-scaling/`](evidence/asymmetric-decomposition-scaling/README.md)) and `obligations_and_packets.py` planning checks; free-tier example config [`configs/hybrid-free.example.json`](configs/hybrid-free.example.json) | [`docs/ORCHESTRATION_ARCHITECTURE.md`](docs/ORCHESTRATION_ARCHITECTURE.md) |
 | [`hivo/benchmarks/`](hivo/benchmarks/) | Sealed evaluation & verification core: `.git` history stripping, `--network none` isolation, pre-solve Baseline Oracle quarantine (`INVALID_BASELINE`), final-diff protected-path anti-tamper gating, deterministic trace cheat-scanner, 3-key KPI aggregator (`pass^k`, `$/resolved`, cache hit `%`), and zero-LLM host preflight CLI | [`docs/BENCHMARKING_ARCHITECTURE.md`](docs/BENCHMARKING_ARCHITECTURE.md), [`docs/BENCHMARK_SCORECARD.md`](docs/BENCHMARK_SCORECARD.md) |
 
 ---
@@ -28,12 +39,14 @@ Mini Hivo is built as four stdlib-first Python packages under `hivo/`:
 Every contributor and CI run shares the same strictly offline check suite:
 
 ```powershell
-python scripts/check.py                  # Full active v2 offline test suite + worklog INDEX check
+python scripts/check.py                  # Full active v2 offline test suite (522 tests at the 2026-12-03 consolidation) + worklog INDEX check
 python scripts/check.py --tools          # hivo/tools offline tests only
 python scripts/check.py --orchestration  # hivo/providers + hivo/hybrid offline tests only
 python scripts/check.py --benchmarks     # Stage 0 benchmark self-tests only
 python scripts/check.py --worklogs       # Worklog & INDEX.md hygiene checks only
 ```
+
+`scripts/check.py` runs its child processes with the inherited `GIT_CONFIG_COUNT`, `GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_KEY_*` and `GIT_CONFIG_VALUE_*` variables removed, so tests that build their own Git repositories are not affected by a caller's Git configuration.
 
 ### 2. Local-Only Task (No Cloud Credentials)
 
@@ -88,6 +101,11 @@ Only the relative path in `--target` is writable. The default local policy asks 
 - **Sealed containerized SWE-bench calibration** ([`scripts/run_swebench_hybrid.py`](scripts/run_swebench_hybrid.py), requires Docker):
   ```powershell
   python scripts/run_swebench_hybrid.py --provider groq --worker-model qwen3.5:2b-q4_K_M --preflight-only
+  ```
+- **Live `main` verification matrix (M1–M6)** ([`scripts/run_main_live_verification.py`](scripts/run_main_live_verification.py), requires loopback Ollama and sealed Docker): measures live bilingual streaming, single-file synthesis, a multi-file DAG, a brownfield line repair, a Python swarm, and a Chromium web swarm. It writes a new `results.json` and never overwrites an existing one. Results and limits: [`docs/worklogs/abozena/2026-12-03_main-branch-consolidation-and-live-audit/REPORT.md`](docs/worklogs/abozena/2026-12-03_main-branch-consolidation-and-live-audit/REPORT.md).
+  ```powershell
+  python scripts/run_main_live_verification.py --dry-run
+  python scripts/run_main_live_verification.py --model qwen2.5-coder:3b --secondary-model qwen3.5:2b-q4_K_M --output-dir output/main-live-verification-next
   ```
 
 ---

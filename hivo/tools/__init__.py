@@ -27,6 +27,7 @@ from .edit_strategies import EDIT_STRATEGY_SPECS
 from .exec_tool import build_sanitized_env
 from .hooks import HookRegistry, run_post_edit_sensors
 from .orchestration import PlanState
+from .process_tool import MANAGE_PROCESS_SPEC, ProcessManager, make_manage_process_spec
 from .profile import (
     ENGINE_VERSION,
     ModelProfile,
@@ -58,6 +59,7 @@ from .registry import (
     serialize_native_tools,
     serialize_openai_tools,
 )
+from .vcs_tool import GET_DIFF_SPEC, GIT_STATUS_SPEC
 
 __all__ = [
     "ALL_TOOLS",
@@ -74,10 +76,14 @@ __all__ = [
     "ERR_ORACLE_LOCKED",
     "ERR_PATH_SECURITY",
     "ERR_TOOL_SCHEMA",
+    "GET_DIFF_SPEC",
+    "GIT_STATUS_SPEC",
     "HookRegistry",
+    "MANAGE_PROCESS_SPEC",
     "ModelProfile",
     "ParsedToolCall",
     "PlanState",
+    "ProcessManager",
     "ROLE_PROFILES",
     "ToolBinding",
     "ToolContext",
@@ -103,6 +109,7 @@ __all__ = [
     "line_hash",
     "load_model_profile",
     "load_tool_profile",
+    "make_manage_process_spec",
     "ok_result",
     "run_post_edit_sensors",
     "save_model_profile",
