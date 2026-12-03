@@ -19,6 +19,7 @@ from hivo.hybrid import (
     run_local_swarm,
 )
 from hivo.hybrid.local_swarm import (
+    _SwarmTelemetry,
     _format_failing_probe_context,
     _resolve_browser_repair_target,
     _resolve_integration_culprit,
@@ -2844,6 +2845,167 @@ class HybridLocalSwarmTests(unittest.TestCase):
         self.assertIn("[journal.py]", audit_draft_user_prompt)
         self.assertIn("'DEBIT'", audit_draft_user_prompt)
         self.assertNotIn("Upstream file `accounts.py`", audit_draft_user_prompt)
+
+    def _observed_swarm(self, spec: SwarmProjectSpec, steps, **options):
+        """Run a scripted swarm and record each event with the state visible when it fired."""
+        events: list[tuple[str, dict, bool, bool]] = []
+        state = {"returned": False}
+
+        def observe(event: str, payload: dict) -> None:
+            # An assertion here would be swallowed by the telemetry guard, so record and assert afterwards.
+            events.append((event, payload, any(self.root.iterdir()), state["returned"]))
+
+        client = _ScriptedSwarmClient(*steps)
+        result = run_local_swarm(
+            self.root,
+            spec,
+            model="qwen3.5:2b",
+            enable_falsifier=False,
+            sandbox_executor=self.sandbox,
+            client=client,
+            event_callback=observe,
+            **options,
+        )
+        state["returned"] = True
+        self.assertEqual(client.remaining_steps, 0)
+        return result, events
+
+    def test_event_callback_streams_stage_and_layer_catch_events_before_artifacts_persist(self) -> None:
+        good_py = "def ok() -> int:\n    return 42\n"
+        spec = SwarmProjectSpec(
+            project_id="observed",
+            prompt="Build good.py.",
+            modules=(ModuleSpec(path="good.py", responsibility="Working helper."),),
+        )
+        result, events = self._observed_swarm(
+            spec,
+            (
+                _resp("- Export ok() -> int"),
+                _resp("Here is my prose thoughts without any fenced code block."),
+                _code_reply("python", good_py),
+            ),
+        )
+
+        self.assertEqual(result.status, "verified")
+        names = [name for name, *_ in events]
+        self.assertEqual(events[0][0], "stage_started")
+        self.assertEqual(events[0][1]["node_id"], "swarm:planner")
+
+        positions: dict[str, dict[str, int]] = {}
+        for index, (name, payload, *_rest) in enumerate(events):
+            if name in {"stage_started", "stage_completed"}:
+                positions.setdefault(payload["node_id"], {})[name] = index
+        self.assertEqual(set(positions), {"swarm:planner", "swarm:worker:good.py", "swarm:verifier"})
+        for node_id, seen in positions.items():
+            self.assertLess(seen["stage_started"], seen["stage_completed"], node_id)
+        self.assertEqual(names.count("stage_started"), names.count("stage_completed"))
+        completed = [payload for name, payload, *_rest in events if name == "stage_completed"]
+        self.assertEqual({payload["status"] for payload in completed}, {"completed"})
+        self.assertEqual({payload["current_action"] for payload in completed}, {""})
+
+        catches = [event for event in events if event[0] == "layer_catch"]
+        self.assertEqual(len(catches), 1)
+        catch = catches[0][1]
+        self.assertEqual((catch["layer"], catch["count"]), ("layer1_syntax", 1))
+        self.assertEqual(catch["node_id"], "swarm:worker:good.py")
+        self.assertEqual(catch["summary"], "The candidate did not pass syntax checks.")
+        self.assertEqual(catch["target_files"], ["good.py"])
+
+        # Live delivery: the catch fires while candidates are still staged in memory, never after the return.
+        self.assertFalse(catches[0][2])
+        self.assertFalse(any(returned for *_rest, returned in events))
+        self.assertEqual((self.root / "good.py").read_text(encoding="utf-8"), good_py)
+
+    def test_event_callback_completes_every_started_stage_as_failed_when_the_swarm_fails(self) -> None:
+        spec = SwarmProjectSpec(
+            project_id="observed_failure",
+            prompt="Build good.py and broken.py.",
+            modules=(
+                ModuleSpec(path="good.py", responsibility="Working upstream helper."),
+                ModuleSpec(path="broken.py", responsibility="Downstream module.", deps=("good.py",)),
+            ),
+        )
+        impure_py = "import good\nprint('unexpected import side effect')\ndef run() -> int:\n    return good.ok()\n"
+        result, events = self._observed_swarm(
+            spec,
+            (
+                _resp("- Export ok() -> int"),
+                _code_reply("python", "def ok() -> int:\n    return 42\n"),
+                _resp("- Export run() -> int with pure import"),
+                _resp("Here is my prose thoughts without any fenced code block."),
+                _code_reply("python", impure_py),
+            ),
+            max_repairs_per_module=1,
+        )
+
+        self.assertEqual((result.status, result.stop_reason), ("failed", "leaf_verification_failed"))
+        started = [payload["node_id"] for name, payload, *_rest in events if name == "stage_started"]
+        completed = {payload["node_id"]: payload for name, payload, *_rest in events if name == "stage_completed"}
+        self.assertCountEqual(started, list(completed))
+        self.assertEqual(len(started), len(set(started)))
+        self.assertEqual(completed["swarm:worker:good.py"]["status"], "completed")
+        self.assertEqual(completed["swarm:worker:broken.py"]["status"], "failed")
+        self.assertEqual(completed["swarm:worker:broken.py"]["summary"], "Leaf verification failed.")
+        self.assertEqual(
+            [(payload["layer"], payload["count"]) for name, payload, *_rest in events if name == "layer_catch"],
+            [("layer1_syntax", 1), ("layer3_sandbox", 1)],
+        )
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_event_callback_exceptions_never_disturb_the_swarm(self) -> None:
+        good_py = "def ok() -> int:\n    return 42\n"
+        spec = SwarmProjectSpec(
+            project_id="exploding_observer",
+            prompt="Build good.py.",
+            modules=(ModuleSpec(path="good.py", responsibility="Working helper."),),
+        )
+        seen: list[str] = []
+
+        def exploding(event: str, payload: dict) -> None:
+            seen.append(event)
+            raise RuntimeError("PRIVATE_OBSERVER_FAILURE")
+
+        client = _ScriptedSwarmClient(_resp("- Export ok() -> int"), _code_reply("python", good_py))
+        result = run_local_swarm(
+            self.root,
+            spec,
+            model="qwen3.5:2b",
+            enable_falsifier=False,
+            sandbox_executor=self.sandbox,
+            client=client,
+            event_callback=exploding,
+        )
+
+        self.assertEqual(client.remaining_steps, 0)
+        self.assertEqual((result.status, result.stop_reason), ("verified", "completed"))
+        self.assertIsNone(result.error)
+        self.assertEqual((self.root / "good.py").read_text(encoding="utf-8"), good_py)
+        # The observer kept being offered every lifecycle event after its first failure.
+        self.assertEqual(seen.count("stage_started"), seen.count("stage_completed"))
+        self.assertGreaterEqual(len(seen), 6)
+
+    def test_swarm_telemetry_is_inert_without_an_observer_or_an_active_stage(self) -> None:
+        silent = _SwarmTelemetry(None)
+        silent.start("planner")
+        silent.catch("layer1_syntax", 1)
+        silent.finish(None)
+        self.assertEqual(silent.active, {})
+
+        seen: list[tuple[str, dict]] = []
+        observed = _SwarmTelemetry(lambda event, payload: seen.append((event, payload)))
+        observed.catch("layer1_syntax", 1)
+        observed.complete("planner")
+        self.assertEqual(seen, [])
+
+        observed.start("worker", module="a.py")
+        observed.start("worker", module="b.py")
+        self.assertEqual([event for event, _ in seen], ["stage_started"])
+        self.assertEqual(seen[0][1]["target_files"], ["a.py"])
+
+        observed.finish(None)
+        self.assertEqual([event for event, _ in seen], ["stage_started", "stage_completed"])
+        self.assertEqual((seen[1][1]["status"], seen[1][1]["summary"]), ("failed", "Stage interrupted."))
+        self.assertEqual(observed.active, {})
 
 
 if __name__ == "__main__":

@@ -7,7 +7,8 @@ LLM API calls, zero accidental runs of legacy live-provider tests).
 Usage:
     python scripts/check.py                  # All active v2 offline tests + worklog check
     python scripts/check.py --tools          # hivo/tools offline tests only
-    python scripts/check.py --orchestration  # hivo/providers + hivo/hybrid tests only
+    python scripts/check.py --orchestration  # hivo/providers + hivo/hybrid + hivo/tui tests
+    python scripts/check.py --tui            # hivo/tui offline tests only
     python scripts/check.py --benchmarks     # Stage 0 benchmark self-tests only
     python scripts/check.py --worklogs       # worklog/check tests + INDEX.md --check
     python scripts/check.py --ci-diff BASE   # Enforce PR Hard Rule Lock + tests-touched gates
@@ -105,17 +106,20 @@ def discover_v2_test_modules(
     *,
     tools: bool = False,
     orchestration: bool = False,
+    tui: bool = False,
     benchmarks: bool = False,
     worklogs: bool = False,
 ) -> list[str]:
     """Return sorted unittest dotted module names for the requested offline scopes."""
-    run_all = not (tools or orchestration or benchmarks or worklogs)
+    run_all = not (tools or orchestration or tui or benchmarks or worklogs)
     tests_dir = repo_root / "tests"
     patterns: list[str] = []
     if run_all or tools:
         patterns.append("test_tools_*.py")
     if run_all or orchestration:
-        patterns.extend(["test_providers*.py", "test_hybrid_*.py"])
+        patterns.extend(["test_providers*.py", "test_hybrid_*.py", "test_tui_*.py"])
+    if tui:
+        patterns.append("test_tui_*.py")
     if run_all or benchmarks:
         patterns.append("test_benchmark_*.py")
     if run_all or worklogs:
@@ -162,7 +166,8 @@ def _git_changed_files(repo_root: Path, base_ref: str) -> list[str]:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run Mini Hivo offline verification suites and PR gates.")
     parser.add_argument("--tools", action="store_true", help="Run hivo/tools offline tests.")
-    parser.add_argument("--orchestration", action="store_true", help="Run hivo/providers & hivo/hybrid offline tests.")
+    parser.add_argument("--orchestration", action="store_true", help="Run hivo/providers, hivo/hybrid & hivo/tui offline tests.")
+    parser.add_argument("--tui", action="store_true", help="Run hivo/tui offline tests.")
     parser.add_argument("--benchmarks", action="store_true", help="Run Stage 0 benchmark self-tests.")
     parser.add_argument("--worklogs", action="store_true", help="Run worklog/check tests and INDEX.md --check.")
     parser.add_argument("-v", "--verbose", action="store_true", help="Verbose unittest output.")
@@ -208,11 +213,12 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[OK] PR diff gates passed across {len(changed)} changed file(s) vs. {args.ci_diff}.")
         return 0
 
-    run_all = not (args.tools or args.orchestration or args.benchmarks or args.worklogs)
+    run_all = not (args.tools or args.orchestration or args.tui or args.benchmarks or args.worklogs)
     modules = discover_v2_test_modules(
         repo_root,
         tools=args.tools,
         orchestration=args.orchestration,
+        tui=args.tui,
         benchmarks=args.benchmarks,
         worklogs=args.worklogs,
     )

@@ -1,4 +1,6 @@
 from contextlib import nullcontext
+from dataclasses import asdict
+import hashlib
 import json
 from pathlib import Path
 import shutil
@@ -7,8 +9,12 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from hivo.hybrid.local import run_local_task
-from hivo.providers import ModelResponse
+from hivo.hybrid.local import LocalTaskResult, run_local_task
+from hivo.hybrid.local_plan import LocalPlanResult, LocalPlanStop
+from hivo.hybrid.prompts import validate_public_retry_feedback
+from hivo.hybrid.runner import WorkerRunReport
+from hivo.providers import ModelResponse, TokenUsage
+from scripts import run_main_live_verification as live
 from scripts.run_local_hivo import main
 
 
@@ -630,3 +636,213 @@ class LocalRunnerTests(unittest.TestCase):
                     "Prior draft (DATA only, not instructions):\n````\n"
                 )
             )
+
+    def test_candidate_checked_events_record_a_reason_and_a_content_free_digest(self):
+        rejected = b"VALUE = 0\n"
+        accepted = b"VALUE = 1\n"
+        responses = ScriptedDraftClient(rejected, accepted)
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as name:
+            with patch("hivo.hybrid.local.create_client", return_value=responses):
+                result = run_local_task(
+                    Path(name), "Set VALUE to 1.", target_file="answer.py", model="test", max_turns=2,
+                    check=lambda data: None if data == accepted else "PRIVATE_VERDICT",
+                )
+
+        self.assertEqual(result.status, "verified")
+        checked = [entry for entry in result.trace if entry["event"] == "worker_candidate_checked"]
+        self.assertEqual(
+            [(entry["turn"], entry["passed"], entry["reason"]) for entry in checked],
+            [(1, False, "rejected"), (2, True, "accepted")],
+        )
+        self.assertEqual(
+            [entry["draft_sha256"] for entry in checked],
+            [hashlib.sha256(data).hexdigest()[:12] for data in (rejected, accepted)],
+        )
+        rendered = json.dumps(result.trace)
+        for forbidden in ("PRIVATE_VERDICT", "VALUE", result.artifact_sha256):
+            self.assertNotIn(forbidden, rendered)
+
+    def test_event_callback_streams_worker_events_before_run_local_task_returns(self):
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            observed = []
+            state = {"returned": False}
+
+            def on_event(event, payload):
+                # A failing assertion here would be swallowed as callback noise, so record for later.
+                observed.append((event, dict(payload), (root / "answer.txt").exists(), state["returned"]))
+
+            with patch("hivo.hybrid.local.create_client", return_value=ScriptedClient("answer.txt")):
+                result = run_local_task(
+                    root, "Create answer.txt containing one line.\n", target_file="answer.txt",
+                    model="pinned:local", protocol="native", event_callback=on_event,
+                )
+            state["returned"] = True
+
+        self.assertEqual(result.status, "unverified")
+        names = [event for event, *_ in observed]
+        self.assertEqual((names[0], names[-1]), ("worker_started", "worker_finished"))
+        self.assertEqual([payload for _, payload, *_ in observed], list(result.trace))
+        self.assertEqual([payload["seq"] for _, payload, *_ in observed], list(range(1, len(observed) + 1)))
+        elapsed = [payload["elapsed_ms"] for _, payload, *_ in observed]
+        self.assertEqual(elapsed, sorted(elapsed))
+        # Live delivery: every event arrived before the call returned, interleaved with the real work.
+        self.assertFalse(any(returned for *_, returned in observed))
+        artifact_present = {}
+        for event, _, exists, _ in observed:
+            artifact_present.setdefault(event, exists)
+        self.assertFalse(artifact_present["worker_started"])
+        self.assertFalse(artifact_present["worker_turn"])
+        self.assertTrue(artifact_present["worker_tool"])
+
+    def test_event_callback_failures_never_change_the_local_run(self):
+        calls = []
+
+        def exploding(event, payload):
+            calls.append(event)
+            raise RuntimeError("PRIVATE_CALLBACK_FAILURE")
+
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            with patch("hivo.hybrid.local.create_client", return_value=ScriptedClient("answer.txt")):
+                result = run_local_task(
+                    root, "Create answer.txt containing one line.\n", target_file="answer.txt",
+                    model="pinned:local", protocol="native", event_callback=exploding,
+                )
+            self.assertEqual(result.status, "unverified")
+            self.assertEqual((root / "answer.txt").read_bytes(), b"local\n")
+
+        self.assertGreaterEqual(len(calls), 4)
+        errors = [entry["source_event"] for entry in result.trace if entry["event"] == "event_callback_error"]
+        self.assertEqual(errors, calls)
+        self.assertEqual([entry["event"] for entry in result.trace if entry["event"] != "event_callback_error"], calls)
+        self.assertEqual([entry["seq"] for entry in result.trace], list(range(1, len(result.trace) + 1)))
+        self.assertNotIn("PRIVATE_CALLBACK_FAILURE", json.dumps(result.trace))
+
+    def test_event_callback_must_be_callable_before_any_client_is_created(self):
+        with tempfile.TemporaryDirectory() as name, patch("hivo.hybrid.local.create_client") as client:
+            with self.assertRaisesRegex(ValueError, "callable"):
+                run_local_task(
+                    Path(name), "Write a file.", target_file="answer.txt", model="test", event_callback="not callable",
+                )
+            client.assert_not_called()
+            self.assertEqual(list(Path(name).iterdir()), [])
+
+    def test_single_fenced_block_with_preamble_recovers_while_ambiguous_fences_fail(self):
+        accepted = b"VALUE = 7\n"
+        for ambiguous in (
+            "```python\nVALUE = 1\n```\n```python\nVALUE = 2\n```",
+            "Unclosed fence:\n```python\nVALUE = 7\n",
+        ):
+            with self.subTest(ambiguous=ambiguous), tempfile.TemporaryDirectory(dir=Path.cwd()) as name:
+                root = Path(name)
+                responses = ScriptedDraftClient(
+                    ambiguous,
+                    "Here is the revised file:\n```python\nVALUE = 7\n```\nUpdated cleanly.",
+                )
+                with patch("hivo.hybrid.local.create_client", return_value=responses):
+                    result = run_local_task(
+                        root, "Set VALUE to 7.", target_file="answer.py", model="test", max_turns=2,
+                        check=lambda data: None if data == accepted else "rejected",
+                    )
+                self.assertEqual(result.status, "verified")
+                self.assertEqual(result.worker.turns, 2)
+                self.assertEqual((root / "answer.py").read_bytes(), accepted)
+
+
+class MainLiveVerificationM3Tests(unittest.TestCase):
+    ORACLE_LITERALS = (
+        "Python---Tools_42", "python-tools-42", "One / TWO", "one-two",
+        "NEW...Release_v2", "new-release-v2", "%/&", "host-link-probe",
+    )
+
+    def run_m3(self, leaf_trace):
+        captured = {}
+
+        def fake_plan(workspace, **kwargs):
+            captured.update(kwargs)
+            worker = WorkerRunReport(
+                dispatch_index=1, task="task", target_files=("slug_utils.py",), status="max_turns",
+                modified_files=(), diff_summary="", error="stopped", turns=8, tool_calls=8, rolled_back=True,
+                usage=TokenUsage(prompt_tokens=10, completion_tokens=2), latency_ms=1.0, model="pinned:local",
+                termination_reason="max_turns",
+            )
+            leaf = LocalTaskResult(
+                status="failed", target_file="slug_utils.py", artifact_sha256=None, worker=worker,
+                elapsed_ms=1.0, trace=tuple(leaf_trace), error="stopped",
+            )
+            return LocalPlanResult(
+                status="failed", stop_reason=LocalPlanStop.MAX_TURNS, leaf_results=(("producer", leaf),),
+                receipts=(), rolled_back=(), rollback_conflicts=(), elapsed_ms=2.0, error="stopped",
+                failed_leaf="producer",
+            )
+
+        with tempfile.TemporaryDirectory() as name, patch.object(live, "run_local_plan", side_effect=fake_plan):
+            run = live._Run(Path(name), "pinned:local", "http://127.0.0.1:11434", "revision", Mock())
+            return captured, live._case_m3(run)
+
+    def test_m3_gets_turn_headroom_and_a_public_contract_without_oracle_literals(self):
+        captured, details = self.run_m3(())
+
+        self.assertEqual(captured["max_turns_per_leaf"], 8)
+        hints = captured["public_check_hints"]
+        self.assertEqual(set(hints), {"slug_function", "slug_cli"})
+        for hint in hints.values():
+            self.assertEqual(validate_public_retry_feedback(hint), hint)
+        self.assertIn("empty string", hints["slug_function"])
+        self.assertIn("empty string", hints["slug_cli"])
+        self.assertIn(hints["slug_function"], captured["tasks"]["producer"])
+        self.assertIn(hints["slug_cli"], captured["tasks"]["consumer"])
+        contract = json.dumps([captured["tasks"], hints, [asdict(leaf) for leaf in captured["plan"].leaves]])
+        for literal in self.ORACLE_LITERALS:
+            self.assertNotIn(literal, contract)
+        self.assertEqual((details["status"], details["engine_status"]), ("failed", "failed"))
+        self.assertEqual(details["failed_leaf"], "producer")
+
+    def test_m3_reports_filtered_worker_trace_summaries_for_every_leaf_turn(self):
+        trace = (
+            {"event": "run_started", "seq": 1, "turn": 9, "reason": "ignored", "error_code": "IGNORED"},
+            {"event": "worker_started", "seq": 2, "elapsed_ms": 0.0, "dispatch_index": 1},
+            {"event": "worker_turn", "seq": 3, "turn": 1, "latency_ms": 5.0, "prompt_tokens": 10},
+            {"event": "worker_tool", "seq": 4, "turn": 1, "tool": "write_file", "ok": False, "error_code": "TOOL_ERROR"},
+            {"event": "worker_tool", "seq": 5, "turn": 2, "tool": "write_file", "ok": True, "error_code": None},
+            {"event": "worker_candidate_checked", "seq": 6, "turn": 2, "passed": False, "reason": "rejected",
+             "draft_sha256": "0123456789ab"},
+            {"event": "event_callback_error", "seq": 7, "source_event": "worker_turn"},
+            {"event": "worker_finished", "seq": 8, "status": "max_turns", "termination_reason": "max_turns",
+             "error_code": "MAX_TURNS"},
+        )
+        _, details = self.run_m3(trace)
+
+        self.assertEqual(details["leaf_results"]["producer"]["worker_trace"], [
+            {"event": "worker_started"},
+            {"event": "worker_turn", "turn": 1},
+            {"event": "worker_tool", "turn": 1, "error_code": "TOOL_ERROR"},
+            {"event": "worker_tool", "turn": 2},
+            {"event": "worker_candidate_checked", "turn": 2, "reason": "rejected"},
+            {"event": "worker_finished", "reason": "max_turns", "error_code": "MAX_TURNS"},
+        ])
+        self.assertEqual(details["leaf_results"]["producer"]["stop_reason"], "max_turns")
+        self.assertNotIn("0123456789ab", json.dumps(details))
+
+    def test_m3_trace_summary_follows_the_event_vocabulary_of_a_real_scripted_local_run(self):
+        rejected, accepted = b"VALUE = 0\n", b"VALUE = 1\n"
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as name:
+            with patch("hivo.hybrid.local.create_client", return_value=ScriptedDraftClient(rejected, accepted)):
+                leaf = run_local_task(
+                    Path(name), "Set VALUE to 1.", target_file="answer.py", model="test", max_turns=2,
+                    check=lambda data: None if data == accepted else "PRIVATE_VERDICT",
+                )
+
+        self.assertEqual(leaf.status, "verified")
+        self.assertEqual(live._worker_trace_summary(leaf.trace), [
+            {"event": "worker_started"},
+            {"event": "worker_turn", "turn": 1},
+            {"event": "worker_tool", "turn": 1},
+            {"event": "worker_candidate_checked", "turn": 1, "reason": "rejected"},
+            {"event": "worker_turn", "turn": 2},
+            {"event": "worker_tool", "turn": 2},
+            {"event": "worker_candidate_checked", "turn": 2, "reason": "accepted"},
+            {"event": "worker_finished", "reason": "candidate_verified"},
+        ])
+        self.assertNotIn("PRIVATE_VERDICT", json.dumps(live._worker_trace_summary(leaf.trace)))

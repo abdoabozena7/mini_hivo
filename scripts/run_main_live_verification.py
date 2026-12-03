@@ -9,7 +9,7 @@ sending any inference requests and prints JSON if --output-dir is omitted.
 from __future__ import annotations
 
 import argparse
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import closing, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -199,6 +199,23 @@ def _worker_telemetry(result: LocalTaskResult) -> dict[str, Any]:
     }
 
 
+def _worker_trace_summary(trace: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Per-turn worker diagnostics: event, turn, reason and error code, never prompts or source."""
+    summary = []
+    for entry in trace:
+        name = entry.get("event")
+        if not isinstance(name, str) or not name.startswith("worker_"):
+            continue
+        fields = {
+            "event": name,
+            "turn": entry.get("turn"),
+            "reason": entry.get("reason", entry.get("termination_reason")),
+            "error_code": entry.get("error_code"),
+        }
+        summary.append({key: value for key, value in fields.items() if value is not None})
+    return summary
+
+
 def _case_m2(run: _Run) -> dict[str, Any]:
     target = "stats_cli.py"
     task = (
@@ -234,9 +251,13 @@ def _case_m3(run: _Run) -> dict[str, Any]:
     producer, consumer = "slug_utils.py", "cli_slug.py"
     slug_rule = (
         "Lowercase ASCII text, replace any run of characters outside [a-z0-9] (including spaces, "
-        "underscores '_', and punctuation) with a single hyphen '-', and strip leading/trailing '-'."
+        "underscores '_', existing hyphens, and punctuation) with a single hyphen '-', and strip "
+        "leading/trailing '-'. Return an empty string when no ASCII letters or digits remain."
     )
-    cli_rule = "Import slugify from slug_utils, pass it the one CLI argument, and print its result and a newline."
+    cli_rule = (
+        "Import slugify from slug_utils, pass it the one CLI argument, and print exactly its result "
+        "followed by one newline, even when that result is an empty string."
+    )
     plan = DispatchPlan((
         LeafContract(
             "producer", (producer,),
@@ -286,7 +307,7 @@ assert slugify(' ! ... ') == ''
         checks={"slug_function": check_producer, "slug_cli": check_consumer},
         integration_check=lambda files: check_integration(files) is None,
         revision=lambda: run.revision,
-        model=run.model, base_url=run.base_url, max_tokens=1024, max_turns_per_leaf=6, max_elapsed_sec=240.0,
+        model=run.model, base_url=run.base_url, max_tokens=1024, max_turns_per_leaf=8, max_elapsed_sec=240.0,
         include_prerequisite_sources=True, retry_rejected_drafts=True,
         public_check_hints={"slug_function": slug_rule, "slug_cli": cli_rule},
     )
@@ -304,7 +325,10 @@ assert slugify(' ! ... ') == ''
             "elapsed_ms": result.elapsed_ms, "artifact_sha256": hashes if result.status == "verified" else {},
             "failed_leaf": result.failed_leaf, "rolled_back": result.rolled_back,
             "rollback_conflicts": result.rollback_conflicts,
-            "leaf_results": {leaf_id: _worker_telemetry(leaf) for leaf_id, leaf in result.leaf_results},
+            "leaf_results": {
+                leaf_id: {**_worker_telemetry(leaf), "worker_trace": _worker_trace_summary(leaf.trace)}
+                for leaf_id, leaf in result.leaf_results
+            },
             "verified_leaves": receipts,
         },
         run, (producer, consumer), hashes, check_installed,

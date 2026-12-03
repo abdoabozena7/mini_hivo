@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+import subprocess
+import sys
+from textwrap import dedent
 import unittest
 
+from hivo.hybrid import compositional_linker as linker
 from hivo.hybrid.compositional_linker import (
     extract_artifact_certificate,
     format_certificate_summary,
@@ -11,7 +16,7 @@ from hivo.hybrid.compositional_linker import (
     verify_declared_module_dependencies,
     verify_spec_certificate_alignment,
 )
-from hivo.hybrid.swarm_types import ModuleSpec
+from hivo.hybrid.swarm_types import LayerVerdict, ModuleSpec
 
 
 class CertificateExtractionTests(unittest.TestCase):
@@ -2519,6 +2524,132 @@ class LinkerRun15JSTDZAndLexicalScopingTests(unittest.TestCase):
         )
         self.assertFalse(l2_destruct_arr.passed)
         self.assertTrue(any("Return-shape mismatch" in m for m in l2_destruct_arr.issues))
+
+
+class LinkerModuleSplitTests(unittest.TestCase):
+    def test_submodules_import_without_loading_higher_linker_layers(self) -> None:
+        code = dedent("""
+            import importlib
+            from pathlib import Path
+            import sys
+            from types import ModuleType
+
+            # The normal package initializer imports the facade via local_swarm.
+            # Skip it here so it cannot hide a reverse linker dependency.
+            package = ModuleType("hivo.hybrid")
+            package.__path__ = [str(Path("hivo", "hybrid").resolve())]
+            sys.modules[package.__name__] = package
+            layers = (
+                "_linker_common", "_linker_python", "_linker_web", "_linker_cross_module",
+                "compositional_linker",
+            )
+            for i, layer in enumerate(layers[:-1]):
+                importlib.import_module(f".{layer}", package.__name__)
+                higher_layers = {f"{package.__name__}.{name}" for name in layers[i + 1:]}
+                unexpected = higher_layers.intersection(sys.modules)
+                assert not unexpected, (layer, unexpected)
+            """)
+        proc = subprocess.run(
+            [sys.executable, "-B", "-E", "-S", "-c", code],
+            cwd=Path(__file__).resolve().parents[1],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+    def test_facade_keeps_public_exports_and_private_helper_imports(self) -> None:
+        from hivo.hybrid import _linker_cross_module, _linker_python, _linker_web
+        from hivo.hybrid.compositional_linker import (
+            _check_js_undeclared_bare_calls,
+            _check_python_unbound_names,
+            _scrub_javascript,
+        )
+
+        self.assertEqual(linker.__all__, [
+            "extract_artifact_certificate",
+            "format_certificate_summary",
+            "verify_compositional_links",
+            "verify_declared_module_dependencies",
+            "verify_spec_certificate_alignment",
+        ])
+        self.assertIs(verify_declared_module_dependencies, _linker_cross_module.verify_declared_module_dependencies)
+        self.assertIs(_check_python_unbound_names, _linker_python._check_python_unbound_symbols)
+        self.assertIs(_scrub_javascript, _linker_web._scrub_javascript)
+        self.assertFalse(hasattr(linker, "_not_a_linker_helper"))
+        self.assertEqual(_check_js_undeclared_bare_calls("missing();", "app.js", {}), [
+            "Undeclared function call 'missing(...)' in 'app.js': "
+            "'missing' is never defined or imported in this module.",
+        ])
+
+    def test_python_verdicts_preserve_issue_order_deduplication_and_compile_gate(self) -> None:
+        files = {
+            "helpers.py": b"def compute(x):\n    return x\n",
+            "cli.py": (
+                b"from helpers import unavailable, compute\n"
+                b"first_missing()\nsecond_missing\ncompute()\ncompute()\n"
+            ),
+        }
+        self.assertEqual(verify_compositional_links(files, "cli.py"), (
+            LayerVerdict("layer1_syntax", False, (
+                "Undefined symbol 'first_missing' at line 2 is referenced without being defined or imported.",
+                "Undefined symbol 'second_missing' at line 3 is referenced without being defined or imported.",
+            ), "cli.py"),
+            LayerVerdict("layer2_linker", False, (
+                "ImportError: 'helpers.py' does not export 'unavailable'; available exports: compute",
+                "Arity mismatch calling 'compute': expected 1..1 args, got 0.",
+            ), "cli.py"),
+        ))
+
+        files["cli.py"] = b"from helpers import unavailable\nreturn 1\n"
+        self.assertEqual(verify_compositional_links(files, "cli.py"), (
+            LayerVerdict("layer1_syntax", False, ("Python SyntaxError at line 2: 'return' outside function",), "cli.py"),
+            LayerVerdict("layer2_linker", True, (), "cli.py"),
+        ))
+
+    def test_html_verdicts_preserve_issue_order_and_target_path(self) -> None:
+        target = r".\web\index.html"
+        files = {
+            "web/index.html": (
+                b'<!DOCTYPE html><html><head><script src="app.js"></script></head>'
+                b'<body><main><h1>Page</h1><p id="same"></p><p id="same"></p></main></body></html>'
+            ),
+            "web/style.css": b"main {}",
+            "web/app.js": b'console.log("page");',
+            "web/other.js": b'console.log("other");',
+        }
+        self.assertEqual(verify_compositional_links(files, target), (
+            LayerVerdict("layer1_syntax", False, (
+                "Missing responsive '<meta name=\"viewport\" content=\"width=device-width, ...\">' tag.",
+                "External script '<script src=\"app.js\">' lacks 'defer' (and is neither "
+                "type='module' nor placed at the end of <body>).",
+                "Duplicate HTML id attribute(s) 'same': every element id in an HTML document "
+                "must be unique so document.getElementById(...) targets the intended element.",
+            ), target),
+            LayerVerdict("layer2_linker", False, (
+                f"HTML entry '{target}' is missing <link rel=\"stylesheet\" href=\"style.css\">.",
+                f"HTML entry '{target}' is missing <script defer src=\"other.js\"></script>.",
+            ), target),
+        ))
+
+    def test_js_verdicts_preserve_cross_module_export_order_after_layer1_failure(self) -> None:
+        files = {
+            "app.js": (
+                b'const { absent, missing, good } = require("./lib.js");\n'
+                b"unknownFn();\nconst app = absent();\nconst val = missing();\n"
+            ),
+            "lib.js": b"module.exports = { good: 1 };\n",
+        }
+        self.assertEqual(verify_compositional_links(files, "app.js"), (
+            LayerVerdict("layer1_syntax", False, (
+                "Undeclared function call 'unknownFn(...)' in 'app.js': "
+                "'unknownFn' is never defined or imported in this module.",
+            ), "app.js"),
+            LayerVerdict("layer2_linker", False, (
+                "ImportError: 'lib.js' does not export 'absent'; available exports: good",
+                "ImportError: 'lib.js' does not export 'missing'; available exports: good",
+            ), "app.js"),
+        ))
 
 
 if __name__ == "__main__":

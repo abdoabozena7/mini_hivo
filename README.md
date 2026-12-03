@@ -3,7 +3,7 @@
 Mini Hivo is an **asymmetric two-tier coding-agent architecture (v2)** that pairs a **cloud reasoning Orchestrator** with a **lightweight, 100% GPU-resident local Worker** over a standalone, framework-free tool and verification harness.
 
 - **Current Status & Roadmap:** [`docs/PROJECT_STATUS.md`](docs/PROJECT_STATUS.md) · [`docs/worklogs/INDEX.md`](docs/worklogs/INDEX.md) *(newest-first team radar)*
-- **Living Architecture Docs:** [`docs/TOOLS_ARCHITECTURE.md`](docs/TOOLS_ARCHITECTURE.md) · [`docs/ORCHESTRATION_ARCHITECTURE.md`](docs/ORCHESTRATION_ARCHITECTURE.md) · [`docs/HYBRID_MODEL_STRATEGY.md`](docs/HYBRID_MODEL_STRATEGY.md) · [`docs/BENCHMARKING_ARCHITECTURE.md`](docs/BENCHMARKING_ARCHITECTURE.md) · [`docs/BENCHMARK_SCORECARD.md`](docs/BENCHMARK_SCORECARD.md)
+- **Living Architecture Docs:** [`docs/TOOLS_ARCHITECTURE.md`](docs/TOOLS_ARCHITECTURE.md) · [`docs/ORCHESTRATION_ARCHITECTURE.md`](docs/ORCHESTRATION_ARCHITECTURE.md) · [`docs/TUI_ARCHITECTURE.md`](docs/TUI_ARCHITECTURE.md) · [`docs/HYBRID_MODEL_STRATEGY.md`](docs/HYBRID_MODEL_STRATEGY.md) · [`docs/BENCHMARKING_ARCHITECTURE.md`](docs/BENCHMARKING_ARCHITECTURE.md) · [`docs/BENCHMARK_SCORECARD.md`](docs/BENCHMARK_SCORECARD.md)
 - **Engineering Rules & Workflows:** [`AGENTS.md`](AGENTS.md) · [`dev_rules/tool_rules.md`](dev_rules/tool_rules.md) · [`dev_rules/orchestration_rules.md`](dev_rules/orchestration_rules.md) · [`dev_rules/benchmarking_rules.md`](dev_rules/benchmarking_rules.md) · [`dev_rules/documentation_rules.md`](dev_rules/documentation_rules.md)
 
 ---
@@ -15,19 +15,20 @@ Mini Hivo is an **asymmetric two-tier coding-agent architecture (v2)** that pair
 | **`main`** | The standalone, headless **v2 engine**: `hivo/tools/`, `hivo/providers/` (including `chat_stream` SSE/NDJSON streaming), `hivo/hybrid/` (including the 5-layer swarm verifiers, `contract_completeness` $\kappa$ scorer and obligation/packet checks), `hivo/benchmarks/` and the benchmark suites, plus the offline gate (`scripts/check.py`) and live verification runner. No GUI code. | Source of truth for the engine; the offline gate (`python scripts/check.py`) and the live matrix runner target this branch. |
 | **`feat/studio-gui`** | The full **React 19 + Tauri v2 Desktop & Web Studio GUI**. | Builds directly on `main`: it consumes the engine above and adds the Studio front end. Engine changes land on `main` first. |
 
-Develop and verify engine work on `main`-based branches; keep Studio GUI work on `feat/studio-gui`.
+Develop and verify engine work on `main`-based branches; keep Studio GUI work on `feat/studio-gui`. The terminal shell `hivo/tui/` and the SOLID split of the linker and runner (`_linker_*`, `_runner_*`) live on `refactor/v2-engine-and-tui` (based on `main` at `3887c51`) and are not part of `main` until that branch merges.
 
 ---
 
 ## Architecture (Active v2 Codebase)
 
-Mini Hivo is built as four stdlib-first Python packages under `hivo/`:
+Mini Hivo is built as five stdlib-first Python packages under `hivo/` (the interactive TUI's optional `rich` and `prompt_toolkit` are imported lazily):
 
 | Package | Responsibility | Key Entrypoints / Specs |
 | :--- | :--- | :--- |
 | [`hivo/tools/`](hivo/tools/) | Standalone framework-free tool layer: Hashline `edit_file`, AST/brace `code_intel`, `@scratch/` checkpoints, `run_command` confinement, `ToolProtocolAdapter` (`native` / `grammar_json` / GBNF / `xml_tags`), static `ToolBinding`, `spawn_worker_binding()` fencing, and opt-in `git_status` / `get_diff` / `manage_process` specs (not in the default 15-tool registry) | [`docs/TOOLS_ARCHITECTURE.md`](docs/TOOLS_ARCHITECTURE.md) |
 | [`hivo/providers/`](hivo/providers/) | Stdlib-only (`urllib.request`) provider-agnostic transport for OpenAI-compatible cloud endpoints (`groq`, `nvidia`, `openrouter`, `cerebras`, `gemini`) and local Ollama, with `.env` secret isolation, `<think>`/`reasoning_content` telemetry stripping, deadline-clamped `429`/`5xx` backoff, and `chat_stream` (OpenAI-compatible SSE, Ollama NDJSON; incremental visible-text callbacks, tool calls returned only after the terminal event) | [`docs/ORCHESTRATION_ARCHITECTURE.md`](docs/ORCHESTRATION_ARCHITECTURE.md), [`docs/HYBRID_MODEL_STRATEGY.md`](docs/HYBRID_MODEL_STRATEGY.md) |
 | [`hivo/hybrid/`](hivo/hybrid/) | Asymmetric two-tier runtime (`HybridAgentRunner`): cloud thinking Orchestrator (`think=True`, read/plan/verify/delegate only — never writes code directly) + fenced 3-tool local Worker (`read_file`, `edit_file`, `write_file`; `think=False`, capped `num_ctx`, `O(target_files)` atomic byte rollback, 2-pass anchor-pinned history compaction); local 5-layer swarm verifiers; standalone 5-dimension `contract_completeness` $\kappa$ scorer ([`docs/DECOMPOSITION_CAPABILITY_PAPER.md`](docs/DECOMPOSITION_CAPABILITY_PAPER.md), [`evidence/asymmetric-decomposition-scaling/`](evidence/asymmetric-decomposition-scaling/README.md)) and `obligations_and_packets.py` planning checks; free-tier example config [`configs/hybrid-free.example.json`](configs/hybrid-free.example.json) | [`docs/ORCHESTRATION_ARCHITECTURE.md`](docs/ORCHESTRATION_ARCHITECTURE.md) |
+| [`hivo/tui/`](hivo/tui/) | Interactive local-first terminal shell over the engine: `chat`, `single_file`, `hybrid` and `swarm` routes, slash commands (`/new`, `/resume`, `/mode`, `/diff`, `/doctor`, ...), SQLite session store and JSONL per-turn traces kept outside the workspace, literal terminal rendering with secret redaction, and headless `--prompt` / `--doctor` / `--sessions` with `--json-report`. Run with `python -m hivo.tui` or `python scripts/launch_tui.py`; `python scripts/run_tui_live_smoke.py` is its live smoke (`4/4` verified on `qwen2.5-coder:3b`) | [`docs/TUI_ARCHITECTURE.md`](docs/TUI_ARCHITECTURE.md) |
 | [`hivo/benchmarks/`](hivo/benchmarks/) | Sealed evaluation & verification core: `.git` history stripping, `--network none` isolation, pre-solve Baseline Oracle quarantine (`INVALID_BASELINE`), final-diff protected-path anti-tamper gating, deterministic trace cheat-scanner, 3-key KPI aggregator (`pass^k`, `$/resolved`, cache hit `%`), and zero-LLM host preflight CLI | [`docs/BENCHMARKING_ARCHITECTURE.md`](docs/BENCHMARKING_ARCHITECTURE.md), [`docs/BENCHMARK_SCORECARD.md`](docs/BENCHMARK_SCORECARD.md) |
 
 ---
@@ -39,9 +40,10 @@ Mini Hivo is built as four stdlib-first Python packages under `hivo/`:
 Every contributor and CI run shares the same strictly offline check suite:
 
 ```powershell
-python scripts/check.py                  # Full active v2 offline test suite (522 tests at the 2026-12-03 consolidation) + worklog INDEX check
+python scripts/check.py                  # Full active v2 offline test suite (568 tests, 4 skipped, on refactor/v2-engine-and-tui) + worklog INDEX check
 python scripts/check.py --tools          # hivo/tools offline tests only
-python scripts/check.py --orchestration  # hivo/providers + hivo/hybrid offline tests only
+python scripts/check.py --orchestration  # hivo/providers + hivo/hybrid + hivo/tui offline tests only
+python scripts/check.py --tui            # hivo/tui offline tests only
 python scripts/check.py --benchmarks     # Stage 0 benchmark self-tests only
 python scripts/check.py --worklogs       # Worklog & INDEX.md hygiene checks only
 ```
@@ -58,7 +60,20 @@ python scripts/run_local_hivo.py --workspace .\scratch-workspace --prompt-file .
 
 Only the relative path in `--target` is writable. The default local policy asks for a single source block when creating a code file, and uses structured anchored edits for existing files. `--protocol native` is available for a qualified model. The CLI exits `3` for an unverified candidate, `1` for failure, and `2` for setup errors. For an exact-content task, pass a trusted `--expected-sha256` to require byte-for-byte verification (`0` on pass). For functional checks, call [`run_local_task`](hivo/hybrid/local.py) with a host-owned, independent checker. An accepted, syntax-clean byte change can stop the run without another model turn. Checker inputs and expected results never enter the prompt. Run generated programs only in your own isolation boundary.
 
-### 3. Local + Cloud Setup (For Hybrid Live Runs)
+### 3. Interactive TUI (Local Ollama, No Cloud Credentials)
+
+Start Ollama with an installed model (default `qwen2.5-coder:3b`), pick an existing disposable workspace and a state directory **outside** it:
+
+```powershell
+python -m hivo.tui --workspace .\scratch-workspace --state-dir .\tui-state            # interactive shell (/help lists commands)
+python scripts/launch_tui.py --workspace .\scratch-workspace --state-dir .\tui-state --mode swarm --prompt "Build a two-file CLI ..." --json-report .\tui-report.json
+python -m hivo.tui --doctor --workspace .\scratch-workspace --state-dir .\tui-state   # readiness check, no model call
+python scripts/run_tui_live_smoke.py --dry-run --output-dir output/tui-live-smoke-next  # zero-LLM check of the live smoke
+```
+
+Modes are `chat`, `single_file` (with `--target-file`), `hybrid` (`--cloud-provider <preset>` or `--local-orchestrator`) and `swarm`. Measured on `qwen2.5-coder:3b` (2026-12-03, single trial): live TUI smoke `4/4` verified and the live `M1`–`M6` matrix `6/6` verified ([dossier](docs/worklogs/abozena/2026-12-03_v2-engine-refactor-and-live-tui/REPORT.md)); details and limits in [`docs/TUI_ARCHITECTURE.md`](docs/TUI_ARCHITECTURE.md).
+
+### 4. Local + Cloud Setup (For Hybrid Live Runs)
 
 1. **Configure a cloud orchestrator API key in gitignored `.env`:**
    ```powershell
@@ -75,7 +90,7 @@ Only the relative path in `--target` is writable. The default local policy asks 
    # Add --skip-docker when running outside containerized benchmarks
    ```
 
-### 4. Running Live Probes, Prompts & Benchmarks
+### 5. Running Live Probes, Prompts & Benchmarks
 
 - **Smoke probe & disposable live E2E test** ([`scripts/probe_hybrid_models.py`](scripts/probe_hybrid_models.py)):
   ```powershell
@@ -102,7 +117,7 @@ Only the relative path in `--target` is writable. The default local policy asks 
   ```powershell
   python scripts/run_swebench_hybrid.py --provider groq --worker-model qwen3.5:2b-q4_K_M --preflight-only
   ```
-- **Live `main` verification matrix (M1–M6)** ([`scripts/run_main_live_verification.py`](scripts/run_main_live_verification.py), requires loopback Ollama and sealed Docker): measures live bilingual streaming, single-file synthesis, a multi-file DAG, a brownfield line repair, a Python swarm, and a Chromium web swarm. It writes a new `results.json` and never overwrites an existing one. Results and limits: [`docs/worklogs/abozena/2026-12-03_main-branch-consolidation-and-live-audit/REPORT.md`](docs/worklogs/abozena/2026-12-03_main-branch-consolidation-and-live-audit/REPORT.md).
+- **Live `main` verification matrix (M1–M6)** ([`scripts/run_main_live_verification.py`](scripts/run_main_live_verification.py), requires loopback Ollama and sealed Docker): measures live bilingual streaming, single-file synthesis, a multi-file DAG, a brownfield line repair, a Python swarm, and a Chromium web swarm. It writes a new `results.json` and never overwrites an existing one. Results and limits: [`docs/worklogs/abozena/2026-12-03_main-branch-consolidation-and-live-audit/REPORT.md`](docs/worklogs/abozena/2026-12-03_main-branch-consolidation-and-live-audit/REPORT.md) (two models, `8/12`) and [`docs/worklogs/abozena/2026-12-03_v2-engine-refactor-and-live-tui/REPORT.md`](docs/worklogs/abozena/2026-12-03_v2-engine-refactor-and-live-tui/REPORT.md) (`qwen2.5-coder:3b`, `5/6` then `6/6` after the single-fenced-block fix).
   ```powershell
   python scripts/run_main_live_verification.py --dry-run
   python scripts/run_main_live_verification.py --model qwen2.5-coder:3b --secondary-model qwen3.5:2b-q4_K_M --output-dir output/main-live-verification-next

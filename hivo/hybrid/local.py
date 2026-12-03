@@ -14,7 +14,7 @@ from hivo.providers import DEFAULT_OLLAMA_BASE_URL, MAX_LOCAL_WORKER_CTX, create
 from hivo.tools import ToolContext, ToolProfile, create_tool_binding
 from hivo.tools.base import resolve_workspace_path
 
-from .runner import HybridAgentRunner, HybridRunConfig, WorkerRunReport
+from .runner import HybridAgentRunner, HybridRunConfig, WorkerRunReport, _RunTrace
 
 LocalProtocol = Literal["auto", "source_draft", "native", "grammar_json", "xml_tags"]
 CandidateCheck = Callable[[bytes], str | None]
@@ -73,6 +73,7 @@ def run_local_task(
     max_elapsed_sec: float = 120.0,
     check: CandidateCheck | None = None,
     public_retry_feedback: Callable[[bytes], str | None] | None = None,
+    event_callback: Callable[[str, dict[str, Any]], None] | None = None,
 ) -> LocalTaskResult:
     """Run the v2 worker with no model planner; only `check` can verify an artifact.
 
@@ -80,6 +81,12 @@ def run_local_task(
     only after syntax passes and `check` rejects them. Return one printable line
     of at most 320 characters restating a public obligation, or None for generic
     feedback. Invalid feedback stops the run. Never return private checker details.
+
+    `event_callback(event, payload)` observes every runner trace event as it is
+    emitted, so callers see `worker_started`, `worker_turn` and the rest while the
+    worker is still running. Each payload carries the 1-based `seq` and the
+    run-relative `elapsed_ms`. An exception raised by the callback never changes
+    the run; it is recorded as an `event_callback_error` trace entry.
     """
     if not task.strip():
         raise ValueError("Task must contain a coding request.")
@@ -88,6 +95,8 @@ def run_local_task(
         raise ValueError("Use a supported context size and an output limit below it.")
     if max_turns < 1 or not math.isfinite(max_elapsed_sec) or max_elapsed_sec <= 0:
         raise ValueError("Worker turns and elapsed budget must be positive and finite.")
+    if event_callback is not None and not callable(event_callback):
+        raise ValueError("The event callback must be callable.")
     endpoint = _validate_local_url(base_url)
     root = Path(workspace_root).resolve(strict=True)
     if not root.is_dir():
@@ -129,9 +138,11 @@ def run_local_task(
         max_elapsed_sec=max_elapsed_sec,
     )
     client = create_client(endpoint_config)
-    runner = HybridAgentRunner(root, config, orchestrator_client=client, worker_client=client)
+    runner = HybridAgentRunner(
+        root, config, orchestrator_client=client, worker_client=client, event_callback=event_callback,
+    )
     binding = create_tool_binding("orchestrator", context=context)
-    trace: list[dict[str, Any]] = []
+    trace: list[dict[str, Any]] = _RunTrace()
     checked: dict[str, str | None] = {}
 
     def assess(candidate: bytes) -> str | None:

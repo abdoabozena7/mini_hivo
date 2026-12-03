@@ -13,20 +13,31 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from hivo.hybrid import HybridAgentRunner, HybridRunConfig
 from hivo.hybrid.dispatch_policy import DispatchPlan, DispatchPolicy, InterfaceContract, LeafContract
 from hivo.providers import (
     ModelResponse,
     RawHttpResponse,
+    TokenUsage,
     create_client,
     groq_orchestrator,
     nvidia_nim_orchestrator,
     ollama_worker,
     openrouter_orchestrator,
 )
-from hivo.tools import ERR_INVALID_TARGET, ERR_PATH_SECURITY, HookRegistry, ToolProfile, ToolSpec, line_hash, ok_result
+from hivo.tools import (
+    ERR_INVALID_TARGET,
+    ERR_PATH_SECURITY,
+    HookRegistry,
+    ToolContext,
+    ToolProfile,
+    ToolSpec,
+    create_tool_binding,
+    line_hash,
+    ok_result,
+)
 
 
 def _openai_ok(
@@ -91,7 +102,12 @@ def _ollama_ok(
     return RawHttpResponse(200, json.dumps(body), {})
 
 
-def _reply(*calls: tuple[str, str, dict], content: str = "", finish_reason: str = "stop") -> ModelResponse:
+def _reply(
+    *calls: tuple[str, str, dict],
+    content: str = "",
+    finish_reason: str = "stop",
+    usage: TokenUsage | None = None,
+) -> ModelResponse:
     return ModelResponse(
         content=content,
         finish_reason=finish_reason,
@@ -99,6 +115,7 @@ def _reply(*calls: tuple[str, str, dict], content: str = "", finish_reason: str 
             {"id": call_id, "function": {"name": name, "arguments": arguments}}
             for call_id, name, arguments in calls
         ),
+        **({"usage": usage} if usage is not None else {}),
     )
 
 
@@ -119,7 +136,7 @@ class TestHybridLifecycle(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.ws = Path(directory.name)
 
-    def _runner(self, orchestrator, worker, *, prompter=None, checker=None, hooks=None, **config):
+    def _runner(self, orchestrator, worker, *, prompter=None, checker=None, hooks=None, callback=None, **config):
         return HybridAgentRunner(
             self.ws,
             HybridRunConfig(orchestrator=groq_orchestrator(), worker=ollama_worker(), **config),
@@ -127,6 +144,7 @@ class TestHybridLifecycle(unittest.TestCase):
             worker_client=worker,
             user_prompter=prompter,
             hooks=hooks,
+            event_callback=callback,
             **({"candidate_checker": checker} if checker is not None else {}),
         )
 
@@ -600,6 +618,147 @@ class TestHybridLifecycle(unittest.TestCase):
         self.assertEqual(result.error_code, "HISTORY_BUDGET_EXCEEDED")
         self.assertEqual(len(orchestrator.calls), 1)
         self.assertLessEqual(len(json.dumps(orchestrator.calls[0][0])), 4_000)
+
+    def _scripted_dispatch_run(self, clock=None, *, worker_usage=(None, None), callback=None):
+        """Dispatch one worker write; each scripted reply advances the fake clock when one is given."""
+
+        def after(seconds, reply):
+            def step(messages, **_):
+                if clock is not None:
+                    clock[0] += seconds
+                return reply
+
+            return step
+
+        dispatch = _reply(("dispatch", "dispatch_worker", {"task": "Create out", "target_files": ["out.txt"]}))
+        write = _reply(("write", "write_file", {"path": "out.txt", "content": "x"}), usage=worker_usage[0])
+        orchestrator = _ScriptedClient(after(0.25, dispatch), after(1.0, _reply(content="Finished")))
+        worker = _ScriptedClient(after(0.5, write), after(0.25, _reply(content="Created out.txt", usage=worker_usage[1])))
+        return self._runner(orchestrator, worker, max_elapsed_sec=60, callback=callback).run("Create out")
+
+    def test_trace_entries_carry_contiguous_seq_and_elapsed_ms_relative_to_run_start(self) -> None:
+        clock = [100.0]
+        delivered = []
+        with patch("hivo.hybrid.runner.time.monotonic", side_effect=lambda: clock[0]):
+            result = self._scripted_dispatch_run(clock, callback=lambda event, payload: delivered.append(payload))
+
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(
+            [(entry["event"], entry["elapsed_ms"]) for entry in result.trace],
+            [
+                ("run_started", 0.0),
+                ("orchestrator_turn", 250.0),
+                ("worker_started", 250.0),
+                ("worker_turn", 750.0),
+                ("worker_tool", 750.0),
+                ("worker_turn", 1000.0),
+                ("worker_finished", 1000.0),
+                ("orchestrator_tool", 1000.0),
+                ("orchestrator_turn", 2000.0),
+                ("run_finished", 2000.0),
+            ],
+        )
+        self.assertEqual([entry["seq"] for entry in result.trace], list(range(1, len(result.trace) + 1)))
+        self.assertTrue(all(isinstance(entry["elapsed_ms"], float) for entry in result.trace))
+        self.assertEqual(delivered, list(result.trace))
+        # Entries keep every pre-existing key: stamping must stay purely additive.
+        worker_turn = next(entry for entry in result.trace if entry["event"] == "worker_turn")
+        self.assertEqual(worker_turn["dispatch_index"], 1)
+        self.assertEqual((worker_turn["turn"], worker_turn["tool_calls"], worker_turn["content_chars"]), (1, 1, 0))
+
+    def test_event_callback_failures_are_recorded_without_text_and_keep_seq_contiguous(self) -> None:
+        def failing(event, payload):
+            if event == "worker_turn":
+                raise RuntimeError("PRIVATE_CALLBACK_FAILURE")
+
+        result = self._scripted_dispatch_run(callback=failing)
+
+        self.assertEqual(result.status, "completed")
+        self.assertEqual((self.ws / "out.txt").read_bytes(), b"x")
+        trace = list(result.trace)
+        self.assertEqual([entry["seq"] for entry in trace], list(range(1, len(trace) + 1)))
+        errors = [index for index, entry in enumerate(trace) if entry["event"] == "event_callback_error"]
+        self.assertEqual([trace[index]["source_event"] for index in errors], ["worker_turn", "worker_turn"])
+        for index in errors:
+            self.assertEqual(trace[index - 1]["event"], "worker_turn")
+            self.assertEqual(set(trace[index]), {"event", "seq", "elapsed_ms", "source_event"})
+        self.assertNotIn("PRIVATE_CALLBACK_FAILURE", json.dumps(trace))
+        self.assertEqual(
+            [entry["event"] for entry in trace if entry["event"] != "event_callback_error"][-1], "run_finished",
+        )
+
+    def test_worker_turn_reports_provider_token_counts_only_when_present(self) -> None:
+        reported = (TokenUsage(prompt_tokens=120, completion_tokens=17), TokenUsage(completion_tokens=5))
+        for usage, expected in (
+            (reported, [(120, 17), (None, 5)]),
+            ((None, None), [(None, None), (None, None)]),
+        ):
+            with self.subTest(expected=expected):
+                (self.ws / "out.txt").unlink(missing_ok=True)
+                result = self._scripted_dispatch_run(worker_usage=usage)
+
+                self.assertEqual(result.worker_runs[0].status, "done")
+                turns = [entry for entry in result.trace if entry["event"] == "worker_turn"]
+                self.assertEqual([(entry.get("prompt_tokens"), entry.get("completion_tokens")) for entry in turns], expected)
+                for entry, (prompt, completion) in zip(turns, expected):
+                    self.assertEqual("prompt_tokens" in entry, prompt is not None)
+                    self.assertEqual("completion_tokens" in entry, completion is not None)
+                self.assertEqual(result.worker_runs[0].usage.prompt_tokens, expected[0][0])
+
+    def test_direct_worker_calls_stamp_plain_list_traces_from_runner_creation(self) -> None:
+        clock = [10.0]
+        with patch("hivo.hybrid.runner.time.monotonic", side_effect=lambda: clock[0]):
+            worker = _ScriptedClient(
+                _reply(("write", "write_file", {"path": "out.txt", "content": "x"})),
+                _reply(content="Created out.txt"),
+            )
+            runner = self._runner(_ScriptedClient(), worker)
+            clock[0] = 10.5
+            trace: list[dict] = []
+            binding = create_tool_binding("orchestrator", context=ToolContext(workspace_root=self.ws, allowed_commands=()))
+            report = runner._run_worker(
+                dispatch_index=1, orch_binding=binding, packet={"task": "Create out", "target_files": ["out.txt"]},
+                worker_profile=runner._build_worker_profile(), deadline=None, trace=trace,
+            )
+
+        self.assertEqual(report.status, "done")
+        self.assertEqual([entry["seq"] for entry in trace], list(range(1, len(trace) + 1)))
+        self.assertEqual({entry["elapsed_ms"] for entry in trace}, {500.0})
+
+    def test_restore_targets_uses_the_injected_writer_and_never_overwrites_foreign_bytes(self) -> None:
+        from hivo.hybrid._runner_targets import _read_target_state, _restore_targets
+
+        failure = (False, "Could not restore 1 exact target file(s).")
+        target = self.ws / "out.txt"
+        target.write_bytes(b"before")
+        snapshot = {target: _read_target_state(target)}
+        target.write_bytes(b"worker")
+        owned = {target: _read_target_state(target)}
+        offered = []
+
+        def failing_writer(path, data):
+            offered.append((path, data))
+            raise PermissionError("fixture")
+
+        self.assertEqual(_restore_targets(snapshot, owned, writer_fn=failing_writer), failure)
+        self.assertEqual((offered, target.read_bytes()), ([(target, b"before")], b"worker"))
+
+        target.write_bytes(b"foreign edit")
+        self.assertEqual(_restore_targets(snapshot, owned, writer_fn=failing_writer), failure)
+        self.assertEqual((len(offered), target.read_bytes()), (1, b"foreign edit"))
+
+        target.write_bytes(b"worker")
+        owned = {target: _read_target_state(target)}
+        self.assertEqual(_restore_targets(snapshot, owned), (True, None))
+        self.assertEqual(target.read_bytes(), b"before")
+
+        created = self.ws / "new.txt"
+        absent = {created: _read_target_state(created)}
+        created.write_bytes(b"worker")
+        writer = Mock()
+        self.assertEqual(_restore_targets(absent, {created: _read_target_state(created)}, writer_fn=writer), (True, None))
+        writer.assert_not_called()
+        self.assertFalse(created.exists())
 
 
 class TestHybridAgentRunnerControlledE2E(unittest.TestCase):

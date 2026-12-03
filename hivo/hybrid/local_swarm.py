@@ -13,7 +13,7 @@ import posixpath
 import re
 import time
 from types import MappingProxyType
-from typing import Literal
+from typing import Any, Literal
 
 from hivo.providers import (
     DEFAULT_OLLAMA_BASE_URL,
@@ -635,6 +635,74 @@ def _resolve_browser_repair_target(
     )
 
 
+class _SwarmTelemetry:
+    _STAGES = {
+        "planner": ("specialist", "Layer 1 \u00b7 Decomposer", "Planning the project topology"),
+        "worker": ("worker", "Layer 2 \u00b7 Worker", "Drafting and checking the module"),
+        "falsifier": ("specialist", "Layer 3 \u00b7 Falsifier", "Probing candidate edge cases"),
+        "integration": ("gate", "Layer 4.5 \u00b7 Integration", "Checking cross-module behavior"),
+        "verifier": ("gate", "Layer 5 \u00b7 Verifier", "Checking the project in the sandbox"),
+    }
+    _CATCHES = {
+        "layer1_syntax": ("worker", "The candidate did not pass syntax checks."),
+        "layer2_linker": ("worker", "The candidate did not pass composition checks."),
+        "layer3_sandbox": ("verifier", "The candidate did not pass sandbox checks."),
+        "layer4_falsifier": ("falsifier", "Adversarial review found a candidate defect."),
+        "layer4_5_integration": ("integration", "The integration probe found a candidate defect."),
+        "layer5_browser": ("verifier", "The candidate did not pass browser verification."),
+    }
+
+    def __init__(self, callback: Callable[[str, dict[str, Any]], None] | None) -> None:
+        self.callback = callback
+        self.active: dict[str, dict[str, Any]] = {}
+
+    def _emit(self, event: str, node: dict[str, Any], **update: Any) -> None:
+        if self.callback is None:
+            return
+        payload = {**node, **update}
+        if "target_files" in payload:
+            payload["target_files"] = list(payload["target_files"])
+        try:
+            self.callback(event, payload)
+        except Exception:
+            pass
+
+    def start(self, stage: str, *, module: str | None = None) -> None:
+        if self.callback is None or stage in self.active:
+            return
+        role, label, action = self._STAGES[stage]
+        node: dict[str, Any] = {
+            "node_id": f"swarm:{stage}", "parent_id": "orchestrator", "role": role, "label": label,
+            "depth": 1, "current_action": action, "status": "active",
+        }
+        if module is not None:
+            node.update(node_id=f"swarm:worker:{module}", parent_id="swarm:planner", depth=2,
+                        label=f"{label} ({module})", target_files=(module,))
+        self.active[stage] = node
+        self._emit("stage_started", node)
+
+    def complete(self, stage: str, *, status: str = "completed", summary: str | None = None) -> None:
+        node = self.active.pop(stage, None)
+        if node is not None:
+            self._emit("stage_completed", node, status=status, current_action="", summary=summary or "Stage finished.")
+
+    def catch(self, layer: str, count: int) -> None:
+        if self.callback is None:
+            return
+        stage, summary = self._CATCHES[layer]
+        node = self.active.get(stage) or self.active.get("integration") or self.active.get("verifier")
+        if node is not None:
+            self._emit("layer_catch", node, layer=layer, count=count, summary=summary)
+
+    def finish(self, result: LocalSwarmResult | None) -> None:
+        completed = result is not None and result.status == "verified"
+        summary = None if completed else (
+            result.stop_reason.replace("_", " ").capitalize() + "." if result else "Stage interrupted."
+        )
+        for stage in reversed(tuple(self.active)):
+            self.complete(stage, status="completed" if completed else "failed", summary=summary)
+
+
 def run_local_swarm(
     workspace_root: str | Path,
     project: SwarmProjectSpec | str,
@@ -662,8 +730,12 @@ def run_local_swarm(
     browser_runner: Callable[[Sequence[str], bytes, float], tuple[int, bytes, bytes]] | None = None,
     client: ModelClient | None = None,
     peer_client: ModelClient | None = None,
+    event_callback: Callable[[str, dict[str, Any]], None] | None = None,
 ) -> LocalSwarmResult:
-    """Synthesize and verify a multi-file project locally across 5 verification layers."""
+    """Synthesize and verify a multi-file project locally across 5 verification layers.
+
+    An optional observer receives stage lifecycle and layer catch events as they occur.
+    """
     start = time.monotonic()
 
     # Enforce strict local-only model tag and loopback URL before touching any client or workspace.
@@ -882,8 +954,10 @@ def run_local_swarm(
         active_peer_client = create_client(peer_endpoint_config)
         owns_peer_client = True
 
+    telemetry = _SwarmTelemetry(event_callback)
+    result = None
     try:
-        return _execute_local_swarm(
+        result = _execute_local_swarm(
             root=root,
             tool_ctx=tool_ctx,
             project=project,
@@ -908,8 +982,11 @@ def run_local_swarm(
             layer_catches=layer_catches,
             record_metric=record_metric,
             build_result=build_result,
+            telemetry=telemetry,
         )
+        return result
     finally:
+        telemetry.finish(result)
         if owns_peer_client and active_peer_client is not None:
             close_peer = getattr(active_peer_client, "close", None)
             if callable(close_peer):
@@ -946,8 +1023,19 @@ def _execute_local_swarm(
     layer_catches: dict[str, int],
     record_metric: Callable[[SubAgentCallMetric], None],
     build_result: Callable[..., LocalSwarmResult],
+    telemetry: _SwarmTelemetry,
 ) -> LocalSwarmResult:
     has_peer = active_peer_client is not None
+
+    def record_catch(layer: str) -> None:
+        layer_catches[layer] += 1
+        telemetry.catch(layer, layer_catches[layer])
+
+    def verify_runtime(*args: Any, **kwargs: Any) -> LayerVerdict:
+        telemetry.start("verifier")
+        return verify_module_runtime(*args, **kwargs)
+
+    telemetry.start("planner")
 
     project_from_planner = isinstance(project, str)
     if isinstance(project, str):
@@ -1173,6 +1261,8 @@ def _execute_local_swarm(
                 return build_result("failed", "deadline_exceeded", error=str(exc))
             return build_result("failed", "topology_failed", error=str(exc))
 
+    telemetry.complete("planner", summary="Project topology resolved.")
+
     # Strict in-memory staging: NO unverified bytes ever touch workspace_root.
     staged_files: dict[str, bytes] = {}
     certs: dict[str, ArtifactCertificate] = {}
@@ -1188,6 +1278,7 @@ def _execute_local_swarm(
                 error=f"Deadline exceeded before synthesizing '{module.path}'.",
             )
 
+        telemetry.start("worker", module=module.path)
         upstream_paths = _collect_transitive_upstream(
             module.path,
             spec.modules,
@@ -1406,7 +1497,7 @@ def _execute_local_swarm(
                 )
 
             if cand_text is None:
-                layer_catches["layer1_syntax"] += 1
+                record_catch("layer1_syntax")
                 return _CandidateEval(
                     cand_str=None,
                     cand_bytes=b"",
@@ -1436,9 +1527,9 @@ def _execute_local_swarm(
                     )
             if not l1.passed or not l2.passed or extra_browser_l2:
                 if not l1.passed:
-                    layer_catches["layer1_syntax"] += 1
+                    record_catch("layer1_syntax")
                 if not l2.passed or extra_browser_l2:
-                    layer_catches["layer2_linker"] += 1
+                    record_catch("layer2_linker")
                 eval_issues = (*l1.issues, *l2.issues, *extra_browser_l2) or (
                     f"Compositional verification failed for '{module.path}'.",
                 )
@@ -1458,7 +1549,7 @@ def _execute_local_swarm(
                 module.path, module.responsibility, eval_bytes, eval_cert
             )
             if spec_align is not None and not spec_align.passed:
-                layer_catches["layer2_linker"] += 1
+                record_catch("layer2_linker")
                 eval_issues = spec_align.issues or (
                     f"Specification certificate alignment failed for '{module.path}'.",
                 )
@@ -1475,7 +1566,7 @@ def _execute_local_swarm(
                 module, trial_files, {**certs, module.path: eval_cert}
             )
             if dep_comp is not None and not dep_comp.passed:
-                layer_catches["layer2_linker"] += 1
+                record_catch("layer2_linker")
                 return _CandidateEval(
                     cand_str=cand_text,
                     cand_bytes=eval_bytes,
@@ -1489,7 +1580,7 @@ def _execute_local_swarm(
                 dep.casefold().endswith((".html", ".htm", ".css"))
                 for dep in module.deps
             )
-            l3 = verify_module_runtime(
+            l3 = verify_runtime(
                 trial_files,
                 module.path,
                 eval_cert,
@@ -1503,7 +1594,7 @@ def _execute_local_swarm(
                 executor=sandbox_executor,
             )
             if not l3.passed:
-                layer_catches["layer3_sandbox"] += 1
+                record_catch("layer3_sandbox")
                 eval_issues = l3.issues or (
                     f"Runtime sandbox verification failed for '{module.path}'.",
                 )
@@ -1540,6 +1631,7 @@ def _execute_local_swarm(
             ):
                 return current_issues
             auditor_runs_for_module += 1
+            telemetry.start("falsifier")
             try:
                 (audit_ok, audit_defects), audit_metric = audit_module_semantics(
                     active_client,
@@ -1553,7 +1645,7 @@ def _execute_local_swarm(
                 )
                 record_metric(audit_metric)
                 if not audit_ok and audit_defects:
-                    layer_catches["layer4_falsifier"] += 1
+                    record_catch("layer4_falsifier")
                     return tuple(f"Specification audit defect: {d}" for d in audit_defects)
             except TimeoutError as exc:
                 raise _SwarmAbortError(
@@ -1631,6 +1723,7 @@ def _execute_local_swarm(
                 "python" if mod_suffix == ".py" else "javascript"
             )
             generated_probes: list[str] = []
+            telemetry.start("falsifier")
             try:
                 if enable_function_falsifiers and not module.is_cli:
                     callable_exports = [
@@ -1775,7 +1868,7 @@ def _execute_local_swarm(
                         "Satisfiable specification probe passed by peer candidate."
                     )
                     if not all(r.passed for r in res_list):
-                        layer_catches["layer4_falsifier"] += 1
+                        record_catch("layer4_falsifier")
                     for idx_d, r_d in enumerate(res_list):
                         if r_d.passed:
                             passed_so_far[idx_d] += 1
@@ -1802,7 +1895,7 @@ def _execute_local_swarm(
                             validated_probes.append(probe_code)
                         probe_matrix[probe_code] = res_list
                         probe_diagnoses[probe_code] = timeout_diag
-                        layer_catches["layer4_falsifier"] += 1
+                        record_catch("layer4_falsifier")
                         continue
 
                     all_self_bug = all(
@@ -1820,7 +1913,7 @@ def _execute_local_swarm(
                     )
                     if all_self_bug or is_probe_self_error(ref_res, candidate_scope):
                         if any(r.timed_out for r in res_list):
-                            layer_catches["layer4_falsifier"] += 1
+                            record_catch("layer4_falsifier")
                         continue
 
                     ref_summary = summarize_probe_failure(ref_res)
@@ -1836,7 +1929,7 @@ def _execute_local_swarm(
                             validated_probes.append(probe_code)
                         probe_matrix[probe_code] = res_list
                         probe_diagnoses[probe_code] = ref_crash_diag
-                        layer_catches["layer4_falsifier"] += 1
+                        record_catch("layer4_falsifier")
                         for idx_d, r_d in enumerate(res_list):
                             raw_d = (
                                 "\n".join(p for p in (r_d.stderr, r_d.stdout) if p)
@@ -1916,7 +2009,7 @@ def _execute_local_swarm(
                                 validated_probes.append(probe_code)
                             probe_matrix[probe_code] = res_list
                             probe_diagnoses[probe_code] = diagnosis
-                            layer_catches["layer4_falsifier"] += 1
+                            record_catch("layer4_falsifier")
                             for idx_d, r_d in enumerate(res_list):
                                 raw_d = (
                                     "\n".join(p for p in (r_d.stderr, r_d.stdout) if p)
@@ -1925,7 +2018,7 @@ def _execute_local_swarm(
                                 if r_d.timed_out or detect_candidate_runtime_crash(raw_d, [module.path])[0]:
                                     crashed_so_far[idx_d] = True
                         elif any(r.timed_out for r in res_list):
-                            layer_catches["layer4_falsifier"] += 1
+                            record_catch("layer4_falsifier")
 
             scored_evals: list[tuple[tuple[int, int, int], _CandidateEval]] = []
             for idx_d, d in enumerate(valid_drafts):
@@ -2072,7 +2165,7 @@ def _execute_local_swarm(
                     timeout_diag = (
                         f"Execution timed out (infinite loop) while testing '{module.path}'"
                     )
-                    layer_catches["layer4_falsifier"] += 1
+                    record_catch("layer4_falsifier")
                     eval_issues = (
                         f"Uncaught runtime crash in '{module.path}': {timeout_diag}",
                         prev_summary,
@@ -2091,7 +2184,7 @@ def _execute_local_swarm(
                     )
                     if prev_crash:
                         eval_is_crash = True
-                    layer_catches["layer4_falsifier"] += 1
+                    record_catch("layer4_falsifier")
                     prev_snippet = _format_failing_probe_context(prev_probe, prev_raw)
                     eval_issues = (
                         "Regression on previously validated edge-case probe:",
@@ -2107,6 +2200,7 @@ def _execute_local_swarm(
                 and not (use_upfront_matrix and enable_function_falsifiers)
                 and falsifier_runs_for_module < max_critic_runs
             ):
+                telemetry.start("falsifier")
                 try:
                     probe_code, probe_metric = generate_falsification_probe(
                         active_client,
@@ -2176,7 +2270,7 @@ def _execute_local_swarm(
                             f"Execution timed out (infinite loop) while testing '{module.path}'"
                         )
                         failure_summary = summarize_probe_failure(probe_res)
-                        layer_catches["layer4_falsifier"] += 1
+                        record_catch("layer4_falsifier")
                         if len(validated_probes) < 3 and probe_code not in validated_probes:
                             validated_probes.append(probe_code)
                         eval_issues = (
@@ -2201,7 +2295,7 @@ def _execute_local_swarm(
                         probe_snippet = _format_failing_probe_context(probe_code, raw_failure)
                         if is_crash:
                             eval_is_crash = True
-                            layer_catches["layer4_falsifier"] += 1
+                            record_catch("layer4_falsifier")
                             if len(validated_probes) < 3 and probe_code not in validated_probes:
                                 validated_probes.append(probe_code)
                             eval_issues = (
@@ -2255,7 +2349,7 @@ def _execute_local_swarm(
                                 ) from exc
 
                             if is_bug:
-                                layer_catches["layer4_falsifier"] += 1
+                                record_catch("layer4_falsifier")
                                 if len(validated_probes) < 3 and probe_code not in validated_probes:
                                     validated_probes.append(probe_code)
                                 eval_issues = (
@@ -2495,6 +2589,8 @@ def _execute_local_swarm(
                     )
         except _SwarmAbortError as abort_exc:
             return abort_exc.result
+        telemetry.complete("falsifier", summary="Candidate review finished.")
+        telemetry.complete("worker", summary="Module staged for project verification.")
 
     # Phase 2: 2-round whole-project compositional cross-check across all staged modules.
     repaired_in_phase2 = False
@@ -2529,9 +2625,9 @@ def _execute_local_swarm(
             continue
 
         if not l1.passed:
-            layer_catches["layer1_syntax"] += 1
+            record_catch("layer1_syntax")
         if not l2.passed or spec_align_issues or html_asset_issues:
-            layer_catches["layer2_linker"] += 1
+            record_catch("layer2_linker")
 
         xc_issues: tuple[str, ...] = (
             *l1.issues,
@@ -2617,7 +2713,7 @@ def _execute_local_swarm(
                 )
 
             if xc_cand is None:
-                layer_catches["layer1_syntax"] += 1
+                record_catch("layer1_syntax")
                 xc_issues = (
                     "Reply did not contain one complete source code block (never return prose-only or diff patches).",
                 )
@@ -2647,13 +2743,13 @@ def _execute_local_swarm(
 
             if not xc_l1.passed or not xc_l2.passed or xc_spec_issues or xc_html_issues:
                 if not xc_l1.passed:
-                    layer_catches["layer1_syntax"] += 1
+                    record_catch("layer1_syntax")
                 if not xc_l2.passed or xc_spec_issues or xc_html_issues:
-                    layer_catches["layer2_linker"] += 1
+                    record_catch("layer2_linker")
                 xc_issues = (*xc_l1.issues, *xc_l2.issues, *xc_spec_issues, *xc_html_issues)
                 continue
 
-            xc_l3 = verify_module_runtime(
+            xc_l3 = verify_runtime(
                 xc_trial,
                 module.path,
                 xc_cert,
@@ -2667,7 +2763,7 @@ def _execute_local_swarm(
                 executor=sandbox_executor,
             )
             if not xc_l3.passed:
-                layer_catches["layer3_sandbox"] += 1
+                record_catch("layer3_sandbox")
                 xc_issues = xc_l3.issues
                 continue
 
@@ -2706,9 +2802,9 @@ def _execute_local_swarm(
                 )
             if not post_l1.passed or not post_l2.passed or post_spec_issues or post_html_issues:
                 if not post_l1.passed:
-                    layer_catches["layer1_syntax"] += 1
+                    record_catch("layer1_syntax")
                 if not post_l2.passed or post_spec_issues or post_html_issues:
-                    layer_catches["layer2_linker"] += 1
+                    record_catch("layer2_linker")
                 return build_result(
                     "failed",
                     "compositional_link_failed",
@@ -2720,6 +2816,7 @@ def _execute_local_swarm(
 
     # Phase 2.5: Layer 4.5 Cross-Module End-to-End Integration Verification.
     if enable_integration_layer and max_integration_repair_rounds > 0:
+        telemetry.start("integration")
         int_lang: Literal["python", "javascript"] = (
             "python"
             if any(m.path.casefold().endswith(".py") for m in spec.modules)
@@ -2899,7 +2996,7 @@ def _execute_local_swarm(
                     *([int_probe_snippet] if int_probe_snippet else []),
                 )
 
-            layer_catches["layer4_5_integration"] += 1
+            record_catch("layer4_5_integration")
             already_blamed_integration.add(culprit_path)
             prior_culprit_repairs = integration_repair_counts.get(culprit_path, 0)
             integration_repair_counts[culprit_path] = prior_culprit_repairs + 1
@@ -2979,7 +3076,7 @@ def _execute_local_swarm(
                 )
 
             if int_cand is None:
-                layer_catches["layer1_syntax"] += 1
+                record_catch("layer1_syntax")
                 continue
 
             int_bytes = int_cand.encode("utf-8")
@@ -3015,13 +3112,13 @@ def _execute_local_swarm(
                     int_l2_failed = True
 
             if int_l1_failed:
-                layer_catches["layer1_syntax"] += 1
+                record_catch("layer1_syntax")
             if int_l2_failed:
-                layer_catches["layer2_linker"] += 1
+                record_catch("layer2_linker")
             if int_l1_failed or int_l2_failed:
                 continue
 
-            int_l3 = verify_module_runtime(
+            int_l3 = verify_runtime(
                 int_trial,
                 culprit_path,
                 int_cert,
@@ -3035,14 +3132,17 @@ def _execute_local_swarm(
                 executor=sandbox_executor,
             )
             if not int_l3.passed:
-                layer_catches["layer3_sandbox"] += 1
+                record_catch("layer3_sandbox")
                 continue
 
             staged_files[culprit_path] = int_bytes
             certs[culprit_path] = int_cert
 
+        telemetry.complete("integration", summary="Cross-module verification stage finished.")
+
     # Phase 3: Layer 5 autonomous headless Chromium verification & targeted repair.
     if enable_browser_layer and spec.browser_entry is not None:
+        telemetry.start("verifier")
         if time.monotonic() >= deadline:
             return build_result(
                 "failed",
@@ -3116,7 +3216,7 @@ def _execute_local_swarm(
             if b_verdict.passed:
                 break
 
-            layer_catches["layer5_browser"] += 1
+            record_catch("layer5_browser")
             suspect = _resolve_browser_repair_target(b_verdict, spec, modules_by_path)
             suspect_used = browser_suspect_rounds.get(suspect, 0)
 
@@ -3225,7 +3325,7 @@ def _execute_local_swarm(
                 )
 
             if b_cand is None:
-                layer_catches["layer1_syntax"] += 1
+                record_catch("layer1_syntax")
                 browser_l1_l2_streaks[suspect] = browser_l1_l2_streaks.get(suspect, 0) + 1
                 rejected_repair_issues[suspect] = (
                     "Previous repair did not contain one complete source code block (never return prose-only or diff patches).",
@@ -3275,16 +3375,16 @@ def _execute_local_swarm(
                     trial_issues.extend(m_spec_issues)
 
             if trial_l1_failed:
-                layer_catches["layer1_syntax"] += 1
+                record_catch("layer1_syntax")
             if trial_l2_failed:
-                layer_catches["layer2_linker"] += 1
+                record_catch("layer2_linker")
             if trial_l1_failed or trial_l2_failed:
                 browser_l1_l2_streaks[suspect] = browser_l1_l2_streaks.get(suspect, 0) + 1
                 rejected_repair_issues[suspect] = tuple(dict.fromkeys(trial_issues))
                 continue
 
             if PurePosixPath(suspect).suffix.casefold() in {".py", ".js", ".cjs", ".mjs"}:
-                b_l3 = verify_module_runtime(
+                b_l3 = verify_runtime(
                     b_trial,
                     suspect,
                     b_cert,
@@ -3294,7 +3394,7 @@ def _execute_local_swarm(
                     executor=sandbox_executor,
                 )
                 if not b_l3.passed:
-                    layer_catches["layer3_sandbox"] += 1
+                    record_catch("layer3_sandbox")
                     browser_l1_l2_streaks[suspect] = browser_l1_l2_streaks.get(suspect, 0) + 1
                     rejected_repair_issues[suspect] = b_l3.issues
                     continue

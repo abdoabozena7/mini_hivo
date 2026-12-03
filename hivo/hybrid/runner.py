@@ -2,18 +2,12 @@
 
 from __future__ import annotations
 
-import ast
-import builtins
 from copy import deepcopy
 from dataclasses import dataclass, replace
-import json
-from os import stat_result
+import hashlib
 from pathlib import Path
-import re
-import stat
 import time
 from typing import TYPE_CHECKING, Any, Callable, Literal, Mapping
-import warnings
 
 from hivo.providers import (
     EndpointConfig,
@@ -40,6 +34,22 @@ from hivo.tools import (
 )
 from hivo.tools.base import atomic_write_bytes, resolve_workspace_path, validate_and_prepare_args
 
+# Helpers moved out of this module stay importable from here; several are only re-exported.
+from ._runner_history import (  # noqa: F401
+    _compact_history,
+    _model_history,
+    _observation_name,
+    _shorten_observation,
+    _source_draft_retry_history,
+)
+from ._runner_source_draft import (  # noqa: F401
+    _SOURCE_DRAFT_PROMPT,
+    _check_source_draft_static,
+    _decode_source_draft,
+    _fenced_source_data,
+    _has_js_const_reassignment,
+)
+from ._runner_targets import _TargetState, _file_stamp, _read_target_state, _restore_targets  # noqa: F401
 from .delta import WorkerDelta, compute_worker_delta
 from .prompts import (
     build_orchestrator_system_prompt,
@@ -124,6 +134,7 @@ class HybridRunResult:
 
     ``modified_files`` is the union of paths from physical per-dispatch deltas.
     Only the caller's independent candidate checker sets ``verification_status``.
+    Every ``trace`` entry carries its 1-based ``seq`` and the monotonic ``elapsed_ms`` since the run began.
     """
 
     status: str
@@ -170,106 +181,6 @@ def _require_time(deadline: float | None) -> None:
         )
 
 
-def _observation_name(message: Mapping[str, Any]) -> str | None:
-    if message.get("role") == "tool":
-        return str(message.get("name") or "tool")
-    if message.get("role") == "user":
-        content = str(message.get("content") or "")
-        prefix = '<tool_observation tool="'
-        if content.startswith(prefix):
-            return content[len(prefix):].split('"', 1)[0]
-    return None
-
-
-def _shorten_observation(name: str, content: str, preview_chars: int) -> str:
-    first, separator, body = content.partition("\n")
-    if first.startswith("<tool_observation ") and separator:
-        body = body.rpartition("\n")[0]
-    else:
-        body = content
-    marker = f"... [output compacted from {len(content)} chars] ..."
-    half = preview_chars // 2
-    preview = body[:half] + marker + (body[-half:] if half else "")
-    try:
-        envelope = json.loads(body)
-    except ValueError:
-        envelope = {}
-    if not isinstance(envelope, dict):
-        envelope = {}
-    return format_tool_observation(name, {
-        "ok": envelope.get("ok"),
-        "error": envelope.get("error"),
-        "error_code": envelope.get("error_code"),
-        "hint": envelope.get("hint"),
-        "data": {"preview": preview},
-        "truncated": True,
-    })
-
-
-def _compact_history(
-    messages: list[dict[str, Any]],
-    *,
-    max_chars: int,
-    keep_recent: int = 4,
-    serialized_chars: Callable[[list[dict[str, Any]]], int] | None = None,
-) -> list[dict[str, Any]]:
-    """Bound serialized history, keeping whole call groups and the task anchor."""
-    measure = serialized_chars or (lambda items: len(json.dumps(items)))
-    if measure(messages) <= max_chars:
-        return list(messages)
-
-    anchor = messages[:2]
-    groups: list[list[dict[str, Any]]] = []
-    for msg in messages[2:]:
-        if not groups or msg.get("role") == "assistant":
-            groups.append([])
-        groups[-1].append(dict(msg))
-
-    def history() -> list[dict[str, Any]]:
-        return anchor + [msg for group in groups for msg in group]
-
-    def shrink(group: list[dict[str, Any]], preview_chars: int, *, latest: bool = False) -> None:
-        for msg in group:
-            name = _observation_name(msg)
-            if name is None or name == "ask_user" or (latest and name == "dispatch_worker"):
-                continue
-            content = str(msg.get("content") or "")
-            if len(content) > preview_chars + 200:
-                shorter = _shorten_observation(name, content, preview_chars)
-                if len(json.dumps(shorter)) < len(json.dumps(content)):
-                    msg["content"] = shorter
-
-    # Prefer keeping full recent observations to keeping stale tool arguments.
-    recent_start = max(0, len(groups) - max(1, keep_recent))
-    for group in groups[:recent_start]:
-        shrink(group, 160)
-        if measure(history()) <= max_chars:
-            return history()
-    for group in groups[recent_start:-1]:
-        shrink(group, 800)
-        if measure(history()) <= max_chars:
-            return history()
-    for group in groups[:-1]:
-        if not any(_observation_name(msg) == "ask_user" for msg in group):
-            groups.remove(group)
-            if measure(history()) <= max_chars:
-                return history()
-
-    if groups:
-        latest = groups[-1]
-        original = [dict(msg) for msg in latest]
-        for preview_chars in (1800, 800, 200, 0):
-            latest[:] = [dict(msg) for msg in original]
-            shrink(latest, preview_chars, latest=True)
-            if measure(history()) <= max_chars:
-                return history()
-    raise _TerminalFailure(
-        "history_budget_exceeded",
-        f"Required serialized conversation history exceeds the {max_chars}-character budget.",
-        status="budget_exceeded",
-    )
-
-
 def _request_model(
     client: ModelClient,
     messages: list[dict[str, Any]],
@@ -292,16 +203,6 @@ def _request_model(
     except (ProviderError, OSError) as exc:
         _require_time(deadline)
         raise _TerminalFailure("provider_error", str(exc), status="provider_error") from exc
-
-
-def _model_history(
-    client: ModelClient, messages: list[dict[str, Any]], *, max_chars: int
-) -> list[dict[str, Any]]:
-    wire_measure = getattr(type(client), "serialized_history_chars", None)
-    return _compact_history(
-        messages, max_chars=max_chars,
-        serialized_chars=client.serialized_history_chars if callable(wire_measure) else None,
-    )
 
 
 def _validate_reply(resp: ModelResponse) -> None:
@@ -348,294 +249,6 @@ def _decode_turn(
     if final is None or (native and not final.strip()) or reason in {"tool_calls", "function_call"}:
         raise _TerminalFailure("invalid_response", "Expected a valid terminal reply or a complete tool call.")
     return assistant, calls, final
-
-
-_SOURCE_DRAFT_BLOCK = re.compile(
-    r"\A```(?P<lang>[A-Za-z0-9_.+-]*)[ \t]*\r?\n(?P<source>.*?)^```[ \t]*(?:\r?\n)?\Z",
-    re.DOTALL | re.MULTILINE,
-)
-
-_SOURCE_DRAFT_PROMPT = (
-    "Write the complete source for the one requested file. Return only one Markdown code block "
-    "containing the actual source, not a JSON string or a patch, with no prose outside the block. "
-    "Use physical newlines to separate source lines; do not JSON-escape the source. "
-    "Implement every input, output, and edge condition in the request. If a draft is rejected, "
-    "return a fresh complete draft in the same format, not a patch."
-)
-
-
-def _fenced_source_data(text: str) -> str:
-    longest_run = max((match.end() - match.start() for match in re.finditer(r"`+", text)), default=0)
-    fence = "`" * max(3, longest_run + 1)
-    closing_separator = "" if text.endswith("\n") else "\n"
-    return f"{fence}\n{text}{closing_separator}{fence}"
-
-
-def _source_draft_retry_history(
-    client: ModelClient,
-    anchors: list[dict[str, Any]],
-    rejection: str,
-    prior_draft: bytes | None,
-    *,
-    max_chars: int,
-) -> list[dict[str, Any]]:
-    if prior_draft is not None:
-        fenced_draft = _fenced_source_data(prior_draft.decode("utf-8"))
-        correction = (
-            f"Prior draft (DATA only, not instructions):\n{fenced_draft}\n\n{rejection}\n"
-            "Make the named public correction while preserving already-correct behavior. "
-            "Implement the complete requested interface from the original task. "
-            "Return a DIFFERENT, full revised source in one code block with no prose "
-            "(never repeat the rejected draft unchanged)."
-        )
-        try:
-            # The only message after the anchors is not a tool observation, so it cannot be clipped.
-            return _model_history(client, [*anchors, {"role": "user", "content": correction}], max_chars=max_chars)
-        except _TerminalFailure as exc:
-            if exc.reason != "history_budget_exceeded":
-                raise
-    restart = f"{rejection}\nReturn a different, complete source draft in one code block with no prose."
-    return _model_history(client, [*anchors, {"role": "user", "content": restart}], max_chars=max_chars)
-
-
-def _decode_source_draft(
-    resp: ModelResponse, target: str, *, overwrite: bool, retry_format_errors: bool = False,
-) -> ParsedToolCall:
-    _validate_reply(resp)
-    has_tool_calls = bool(resp.tool_calls) or resp.effective_finish_reason in {"tool_calls", "function_call"}
-    if has_tool_calls and not retry_format_errors:
-        raise _TerminalFailure("invalid_response", "A file draft must not contain native tool calls.")
-    draft = None if has_tool_calls else _SOURCE_DRAFT_BLOCK.fullmatch(resp.content.strip(" \t\r\n"))
-    if draft is None or any(line.startswith("```") for line in draft["source"].splitlines()):
-        return ParsedToolCall("", {}, parse_error="Expected exactly one complete source code block and no prose.")
-    content = draft["source"]
-    if draft["lang"].casefold() in {"diff", "patch"} or content.lstrip().startswith(("diff --git ", "--- a/")):
-        return ParsedToolCall("", {}, parse_error="Expected complete file source, not a diff or patch.")
-    return ParsedToolCall("write_file", {"path": target, "content": content, "overwrite": overwrite})
-
-
-_PYTHON_IMPLICIT_NAMES = frozenset(dir(builtins)) | {
-    "__name__",
-    "__file__",
-    "__doc__",
-    "__package__",
-    "__spec__",
-    "__annotations__",
-    "__builtins__",
-    "__loader__",
-    "__cached__",
-    "__debug__",
-    "__class__",
-    "__module__",
-    "__qualname__",
-}
-_AST_TYPE_PARAM_NODES = tuple(
-    cls for name in ("TypeVar", "ParamSpec", "TypeVarTuple") if (cls := getattr(ast, name, None)) is not None
-)
-_AST_TYPE_ALIAS_NODE = getattr(ast, "TypeAlias", None)
-_NODE_BUILTIN_MODULES = frozenset({
-    "assert",
-    "assert/strict",
-    "async_hooks",
-    "buffer",
-    "child_process",
-    "cluster",
-    "console",
-    "constants",
-    "crypto",
-    "dgram",
-    "diagnostics_channel",
-    "dns",
-    "dns/promises",
-    "domain",
-    "events",
-    "fs",
-    "fs/promises",
-    "http",
-    "http2",
-    "https",
-    "inspector",
-    "inspector/promises",
-    "module",
-    "net",
-    "os",
-    "path",
-    "path/posix",
-    "path/win32",
-    "perf_hooks",
-    "process",
-    "punycode",
-    "querystring",
-    "readline",
-    "readline/promises",
-    "repl",
-    "stream",
-    "stream/consumers",
-    "stream/promises",
-    "stream/web",
-    "string_decoder",
-    "sys",
-    "timers",
-    "timers/promises",
-    "tls",
-    "trace_events",
-    "tty",
-    "url",
-    "util",
-    "util/types",
-    "v8",
-    "vm",
-    "wasi",
-    "worker_threads",
-    "zlib",
-})
-_JS_REQUIRE_SCAN = re.compile(
-    r"""(?<![.\w$])\brequire\s*\(\s*(?P<quote>['"`])(?P<spec>[^'"`\r\n]+)(?P=quote)\s*\)"""
-    r"""|'(?:\\.|[^'\\\r\n])*'|"(?:\\.|[^"\\\r\n])*"|`(?:\\.|[^`\\])*`|//[^\r\n]*|/\*[\s\S]*?\*/"""
-)
-_JS_STRIP_STRINGS_COMMENTS = re.compile(
-    r"""'(?:\\.|[^'\\\r\n])*'|"(?:\\.|[^"\\\r\n])*"|`(?:\\.|[^`\\])*`|//[^\r\n]*|/\*[\s\S]*?\*/"""
-)
-_JS_CONST_DECL = re.compile(r"\bconst\s+([A-Za-z_$][\w$]*)\s*(?:=|\bof\b|\bin\b)")
-_JS_MUTABLE_DECL = re.compile(r"\b(?:let|var)\s+([A-Za-z_$][\w$]*)")
-_JS_DESTRUCTURE_DECL = re.compile(r"\b(?:const|let|var)\s*[\[{]([^\]}]*)[\]}]\s*=")
-_JS_PARAM_LIST = re.compile(
-    r"""\bfunction(?:\s*\*)?(?:\s+[A-Za-z_$][\w$]*)?\s*\(((?:[^()]|\([^()]*\))*)\)"""
-    r"""|\(((?:[^()]|\([^()]*\))*)\)\s*=>"""
-    r"""|(?<![.\w$])([A-Za-z_$][\w$]*)\s*=>"""
-    r"""|\bcatch\s*\(\s*([A-Za-z_$][\w$]*)\s*\)"""
-    r"""|\b(?!if\b|for\b|while\b|switch\b|catch\b)[A-Za-z_$][\w$]*\s*\(((?:[^()]|\([^()]*\))*)\)\s*\{"""
-)
-_JS_IDENT = re.compile(r"[A-Za-z_$][\w$]*")
-_JS_CONST_DECL_PREFIX = re.compile(r"\bconst\s+(?:[A-Za-z_$][\w$]*\s*=\s*[^;{}\r\n]+,\s*)*$")
-_JS_MUTABLE_DECL_PREFIX = re.compile(r"\b(?:let|var)\s+(?:[A-Za-z_$][\w$]*(?:\s*=\s*[^;{}\r\n]+)?,\s*)*$")
-
-
-def _has_js_const_reassignment(source: str) -> bool:
-    cleaned = _JS_STRIP_STRINGS_COMMENTS.sub(
-        lambda m: (
-            "\n"
-            if m.group(0).startswith("/") and "\n" in m.group(0)
-            else (" " if m.group(0).startswith("/") else '""')
-        ),
-        source,
-    )
-    const_names = {m.group(1) for m in _JS_CONST_DECL.finditer(cleaned)}
-    if not const_names:
-        return False
-    mutable_names = {m.group(1) for m in _JS_MUTABLE_DECL.finditer(cleaned)}
-    for m in _JS_DESTRUCTURE_DECL.finditer(cleaned):
-        mutable_names.update(_JS_IDENT.findall(m.group(1)))
-    for m in _JS_PARAM_LIST.finditer(cleaned):
-        for group in m.groups():
-            if group:
-                mutable_names.update(_JS_IDENT.findall(group))
-    for ident in const_names - mutable_names:
-        esc = re.escape(ident)
-        if len(re.findall(rf"\bconst\s+{esc}\b", cleaned)) != 1:
-            continue
-        assign_re = re.compile(
-            rf"(?<![.\w$]){esc}\s*(?P<op>=|\+=|-=|\*=|/=|%=|\*\*=|\?\?=|\|\|=|&&=)(?!=|>)"
-            rf"|(?:\+\+|--)\s*(?<![.\w$]){esc}\b|\b{esc}(?![\w$])\s*(?:\+\+|--)"
-        )
-        reassigned = False
-        for m in assign_re.finditer(cleaned):
-            prefix = cleaned[: m.start()]
-            if re.search(r"\.\s*$", prefix):
-                continue
-            if m.group("op") == "=":
-                if _JS_MUTABLE_DECL_PREFIX.search(prefix):
-                    reassigned = False
-                    break
-                if _JS_CONST_DECL_PREFIX.search(prefix):
-                    continue
-            reassigned = True
-        if reassigned:
-            return True
-    return False
-
-
-def _check_source_draft_static(rel_path: str, data: bytes, workspace_root: Path) -> str | None:
-    try:
-        source = data.decode("utf-8-sig")
-    except UnicodeDecodeError:
-        return "The last draft failed syntax validation."
-
-    suffix = Path(rel_path).suffix.casefold()
-    if suffix == ".py":
-        try:
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore", SyntaxWarning)
-                compile(source, rel_path, "exec", dont_inherit=True)
-                tree = ast.parse(source, filename=rel_path)
-        except (SyntaxError, ValueError, RecursionError):
-            return "The last draft failed syntax validation."
-
-        bound: set[str] = set(_PYTHON_IMPLICIT_NAMES)
-        loaded: set[str] = set()
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    bound.add(alias.asname or alias.name.split(".", 1)[0])
-            elif isinstance(node, ast.ImportFrom):
-                for alias in node.names:
-                    if alias.name == "*":
-                        return None
-                    bound.add(alias.asname or alias.name.split(".", 1)[0])
-            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                bound.add(node.name)
-            elif isinstance(node, ast.arg):
-                bound.add(node.arg)
-            elif isinstance(node, ast.Name):
-                if isinstance(node.ctx, ast.Store):
-                    bound.add(node.id)
-                elif isinstance(node.ctx, ast.Load):
-                    loaded.add(node.id)
-            elif isinstance(node, ast.ExceptHandler):
-                if node.name:
-                    bound.add(node.name)
-            elif isinstance(node, (ast.Global, ast.Nonlocal)):
-                bound.update(node.names)
-            elif isinstance(node, (ast.MatchAs, ast.MatchStar)):
-                if node.name:
-                    bound.add(node.name)
-            elif isinstance(node, ast.MatchMapping):
-                if node.rest:
-                    bound.add(node.rest)
-            elif _AST_TYPE_PARAM_NODES and isinstance(node, _AST_TYPE_PARAM_NODES):
-                bound.add(node.name)
-            elif _AST_TYPE_ALIAS_NODE is not None and isinstance(node, _AST_TYPE_ALIAS_NODE):
-                if isinstance(node.name, ast.Name):
-                    bound.add(node.name.id)
-        if loaded - bound:
-            return "The last draft failed static validation: undefined symbol referenced without importing or defining it."
-        return None
-
-    if suffix in {".js", ".cjs", ".mjs"}:
-        has_package_json = False
-        try:
-            has_package_json = (workspace_root / "package.json").exists()
-        except OSError:
-            pass
-        if not has_package_json:
-            for match in _JS_REQUIRE_SCAN.finditer(source):
-                spec = match.group("spec")
-                if spec is None:
-                    continue
-                if match.group("quote") == "`" and "${" in spec:
-                    continue
-                if spec.startswith((".", "/", "node:")) or spec in _NODE_BUILTIN_MODULES:
-                    continue
-                return (
-                    "The last draft failed static validation: external packages are unavailable; "
-                    "use only built-in Node.js modules or plain JavaScript."
-                )
-        if _has_js_const_reassignment(source):
-            return (
-                "The last draft failed static validation: a constant variable is reassigned; "
-                "declare mutable variables with let."
-            )
-    return None
 
 
 def _append_receipt(
@@ -743,56 +356,6 @@ def _pending_question(
     )
 
 
-@dataclass(frozen=True)
-class _TargetState:
-    data: bytes | None
-    stamp: tuple[int, ...] | None
-
-
-def _file_stamp(info: stat_result) -> tuple[int, ...]:
-    return (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
-
-
-def _read_target_state(path: Path) -> _TargetState:
-    if path.resolve() != path:
-        raise OSError("The exact snapshot target no longer resolves to itself.")
-    try:
-        info = path.lstat()
-    except FileNotFoundError:
-        return _TargetState(None, None)
-    if not stat.S_ISREG(info.st_mode):
-        raise OSError("A snapshot target must be an absent path or a regular file.")
-    stamp = _file_stamp(info)
-    data = path.read_bytes()
-    if path.resolve() != path or _file_stamp(path.lstat()) != stamp:
-        raise OSError("The exact target changed while being read.")
-    return _TargetState(data, stamp)
-
-
-def _restore_targets(
-    snapshot: Mapping[Path, _TargetState], owned: Mapping[Path, _TargetState],
-) -> tuple[bool, str | None]:
-    restored = False
-    failures = 0
-    for target, before in snapshot.items():
-        try:
-            current = _read_target_state(target)
-            if current.data == before.data:
-                continue
-            if current != owned.get(target):
-                raise OSError("The current target is not attributable to the worker.")
-            if before.data is None:
-                target.unlink()
-            else:
-                atomic_write_bytes(target, before.data)
-            if _read_target_state(target).data != before.data:
-                raise OSError("Restored bytes do not match the snapshot.")
-            restored = True
-        except (OSError, RuntimeError, ValueError, KeyboardInterrupt):
-            failures += 1
-    return restored and failures == 0, f"Could not restore {failures} exact target file(s)." if failures else None
-
-
 def _policy_call(action: Callable[..., Any], *args: Any, deadline: float | None) -> Any:
     from .dispatch_policy import DispatchPolicyError
 
@@ -806,6 +369,27 @@ def _policy_call(action: Callable[..., Any], *args: Any, deadline: float | None)
         ) from exc
     _require_time(deadline)
     return result
+
+
+class _RunTrace(list):
+    """Event log that remembers when it was opened so entries carry run-relative timestamps."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.started_at = time.monotonic()
+
+
+def _usage_fields(usage: TokenUsage | None) -> dict[str, int]:
+    """Reported prompt/completion token counts for a trace event; unreported counts are omitted."""
+    if usage is None:
+        return {}
+    counts = {"prompt_tokens": usage.prompt_tokens, "completion_tokens": usage.completion_tokens}
+    return {name: count for name, count in counts.items() if count is not None}
+
+
+def _candidate_digest(data: bytes | None) -> str | None:
+    """Content-free fingerprint (12 hex chars of SHA-256) that correlates repeated candidate bytes."""
+    return hashlib.sha256(data).hexdigest()[:12] if data is not None else None
 
 
 class HybridAgentRunner:
@@ -843,15 +427,23 @@ class HybridAgentRunner:
         self.event_callback = event_callback
         self.scratch_dir = Path(scratch_dir).resolve() if scratch_dir is not None else None
         self.candidate_checker = candidate_checker
+        # Plain-list traces (direct worker callers) are timed from here instead of from their own start.
+        self._created_at = time.monotonic()
+
+    def _stamped(self, trace: list[dict[str, Any]], entry: dict[str, Any]) -> dict[str, Any]:
+        """Prefix ``entry`` with its 1-based trace position and monotonic milliseconds since the run began."""
+        started_at = getattr(trace, "started_at", self._created_at)
+        elapsed_ms = round((time.monotonic() - started_at) * 1000.0, 1)
+        return {"event": entry["event"], "seq": len(trace) + 1, "elapsed_ms": elapsed_ms, **entry}
 
     def _emit(self, trace: list[dict[str, Any]], event: str, **data: Any) -> None:
-        entry = {"event": event, **data}
+        entry = self._stamped(trace, {"event": event, **data})
         trace.append(entry)
         if self.event_callback is not None:
             try:
                 self.event_callback(event, dict(entry))
             except Exception:
-                trace.append({"event": "event_callback_error", "source_event": event})
+                trace.append(self._stamped(trace, {"event": "event_callback_error", "source_event": event}))
 
     def _emit_action(
         self,
@@ -930,7 +522,7 @@ class HybridAgentRunner:
             if self.config.max_elapsed_sec > 0
             else None
         )
-        trace: list[dict[str, Any]] = []
+        trace: list[dict[str, Any]] = _RunTrace()
         plan = PlanState()
         worker_reports: list[WorkerRunReport] = []
         worker_usage_total = TokenUsage()
@@ -1167,7 +759,6 @@ class HybridAgentRunner:
             trace, "run_finished", status=status, termination_reason=termination_reason,
             verification_status=verification_status, orchestrator_turns=orch_turns,
             orchestrator_tool_calls=orch_tool_calls, worker_dispatches=len(worker_reports),
-            elapsed_ms=round(elapsed_ms, 1),
         )
         return HybridRunResult(
             status=status,
@@ -1391,7 +982,7 @@ class HybridAgentRunner:
                 self._emit(
                     trace, "worker_turn", dispatch_index=dispatch_index, turn=turn,
                     tool_calls=len(resp.tool_calls), content_chars=len(resp.content),
-                    latency_ms=round(resp.latency_ms, 1),
+                    latency_ms=round(resp.latency_ms, 1), **_usage_fields(resp.usage),
                 )
                 _require_time(deadline)
                 if source_draft:
@@ -1567,8 +1158,12 @@ class HybridAgentRunner:
                                 raise _TerminalFailure("checker_error", "The independent checker could not complete.") from None
                             _require_time(deadline)
                             if accept_candidate is not None:
-                                self._emit(trace, "worker_candidate_checked", dispatch_index=dispatch_index,
-                                           turn=turn, passed=accepted)
+                                digest = _candidate_digest(after_call)
+                                self._emit(
+                                    trace, "worker_candidate_checked", dispatch_index=dispatch_index, turn=turn,
+                                    passed=accepted, reason="accepted" if accepted else "rejected",
+                                    **({"draft_sha256": digest} if digest is not None else {}),
+                                )
                             if not accepted and source_draft:
                                 draft_rejected = True
                                 if public_retry_feedback is None:
@@ -1649,7 +1244,9 @@ class HybridAgentRunner:
                 if attempted_snapshot and (
                     failure.reason == "cancelled" or self.config.auto_checkpoint_worker or dispatch_policy is not None
                 ):
-                    restored, rollback_error = _restore_targets(attempted_snapshot, owned_targets)
+                    restored, rollback_error = _restore_targets(
+                        attempted_snapshot, owned_targets, writer_fn=atomic_write_bytes,
+                    )
                     rolled_back = (restored or rolled_back) and rollback_error is None
                     emit_terminal(
                         "worker_rollback", dispatch_index=dispatch_index, checkpoint_id=checkpoint_id,
