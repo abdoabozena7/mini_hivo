@@ -2,7 +2,7 @@
 
 > - **Status:** Living repository-layout and runbook documentation (`2026-12-03`). It describes where code lives and how to run and verify it; measured results are linked, not restated as guarantees.
 > - **Related:** [`../README.md`](../README.md) · [`PROJECT_STATUS.md`](PROJECT_STATUS.md) · [`DESKTOP_STUDIO_ARCHITECTURE.md`](DESKTOP_STUDIO_ARCHITECTURE.md) · [`../AGENTS.md`](../AGENTS.md)
-> - **Evidence:** [`worklogs/abozena/2026-12-03_orchcode-studio-ui-port/REPORT.md`](worklogs/abozena/2026-12-03_orchcode-studio-ui-port/REPORT.md) · [`worklogs/abozena/2026-12-03_studio-gui-branch-and-live-verification/REPORT.md`](worklogs/abozena/2026-12-03_studio-gui-branch-and-live-verification/REPORT.md) · [`worklogs/abozena/2026-12-03_main-branch-consolidation-and-live-audit/REPORT.md`](worklogs/abozena/2026-12-03_main-branch-consolidation-and-live-audit/REPORT.md)
+> - **Evidence:** [`worklogs/abozena/2026-12-03_solid-refactor-and-branch-convergence/REPORT.md`](worklogs/abozena/2026-12-03_solid-refactor-and-branch-convergence/REPORT.md) · [`worklogs/abozena/2026-12-03_orchcode-studio-ui-port/REPORT.md`](worklogs/abozena/2026-12-03_orchcode-studio-ui-port/REPORT.md) · [`worklogs/abozena/2026-12-03_studio-gui-branch-and-live-verification/REPORT.md`](worklogs/abozena/2026-12-03_studio-gui-branch-and-live-verification/REPORT.md) · [`worklogs/abozena/2026-12-03_main-branch-consolidation-and-live-audit/REPORT.md`](worklogs/abozena/2026-12-03_main-branch-consolidation-and-live-audit/REPORT.md)
 
 ---
 
@@ -12,18 +12,18 @@ The repository keeps exactly two long-lived lines of work:
 
 | Branch | What it is | What it contains |
 | :--- | :--- | :--- |
-| **`main`** | The standalone, headless **v2 engine** | `hivo/tools/` (framework-free tool layer), `hivo/providers/` (OpenAI-compatible and Ollama clients, including `chat_stream` SSE/NDJSON streaming), `hivo/hybrid/` (asymmetric runtime, local runner, the 5-layer local swarm, `contract_completeness` and obligation/packet checks), `hivo/benchmarks/` and the sealed benchmark suites, the offline gate `scripts/check.py`, the live runners (`scripts/run_local_hivo.py`, `scripts/run_main_live_verification.py`, `scripts/probe_hybrid_models.py`, `scripts/run_swebench_hybrid.py`) and the worklog tooling. **No GUI code.** |
-| **`feat/studio-gui`** | `main` **plus** the Mini Hivo Desktop & Web Studio | Everything on `main`, and in addition: the **React 19 + TypeScript + Vite** Studio (`apps/studio/`), the **Tauri v2** Windows host (`apps/studio/src-tauri/`), the loopback Desktop service (`hivo/desktop/`), `scripts/launch_studio.py`, `scripts/build_windows_release.py`, the live runners `scripts/run_desktop_live_smoke.py` and `scripts/run_gui_live_playwright.py`, and the Desktop/Studio test suites (`tests/test_desktop_*.py`, `tests/test_acceptance_*.py`, `tests/test_audit_*.py`, `tests/test_redteam_*.py`, `tests/test_installed_release_smoke.py`). |
+| **`main`** | The standalone **v2 engine** with its interactive terminal UI | `hivo/tools/` (framework-free tool layer), `hivo/providers/` (OpenAI-compatible and Ollama clients, including `chat_stream` SSE/NDJSON streaming), `hivo/hybrid/` (asymmetric runtime, local runner, the 5-layer local swarm, `contract_completeness` and obligation/packet checks), **`hivo/tui/`** (the interactive v2 TUI: `python -m hivo.tui`, sessions store, trace sink, doctor), `hivo/benchmarks/` and the sealed benchmark suites, the offline gate `scripts/check.py`, the live runners (`scripts/run_local_hivo.py`, `scripts/run_main_live_verification.py`, `scripts/run_tui_live_smoke.py`, `scripts/probe_hybrid_models.py`, `scripts/run_swebench_hybrid.py`) and the worklog tooling. **No Desktop/Studio GUI code.** |
+| **`feat/studio-gui`** | `main` **plus** the refactored Desktop service and the first-party OrchCode Studio GUI | Everything on `main`, and in addition: the **React 19 + TypeScript + Vite** `OrchCode_Studio` (`Hivo Studio`) frontend (`apps/studio/`, split into `app/helpers`, `app/cards`, `app/overlays`, `app/swarm` and `app/projection` modules), the **Tauri v2** Windows host (`apps/studio/src-tauri/`), the loopback Desktop service (`hivo/desktop/`, with `runtime_service.py` as a facade over `runtime_common.py`, `workspace_files.py`, `db_schema.py`, `git_ops.py` and `model_discovery.py`), `scripts/launch_studio.py`, `scripts/build_windows_release.py`, the live runners `scripts/run_desktop_live_smoke.py` and `scripts/run_gui_live_playwright.py`, and the Desktop/Studio test suites (`tests/test_desktop_*.py`, `tests/test_acceptance_*.py`, `tests/test_audit_*.py`, `tests/test_redteam_*.py`, `tests/test_installed_release_smoke.py`). |
 
 ```text
-main  ──●──●──●──●──────────────►   standalone v2 engine (no GUI)
+main  ──●──●──●──●──────────────►   standalone v2 engine + hivo/tui TUI (no GUI)
                   \
-feat/studio-gui    ●──●──●──●────►   main + Studio GUI (apps/studio, hivo/desktop, Tauri host)
+feat/studio-gui    ●──●──●──●────►   main + refactored Desktop service + OrchCode Studio GUI
 ```
 
 `feat/studio-gui` builds directly on `main`. It consumes the engine (`HybridAgentRunner`, `run_local_swarm`, the tool layer and the streaming providers) and does not fork or duplicate it. Retired v1 material (`mini.py`, `reports/`, `updates/`, Experiments 1–22) is historical archive on both branches and is never used for active work.
 
-**Short-lived topic branch `feat/orchcode-ui-port`** (base `fb08e01` on `feat/studio-gui`): replaces the Studio frontend in `apps/studio/` with the first-party `OrchCode_Studio` (`Hivo Studio`) UI, adds the read-only Git/check/model-discovery routes to `hivo/desktop/`, and adds live swarm node telemetry (`run_local_swarm(..., event_callback=...)`). It keeps the Python service as the only authority; see [`DESKTOP_STUDIO_ARCHITECTURE.md`](DESKTOP_STUDIO_ARCHITECTURE.md) §4, §5.1, §9 and [its dossier](worklogs/abozena/2026-12-03_orchcode-studio-ui-port/REPORT.md). It is not a third long-lived line: it merges into `feat/studio-gui`.
+**Short-lived topic branch `feat/orchcode-ui-port`** (base `fb08e01` on `feat/studio-gui`): replaced the Studio frontend in `apps/studio/` with the first-party `OrchCode_Studio` (`Hivo Studio`) UI, added the read-only Git/check/model-discovery routes to `hivo/desktop/`, and added live swarm node telemetry (`run_local_swarm(..., event_callback=...)`). It then merged the refactored v2 engine and TUI from `main` and applied the SOLID refactor of `hivo/desktop/runtime_service.py` and `apps/studio/src/app/` (see [its dossier](worklogs/abozena/2026-12-03_solid-refactor-and-branch-convergence/REPORT.md)). It keeps the Python service as the only authority; see [`DESKTOP_STUDIO_ARCHITECTURE.md`](DESKTOP_STUDIO_ARCHITECTURE.md) §2, §4, §5.1, §9 and [the UI-port dossier](worklogs/abozena/2026-12-03_orchcode-studio-ui-port/REPORT.md). It is not a third long-lived line: it merges into `feat/studio-gui`.
 
 ## 2. Where to Work
 
@@ -33,8 +33,8 @@ feat/studio-gui    ●──●──●──●────►   main + Studio
 - Never develop directly on `main` or push to upstream `main`; follow [`../AGENTS.md`](../AGENTS.md) for the branch, commit and PR workflow, and record meaningful work as a dossier under [`worklogs/`](worklogs/INDEX.md).
 
 ```powershell
-git switch main                # headless engine only
-git switch feat/studio-gui     # engine + Studio GUI
+git switch main                # engine + interactive TUI, no GUI
+git switch feat/studio-gui     # engine + TUI + Desktop service + OrchCode Studio GUI
 ```
 
 ## 3. Prerequisites
@@ -95,6 +95,7 @@ Label each result with its class when you report it (`dev_rules/documentation_ru
 | :--- | :--- | :--- |
 | Full gate: engine + Desktop suites + worklog check | `python scripts/check.py` | unit / integration / controlled functional / regression |
 | Engine scopes | `python scripts/check.py --tools` · `--orchestration` · `--benchmarks` · `--worklogs` | unit |
+| Interactive v2 TUI only (`hivo/tui/`; no model calls) | `python scripts/check.py --tui` | unit / controlled functional |
 | Desktop service and verifiers only | `python scripts/check.py --desktop` | unit / controlled functional |
 | Swarm route through the Desktop service (scripted worker) | `python -m unittest tests.test_desktop_swarm_mode` | controlled functional |
 | Studio typecheck, Vitest and Rust tests | `python scripts/check.py --studio` | unit |
@@ -107,12 +108,17 @@ Label each result with its class when you report it (`dev_rules/documentation_ru
 | Suite | Command | Class |
 | :--- | :--- | :--- |
 | `main` engine matrix (`M1`–`M6`; works on either branch) | `python scripts/run_main_live_verification.py --model qwen2.5-coder:3b --output-dir output/<new-dir>` | live E2E |
+| Interactive TUI journeys (`T1`–`T4`: `--doctor`/`--sessions`, streaming chat, `--mode single_file`, `--mode swarm` with session resume; real `python -m hivo.tui` subprocess; works on either branch; `--dry-run` makes no model calls) | `python scripts/run_tui_live_smoke.py --model qwen2.5-coder:3b --output-dir output/<new-dir>` | live E2E |
 | Desktop API journeys (`7` cases: Web, Python CLI, brownfield and `mode="swarm"`, with sidecar restart recovery) | `python scripts/run_desktop_live_smoke.py --worker-model qwen2.5-coder:3b --docker-image <local-image> --output-dir output/<new-dir> --timeout-seconds 360` | live E2E |
 | Studio GUI journeys (`2` cases through real Chromium, `http_server` and Ollama) | `python scripts/run_gui_live_playwright.py --worker-model qwen2.5-coder:3b --output-dir output/<new-dir>` | live E2E |
 
-Both Desktop live runners accept `--dry-run` to check syntax and imports without probes, files, builds or model calls. The Desktop API runner also takes `--case <id>` to repeat chosen cases.
+Both Desktop live runners and the TUI runner accept `--dry-run` to check syntax and imports without probes, files, builds or model calls. The Desktop API runner also takes `--case <id>` to repeat chosen cases; the TUI runner takes `--case` too. `--tui` is a scope of the offline gate only (`hivo/tui/` tests); it never calls a model.
 
 ## 6. What Has Been Measured
+
+**Latest (SOLID refactor and branch convergence, `2026-12-03`):** offline gate `873` tests with `6` skips (converged `feat/orchcode-ui-port` tree, which merges into `feat/studio-gui`), Vitest `210` tests, Rust `21` cargo tests, `7/7` live Desktop API journeys and `2/2` live Chromium GUI journeys against the refactored service and frontend, with local Ollama `qwen2.5-coder:3b`. The first cold Desktop run was `6/7`: Case 5 timed out (`Ollama: Run deadline exceeded while streaming. Connection timed out.` after `241.2 s`, first token `73.6 s`) while an unrelated resident `gemma4:e4b` model had spilled `73%/27%` CPU/GPU in Ollama (infrastructure, not a product verdict); after unloading it, the warm re-run passed `7/7` with the worker at `100%` GPU. GUI first visible streamed text came after `454.5 ms` and `419.0 ms` with `0` console and page errors. These are single-trial samples (`N=7`, `N=2`) on one host and one local model, not a repeatability rate; the TUI live journeys (`scripts/run_tui_live_smoke.py`) were not re-run in this update. Details, full denominators and limits: [the SOLID-refactor dossier](worklogs/abozena/2026-12-03_solid-refactor-and-branch-convergence/REPORT.md).
+
+**Earlier, pre-refactor measurements:**
 
 On `3887c51` plus the Studio working tree, with local Ollama `qwen2.5-coder:3b` (`100% GPU`) on an RTX 3060 Laptop GPU: `7/7` live Desktop API journeys (including the `swarm` route) and `2/2` live Chromium Studio GUI journeys, with first visible streamed text after `356.6 ms` and `303.5 ms` and verified completion in `2,417.6 ms` and `2,220.1 ms` (`0` console and page errors); the release build and `3/3` installed-release smoke checks passed. These are single-trial samples (`N=7`, `N=2`) on one host and one local model; they are not a repeatability rate, a cloud-orchestrator result, or a signed-release claim. Details, failed earlier attempts and limits: [the dossier](worklogs/abozena/2026-12-03_studio-gui-branch-and-live-verification/REPORT.md).
 

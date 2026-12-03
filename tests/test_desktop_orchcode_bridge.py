@@ -1,9 +1,12 @@
 """Offline HTTP and runtime checks for the OrchCode Studio bridge."""
 
+import ast
 from collections import deque
 from contextlib import contextmanager
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from importlib import import_module
+from importlib.util import resolve_name
 import json
 import os
 from pathlib import Path
@@ -16,12 +19,12 @@ import threading
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import ANY, call, patch
 from uuid import uuid4
 
 from hivo.desktop.http_server import create_server
 from hivo.desktop.protocol import VerificationCheckRecord
-from hivo.desktop.runtime_service import MiniHivoDesktopService
+from hivo.desktop.runtime_service import MiniHivoDesktopService, ServiceError
 from hivo.hybrid.local_swarm import run_local_swarm
 from hivo.hybrid.sandbox_verifier import LocalSubprocessSandboxExecutor
 from hivo.providers import ModelResponse
@@ -562,3 +565,131 @@ class OrchCodeBridgeTests(unittest.TestCase):
             self.assertTrue(all(row["target_files"] == ["calc.py"] for row in worker_records))
             self.assertTrue(any(event == "layer_catch" and data["layer"] == "layer1_syntax" for event, data in caught_events))
             self.assertTrue(any(row.get("summary") and row["status"] == "active" for row in worker_records[1:]))
+
+    def test_runtime_modules_import_without_facade_dependencies_or_cycles(self):
+        package = "hivo.desktop"
+        names = {f"{package}.{name}" for name in (
+            "runtime_common", "workspace_files", "db_schema", "git_ops", "model_discovery",
+        )}
+        graph = {}
+        for name in sorted(names):
+            module = import_module(name)
+            dependencies = set()
+            for node in ast.walk(ast.parse(Path(module.__file__).read_bytes())):
+                if isinstance(node, ast.Import):
+                    dependencies.update(alias.name for alias in node.names)
+                elif isinstance(node, ast.ImportFrom):
+                    origin = resolve_name("." * node.level + (node.module or ""), package) if node.level else node.module
+                    dependencies.add(origin)
+                    if origin == package:
+                        dependencies.update(f"{package}.{alias.name}" for alias in node.names)
+            self.assertNotIn(f"{package}.runtime_service", dependencies, name)
+            self.assertNotIn(f"{package}.MiniHivoDesktopService", dependencies, name)
+            graph[name] = dependencies & names
+
+        while graph:
+            leaves = {name for name, dependencies in graph.items() if not dependencies & graph.keys()}
+            self.assertTrue(leaves, f"Desktop runtime import cycle: {graph}")
+            for name in leaves:
+                del graph[name]
+
+    def test_inspection_patch_targets_cover_git_routes_and_python_terminal(self):
+        (self.workspace / ".git").mkdir()
+        replies = {
+            "rev-parse": (0, b"true\n"),
+            "config": (1, b""),
+            "branch": (0, b"fixture-branch\n"),
+            "status": (0, b" M visible.txt\0?? .env\0"),
+            "diff": (0, b"diff --git a/visible.txt b/visible.txt\n+fixture patch\n"
+                        b"diff --git a/.env b/.env\n+private fixture\n"),
+        }
+        actions = []
+
+        def run(argv, cwd, env, deadline, limit):
+            self.assertEqual(cwd, self.workspace)
+            if argv[0] == sys.executable:
+                self.assertEqual(argv[1:], ["-I", "-S", "-V"])
+                actions.append("python")
+                return subprocess.CompletedProcess(argv, 0, b"Python fixture\n", b"")
+            self.assertEqual(argv[0], "fixture-git")
+            action = next(arg for arg in argv[1:] if arg in replies)
+            actions.append(action)
+            code, stdout = replies[action]
+            return subprocess.CompletedProcess(argv, code, stdout, b"")
+
+        with (
+            self._studio() as (service, wid),
+            patch("hivo.desktop.runtime_service._inspection_executable", return_value="fixture-git") as executable,
+            patch("hivo.desktop.runtime_service._capture_inspection", side_effect=run),
+        ):
+            status = service.get_git_status(wid)
+            self.assertEqual((status["branch"], status["changed_files"]), ("fixture-branch", ["visible.txt"]))
+            self.assertNotIn(".env", status["status_text"])
+            for result in (service.get_git_diff(wid)["diff"],
+                           service.run_workspace_command(wid, {"command": "git diff"})["stdout"]):
+                self.assertIn("+fixture patch", result)
+                self.assertNotIn("private fixture", result)
+            self.assertEqual(service.run_workspace_command(wid, {"command": "python -V"})["stdout"], "Python fixture\n")
+            self.assertEqual(service.run_workspace_command(wid, {"command": "git diff -- ../outside"})["status"], "blocked")
+            self.assertEqual(executable.call_args_list, [call("git", self.workspace, ANY)] * 3)
+            self.assertEqual(actions, ["rev-parse", "config", "branch", "status",
+                                       "rev-parse", "config", "diff", "rev-parse", "config", "diff", "python"])
+
+    def test_isolated_terminal_timeout_uses_patched_capture_for_cleanup(self):
+        (self.workspace / "test_checks.py").write_bytes(b"# controlled fixture\n")
+        before = self._workspace_bytes()
+        with (
+            self._studio(safety_settings={"allowTestRuns": True}) as (service, wid),
+            patch("hivo.desktop.runtime_service._inspection_executable", return_value="fixture-docker") as executable,
+            patch("hivo.desktop.runtime_service._capture_inspection", side_effect=[
+                subprocess.TimeoutExpired("fixture-docker", 15, output=b"partial output"),
+                subprocess.CompletedProcess([], 0, b"", b""),
+            ]) as capture,
+        ):
+            result = service.run_workspace_command(wid, {"command": "python -m unittest test_checks.py"})
+            self.assertEqual((result["status"], result["exit_code"], result["stdout"]), ("failed", None, "partial output"))
+            self.assertIn("inspection deadline", result["message"])
+            executable.assert_called_once_with("docker", self.workspace, ANY)
+            self.assertEqual(capture.call_count, 2)
+            run, cleanup = (invocation.args[0] for invocation in capture.call_args_list)
+            self.assertEqual(run[:2], ["fixture-docker", "run"])
+            self.assertEqual(cleanup, ["fixture-docker", "rm", "--force", run[run.index("--name") + 1]])
+            self.assertEqual(list(service.scratch_dir.glob("terminal_*")), [])
+        self.assertEqual(self._workspace_bytes(), before)
+
+    def test_provider_probe_patch_covers_discovery_and_health(self):
+        local = "http://127.0.0.1:1"
+        cloud = "http://127.0.0.1:2/v1"
+        secret = "fixture-provider-secret"
+        with (
+            self._studio() as (service, _),
+            patch.object(service, "_probe", side_effect=[
+                {"models": [{"name": "fixture-coder:latest"}, {"name": "nomic-embed-text:latest"}]},
+                {"data": {}},
+                {},
+                {"models": [{"name": "fixture-coder:latest"}]},
+            ]) as probe,
+            patch("hivo.desktop.docker_sandbox.probe_docker_status", return_value=SimpleNamespace(available=False)),
+            patch("hivo.desktop.web_verifier._headless_chromium", side_effect=RuntimeError("fixture unavailable")),
+        ):
+            service.set_provider_settings({
+                "cloud_planner": {"base_url": cloud, "api_key": secret},
+                "ollama": {"base_url": local, "model": "fixture-coder"},
+            })
+            with self.assertRaises(ServiceError) as error:
+                service.discover_models({"base_url": "http://example.invalid"})
+            self.assertEqual(error.exception.status, 400)
+            probe.assert_not_called()
+            local_models = service.discover_models({})
+            self.assertTrue(local_models["valid"])
+            self.assertEqual([model["id"] for model in local_models["models"]], ["fixture-coder:latest"])
+            cloud_models = service.discover_models({"provider_type": "openai_compatible"})
+            self.assertFalse(cloud_models["valid"])
+            self.assertEqual(cloud_models["models"], [])
+            self.assertIn("invalid model list", cloud_models["error"])
+            health = service.doctor()
+            self.assertEqual((health["cloud_planner"]["status"], health["ollama"]["status"]), ("ok", "ok"))
+            headers = {"Authorization": f"Bearer {secret}"}
+            self.assertEqual(probe.call_args_list, [call(local + "/api/tags", None, timeout=4),
+                                                   call(cloud + "/models", headers, timeout=6),
+                                                   call(cloud + "/models", headers), call(local + "/api/tags")])

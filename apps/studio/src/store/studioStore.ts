@@ -267,6 +267,11 @@ function applyMessages(view: SessionView, event: ServerEventEnvelope): void {
   if (event.type === "message.completed" && sameDraft) setDraft(view, null);
 }
 
+/**
+ * Run-scoped activity: reset agent, tool, and rationale projections between identified runs;
+ * identified other-run activity events are excluded, and snapshots retain prior projections
+ * only for the same run.
+ */
 function setRunId(view: SessionView, runId: string | null): void {
   if (view.runId === runId) return;
   if (runId && view.runId) {
@@ -534,6 +539,10 @@ function loadSessionFlags(): Record<string, SessionFlags> {
   } catch { return {}; }
 }
 
+/**
+ * Single UI state authority: runtime APIs own SQLite and workspace access, not this store.
+ * Sequence-watermarked SSE events reconcile with snapshots without replacing newer state.
+ */
 export function createStudioStore(initialApi?: HivoApiClient): StudioStore {
   let api = initialApi ?? null;
   let initialization: Promise<void> | null = null;
@@ -550,6 +559,10 @@ export function createStudioStore(initialApi?: HivoApiClient): StudioStore {
   const sessionListRequests = new Map<string, Promise<SessionSummary[]>>();
   const submitting = new Set<string>();
   const flags = loadSessionFlags();
+  /**
+   * Workspace-generation guards discard stale Git and terminal results across workspace
+   * switches; request and connection epochs also reject superseded asynchronous work.
+   */
   // Each counter invalidates older in-flight work: the generation changes with the active workspace, the request
   // counters with every new git refresh or terminal run.
   let workspaceGeneration = 0;

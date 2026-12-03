@@ -1,0 +1,68 @@
+{
+  "date": "2026-12-03",
+  "author": "abozena",
+  "type": "experiment",
+  "subsystem": "hivo/desktop, apps/studio, docs",
+  "branch": "feat/orchcode-ui-port",
+  "base_commit": "a08ce6496d3f92986459eebfb90492522b802ecb",
+  "tested_revision": "a08ce6496d3f92986459eebfb90492522b802ecb+uncommitted-working-tree",
+  "source_sha256": {
+    "hivo/desktop/runtime_common.py": "8b92df362eeb4b7adb3dfe11a25a2b5db4322d3beaaa5b15b28ee19937a39037",
+    "hivo/desktop/workspace_files.py": "ea13f607f26d422daa7f73f1f11636771f24e62770d9d0ac1f15dc9da0977225",
+    "hivo/desktop/db_schema.py": "68475301fae0516546182c2a073057bbf3bb6d600fa685ed79561211e2c21c15",
+    "hivo/desktop/git_ops.py": "9fc14a18950c7c4a9b2f7aa24ad1886fd18091fa5229262060e1e429fad6b236",
+    "hivo/desktop/model_discovery.py": "a851c371c7f32e06537222f8a890d6276c09f0f730d273147c75e5c15186465d",
+    "hivo/desktop/runtime_service.py": "b434bc7ada6d9d21ae0531d20b9c43063d4eba956baa056efcdb06b1dd41ec0a",
+    "hivo/desktop/http_server.py": "295513e5c334f8ca060dce52869f90fd29213ab8a61cdec87716e67218c40a7e",
+    "tests/test_desktop_orchcode_bridge.py": "e418f4eda580f6dd2d27161613cfaa473113d29d81901631d87fcb7eee697258",
+    "apps/studio/src/app/App.tsx": "ba2397b2d8686c7c9ada6375187bdb31f58bfa5d9eb2a17d6d4db2ed58402b69",
+    "apps/studio/src/app/helpers/orchcodeUiHelpers.ts": "4c55e5844fee237de4b66e49d19aaff8980eb5ee7d234fb06b18310bccc0d131",
+    "apps/studio/src/app/hooks.ts": "9905d31c84a513382cc30c118bad62fa5e1224c525b92cfefdb6cc8034b40733",
+    "apps/studio/src/app/appCompatCss.ts": "3d4c8ad142fd062e5c9db64b19eff254a7bf3b6a282db22ce8a556756d0578fe",
+    "apps/studio/src/app/cards/OrchCodeMarkdown.tsx": "91927c05a207a6d97ecafa4bcaafe7d5420e262c61a3a54928cc594712a0e93f",
+    "apps/studio/src/app/cards/OrchCodeRunCards.tsx": "c2f90050d96fb14125cc644519f68f404db01f049ed6bfdb0dfbc7f99d30cfca",
+    "apps/studio/src/app/overlays/OrchCodeOverlays.tsx": "2f1d7701053d0db16fa2c2f3391b4daed305577f9a319b94017955ea41b55697",
+    "apps/studio/src/app/SwarmDock.tsx": "081c41f9c2002a3b0d800e4ab7140afd1f019ce3b6433f0000bc6f813e4b00d0",
+    "apps/studio/src/app/swarm/swarmLayout.ts": "e55162948b9369d2cca12740d38a6c0351efd74b0825c4f7b9d557818b2b0f9e",
+    "apps/studio/src/app/swarm/SwarmInspectorAndOverview.tsx": "ecbf3201825f1040470d0723d5d0518a5557b370da90d7bd0701eaa6e4fce6f2",
+    "apps/studio/src/app/swarm/SwarmMapCanvas.tsx": "4592c559bd0b60c18c7f29a0549f52a756536786958d86ca978e007f021396cf",
+    "apps/studio/src/app/orchcodeProjection.ts": "5a37e1ddfa2fd1af736ec064cc7469335ef6b6b1d73dc3cc43ce2ce747566afc",
+    "apps/studio/src/app/projection/types.ts": "89bb341020285a7b92ba7a151a23cb81a4624cc0a03b834cedb4d9c8595e9465",
+    "apps/studio/src/app/projection/core.ts": "45955860665758a507c546abd5990affde44f1ca2b82e8ce822fdb3652b453b0",
+    "apps/studio/src/app/projection/timelineAndPipeline.ts": "a406ba5ea5765e25be0a2c958a866f12d6f40a2094bab8535f1dc9437d481f45",
+    "apps/studio/src/app/projection/swarmGraph.ts": "b61e6f9ebbd444b18ed882d300ab985d8908a793fa7c553e4e22650aca361581",
+    "apps/studio/src/app/projection/session.ts": "11c837cf294cc2de9a64176144374c2c3fd488b46aa21ae45444798a210cb0c0",
+    "apps/studio/src/store/studioStore.ts": "9fc9b278af9798be25dd5ba4d15f17eb35bc67fdb8be4dc54b285b35a298de92",
+    "apps/studio/e2e/live_ollama.spec.ts": "6b717346fa8f99426634f3e023784f3265eec93081c47fe3cfea7dcc080a72ce",
+    "scripts/run_desktop_live_smoke.py": "6bb0a78a8eef0e501823c601da801efd5edba565069358aa8ac0cce447190fb8",
+    "scripts/run_gui_live_playwright.py": "834d06a8558ca8c438aa79d9b51bfe97626a9005f963e77e19487f33c997860b"
+  },
+  "removed_files_git_blob_at_base": {
+    "apps/studio/src/features/workspace/ProjectSidebar.tsx": "5a001e9fd0b1dd8d062fdd09d9058ebe61317559",
+    "apps/studio/src/styles/studio.css": "6bb938542ed58c4cf1ea6ddbc3215fddf1b55cd9"
+  },
+  "hash_notes": "SHA-256 of working-tree bytes at documentation time; every listed source file was last modified (2026-12-03T21:00:17Z at the latest) before the first live run started (2026-12-03T21:17:56Z). Removed files are identified by their Git blob IDs at the base commit.",
+  "raw_run_dirs": {
+    "desktop_cold": "output/desktop-live-solid-7cases",
+    "desktop_warm": "output/desktop-live-solid-7cases-warm",
+    "gui": "output/gui-live-solid-2cases"
+  },
+  "environment": {
+    "os": "Windows 11 Pro x64",
+    "python": "3.13.7",
+    "gpu": "NVIDIA GeForce RTX 3060 Laptop GPU (6144 MiB)",
+    "runtime_tools": "Node v22.18.0, Cargo 1.95.0, Ollama 0.40.16, Docker 29.2.1 (image hivo-offline-rg-audit:6122da6), Playwright Chromium 151.0.7922.34"
+  },
+  "models": {
+    "orchestrator": "none (local_only route; no cloud planner, no cloud key)",
+    "worker": "Ollama qwen2.5-coder:3b (think=False); the cold Desktop run shared the GPU with an unrelated resident gemma4:e4b model"
+  },
+  "reproduction_commands": [
+    "python scripts/check.py",
+    "python scripts/check.py --studio",
+    "python scripts/run_desktop_live_smoke.py --worker-model qwen2.5-coder:3b --docker-image hivo-offline-rg-audit:6122da6 --output-dir output/<new-dir> --timeout-seconds 360",
+    "python scripts/run_gui_live_playwright.py --worker-model qwen2.5-coder:3b --output-dir output/<new-dir>",
+    "python scripts/update_worklog_index.py",
+    "python scripts/update_worklog_index.py --check"
+  ]
+}

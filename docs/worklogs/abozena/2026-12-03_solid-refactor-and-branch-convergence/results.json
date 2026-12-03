@@ -1,0 +1,246 @@
+{
+  "meta": {
+    "type": "live-model end-to-end (Desktop API runner x2, real Chromium GUI x1), sanitized derivative of three retained raw runs",
+    "date": "2026-12-03",
+    "author": "abozena",
+    "branch": "feat/orchcode-ui-port",
+    "tested_revision": "a08ce6496d3f92986459eebfb90492522b802ecb+uncommitted-working-tree",
+    "sanitization": "Raw results, screenshots, SQLite state and generated workspaces stay in gitignored output/. Host paths, PIDs, session/run/workspace IDs and server-side timestamps were dropped; generated files are identified by SHA-256 of their bytes. Arabic prompts are stored as JSON \\u escapes.",
+    "worker_model": "qwen2.5-coder:3b",
+    "cloud_provider": null,
+    "ollama_base_url": "http://127.0.0.1:11434",
+    "latency_definitions": {
+      "desktop_first_token_latency_ms": "From turn submission to the first observed nonempty desktop SSE message.delta.",
+      "gui_first_stream_visible_ms": "Browser clock from the Enter keydown submitting the prompt to the first nonempty streaming assistant bubble in the Studio conversation.",
+      "gui_verified_complete_ms": "Browser clock from the same submission to the toolbar run status becoming 'verified'."
+    },
+    "prompts": {
+      "0A": "create a hello world html file",
+      "0B": "\u0627\u0639\u0645\u0644 \u0645\u0644\u0641 html \u0628\u064a\u0639\u0631\u0636 \u0627\u0647\u0644\u0627 \u0628\u0627\u0644\u0639\u0627\u0644\u0645",
+      "1": "\u0623\u0646\u0634\u0626 \u062a\u0637\u0628\u064a\u0642 \u0648\u064a\u0628 \u0644\u0642\u0627\u0626\u0645\u0629 \u0627\u0644\u0645\u0647\u0627\u0645 \u0628\u0627\u0644\u0639\u0631\u0628\u064a\u0629 \u0628\u0639\u0646\u0648\u0627\u0646 \u00ab\u0642\u0627\u0626\u0645\u0629 \u0627\u0644\u0645\u0647\u0627\u0645\u00bb \u0641\u064a `index.html` \u0648 `styles.css` \u0648 `app.js`. \u0627\u0633\u062a\u062e\u062f\u0645 \u062d\u0642\u0644\u0627\u064b \u0628\u0627\u0644\u0645\u0639\u0631\u0651\u0641 task-input \u0648\u0632\u0631 \u0625\u0636\u0627\u0641\u0629 \u0628\u0627\u0644\u0645\u0639\u0631\u0651\u0641 add-task \u0648\u0642\u0627\u0626\u0645\u0629 \u0628\u0627\u0644\u0645\u0639\u0631\u0651\u0641 tasks. \u0627\u062d\u0641\u0638 \u0627\u0644\u0645\u0647\u0627\u0645 \u0645\u062d\u0644\u064a\u0627\u064b \u0648\u0627\u0639\u0631\u0636\u0647\u0627 \u0628\u0639\u062f \u0625\u0639\u0627\u062f\u0629 \u062a\u062d\u0645\u064a\u0644 \u0627\u0644\u0635\u0641\u062d\u0629. \u0627\u0631\u0628\u0637 \u0627\u0644\u0645\u0644\u0641\u0627\u062a \u0628\u0645\u0633\u0627\u0631\u0627\u062a \u0646\u0633\u0628\u064a\u0629 \u062f\u0648\u0646 \u0645\u0643\u062a\u0628\u0627\u062a \u062e\u0627\u0631\u062c\u064a\u0629.",
+      "2": "Add an All and Completed filter to index.html for the existing reading list. Use a select with id filter and option values all and completed. Keep the existing list entries and IDs unchanged. Show both by default, then only the completed entry when Completed is selected. Do not edit any other files.",
+      "3": "Create a Python CLI in cli.py with one positional argument, input_file, for a JSON object file path containing an \"items\" array. Count the elements in its \"items\" array; it prints 'Items: 3' for three items. For malformed JSON or a missing file, exit nonzero with a helpful stderr message and no traceback. Use only the Python standard library.",
+      "4": "Add the --json flag to cli.py. With the flag, emit a JSON object with just the integer total field. Preserve the exact default human-readable output. Do not edit any other files.",
+      "5": "Create helper module math_core.py with sum_of_squares(values: list[int]) -> int and a Python CLI in cli.py importing sum_of_squares from math_core that takes positive base-10 integer command-line arguments and prints 'Sum: <result>' (for example 'Sum: 25' for arguments 3 4). Exit nonzero with a stderr message and no traceback on missing or non-integer arguments. Standard library only.",
+      "gui_case1_english_hello": "same text as 0A",
+      "gui_case2_arabic_hello": "same text as 0B (the raw GUI metrics file carries a text-encoding artifact in this prompt; identified by language only)"
+    },
+    "runs": {
+      "desktop_cold": {
+        "runner": "scripts/run_desktop_live_smoke.py",
+        "runner_sha256": "6bb0a78a8eef0e501823c601da801efd5edba565069358aa8ac0cce447190fb8",
+        "raw_results_location": "output/desktop-live-solid-7cases/results.json",
+        "started_at": "2026-12-03T21:17:56.324Z",
+        "finished_at": "2026-12-03T21:26:16.218Z",
+        "timeout_seconds": 360.0,
+        "git_head": "a08ce6496d3f92986459eebfb90492522b802ecb",
+        "preflight": {
+          "ollama": "passed (qwen2.5-coder:3b)",
+          "docker": "passed (server 29.2.1, image hivo-offline-rg-audit:6122da6)",
+          "chromium": "passed (151.0.7922.34)"
+        },
+        "host_telemetry": {
+          "gpu_residency_valid": false,
+          "observation": "Operator-recorded ollama ps during the run: an unrelated resident gemma4:e4b model (10 GB) was split 73%/27% CPU/GPU, spilling the shared RTX 3060 Laptop GPU (6144 MiB). The raw ollama ps samples were not retained under output/."
+        }
+      },
+      "desktop_warm": {
+        "runner": "scripts/run_desktop_live_smoke.py",
+        "runner_sha256": "6bb0a78a8eef0e501823c601da801efd5edba565069358aa8ac0cce447190fb8",
+        "raw_results_location": "output/desktop-live-solid-7cases-warm/results.json",
+        "started_at": "2026-12-03T21:33:46.118Z",
+        "finished_at": "2026-12-03T21:35:51.439Z",
+        "timeout_seconds": 360.0,
+        "git_head": "a08ce6496d3f92986459eebfb90492522b802ecb",
+        "preflight": {
+          "ollama": "passed (qwen2.5-coder:3b)",
+          "docker": "passed (server 29.2.1, image hivo-offline-rg-audit:6122da6)",
+          "chromium": "passed (151.0.7922.34)"
+        },
+        "host_telemetry": {
+          "gpu_residency_valid": true,
+          "observation": "Operator-recorded after unloading gemma4:e4b: qwen2.5-coder:3b resident at 100% GPU, 2.2 GB, across 30 ollama ps samples. The raw samples were not retained under output/."
+        }
+      },
+      "gui": {
+        "runner": "scripts/run_gui_live_playwright.py",
+        "runner_sha256": "834d06a8558ca8c438aa79d9b51bfe97626a9005f963e77e19487f33c997860b",
+        "spec": "apps/studio/e2e/live_ollama.spec.ts",
+        "spec_sha256": "6b717346fa8f99426634f3e023784f3265eec93081c47fe3cfea7dcc080a72ce",
+        "raw_results_location": "output/gui-live-solid-2cases/results.json and output/gui-live-solid-2cases/playwright-metrics.json",
+        "started_at": "2026-12-03T21:35:51.835Z",
+        "finished_at": "2026-12-03T21:36:13.350Z",
+        "turn_timeout_seconds": 900,
+        "playwright_exit_code": 0,
+        "git_head": "a08ce6496d3f92986459eebfb90492522b802ecb",
+        "provider_mode": "local_only",
+        "preflight": {
+          "ollama": "passed (qwen2.5-coder:3b)",
+          "tooling": "passed (npm run build)",
+          "service_chromium": "passed (151.0.7922.34)"
+        },
+        "host_telemetry": {
+          "gpu_residency_valid": true,
+          "observation": "Ran immediately after the warm Desktop run on the same residency-checked model (100% GPU); no separate sampling is recorded for this run."
+        }
+      }
+    }
+  },
+  "summary": {
+    "status": "partial: 15/16 case executions passed; the one failure is an infrastructure-attributed timeout (Bucket 1) retained in the denominator",
+    "total": 16,
+    "passed": 15,
+    "failed": 1,
+    "blocked": 0,
+    "interrupted": 0,
+    "not_run": 0,
+    "by_run": {
+      "desktop_cold": {"total": 7, "passed": 6, "failed": 1, "status": "failed", "failed_cases": ["5"]},
+      "desktop_warm": {"total": 7, "passed": 7, "failed": 0, "status": "passed", "failed_cases": []},
+      "gui": {"total": 2, "passed": 2, "failed": 0, "status": "passed", "failed_cases": []}
+    },
+    "gui_console_error_count": 0,
+    "gui_page_error_count": 0,
+    "sample_size_note": "N=7, N=7 and N=2 single-trial case executions on one host and one local model; not a repeatability rate (no pass^k), not a cloud-orchestrator result."
+  },
+  "cases": [
+    {
+      "run": "desktop_cold", "case_id": "0A", "status": "passed", "terminal_status": "verified", "runtime_verification_status": "verified_passed",
+      "streamed_delta_count": 70, "first_token_latency_ms": 10475.4, "elapsed_seconds": 15.1, "approvals_granted": 0,
+      "final_bytes_sha256": {"hello.html": "74c003923a63852b7c27b2be28cc0e2b0d05cd007b37e69708c27dd633baba30"},
+      "independent_verifier": {"status": "passed", "checks": ["entry_html", "initial_load", "expected_text", "browser_health"], "browser_status": "verified_passed"},
+      "post_restart": {"status": "passed", "run_status": "verified"}, "errors": {}
+    },
+    {
+      "run": "desktop_cold", "case_id": "0B", "status": "passed", "terminal_status": "verified", "runtime_verification_status": "verified_passed",
+      "streamed_delta_count": 74, "first_token_latency_ms": 21693.5, "elapsed_seconds": 26.0, "approvals_granted": 0,
+      "final_bytes_sha256": {"hello.html": "71a18a0f8100a93d786ae9c05ea47ded8a46b37e8f66dd7210becc6ccc6d9f1d"},
+      "independent_verifier": {"status": "passed", "checks": ["entry_html", "initial_load", "expected_text", "browser_health"], "browser_status": "verified_passed"},
+      "post_restart": {"status": "passed", "run_status": "verified"}, "errors": {}
+    },
+    {
+      "run": "desktop_cold", "case_id": "1", "status": "passed", "terminal_status": "verified", "runtime_verification_status": "verified_passed",
+      "streamed_delta_count": 815, "first_token_latency_ms": 24925.6, "elapsed_seconds": 112.1, "approvals_granted": 0,
+      "final_bytes_sha256": {
+        "index.html": "eb526fe9926c893d7c710c03b222932c8cc501f2a9eec05f3a5091c0a34f5391",
+        "styles.css": "44aa78875bddf7fdd33f26f583685b42110c935bbb71939da4bb523eab67015c",
+        "app.js": "0b9ce688876207a1d6a1102fd90fc10fcf8e1064d8a1c1d7ea9597822951149d"
+      },
+      "independent_verifier": {"status": "passed", "checks": ["entry_html", "initial_load", "expected_text", "task_creation", "reload", "reopen", "browser_health"], "browser_status": "verified_passed"},
+      "post_restart": {"status": "passed", "run_status": "verified"}, "errors": {}
+    },
+    {
+      "run": "desktop_cold", "case_id": "2", "status": "passed", "terminal_status": "verified", "runtime_verification_status": "verified_passed",
+      "streamed_delta_count": 191, "first_token_latency_ms": 26213.0, "elapsed_seconds": 31.7, "approvals_granted": 1,
+      "final_bytes_sha256": {"index.html": "a5f9a2610b7a1b7fff0286dadcbc0c9c52a9a3926d35028f47580c5a329dd19b"},
+      "independent_verifier": {"status": "passed", "checks": ["initial_load", "existing_rows", "completed_hides_unread", "all_restores_unread"]},
+      "protected_files_status": "passed",
+      "post_restart": {"status": "passed", "run_status": "verified"}, "errors": {}
+    },
+    {
+      "run": "desktop_cold", "case_id": "3", "status": "passed", "terminal_status": "verified", "runtime_verification_status": "verified_passed",
+      "streamed_delta_count": 260, "first_token_latency_ms": 34543.9, "elapsed_seconds": 45.3, "approvals_granted": 0,
+      "final_bytes_sha256": {"cli.py": "a17a2b9bb46eacfd244842328b9e8aea1381b4a0b38f58dedfed37871f40c2c3"},
+      "independent_verifier": {"status": "passed", "oracle_exit_codes": {"valid_three": 0, "valid_one": 0, "corrupt_input": 1}},
+      "post_restart": {"status": "passed", "run_status": "verified"}, "errors": {}
+    },
+    {
+      "run": "desktop_cold", "case_id": "4", "status": "passed", "terminal_status": "verified", "runtime_verification_status": "verified_passed",
+      "streamed_delta_count": 60, "first_token_latency_ms": 13653.0, "elapsed_seconds": 24.1, "approvals_granted": 1,
+      "final_bytes_sha256": {"cli.py": "e076a8c2fb824260caf5726d937c2ab5ef991cf0c7d9140e82e2c3b2434b2858"},
+      "independent_verifier": {"status": "passed", "oracle_exit_codes": {"legacy": 0, "json": 0}},
+      "protected_files_status": "passed",
+      "post_restart": {"status": "passed", "run_status": "verified"}, "errors": {}
+    },
+    {
+      "run": "desktop_cold", "case_id": "5", "status": "failed", "terminal_status": "failed", "runtime_verification_status": "verified_failed",
+      "streamed_delta_count": 2556, "first_token_latency_ms": 73628.6, "elapsed_seconds": 241.2, "approvals_granted": 0,
+      "final_bytes_sha256": {"math_core.py": null, "cli.py": null},
+      "independent_verifier": {"status": "failed", "detail": "Case is missing a nonempty target artifact."},
+      "post_restart": {"status": "passed", "run_status": "failed"},
+      "errors": {
+        "scope": "Workspace entries differ from the planned targets and baseline files.",
+        "runtime": "Desktop did not reach a verified run boundary.",
+        "independent_verifier": "Case is missing a nonempty target artifact."
+      },
+      "runtime_error": "Ollama: Run deadline exceeded while streaming. Connection timed out.",
+      "failure_bucket": 1,
+      "failure_bucket_name": "Infra / VRAM spill (external gemma4:e4b resident model, 10 GB, 73%/27% CPU/GPU)"
+    },
+    {
+      "run": "desktop_warm", "case_id": "0A", "status": "passed", "terminal_status": "verified", "runtime_verification_status": "verified_passed",
+      "streamed_delta_count": 70, "first_token_latency_ms": 412.5, "elapsed_seconds": 4.4, "approvals_granted": 0,
+      "final_bytes_sha256": {"hello.html": "74c003923a63852b7c27b2be28cc0e2b0d05cd007b37e69708c27dd633baba30"},
+      "independent_verifier": {"status": "passed", "checks": ["entry_html", "initial_load", "expected_text", "browser_health"], "browser_status": "verified_passed"},
+      "post_restart": {"status": "passed", "run_status": "verified"}, "errors": {}
+    },
+    {
+      "run": "desktop_warm", "case_id": "0B", "status": "passed", "terminal_status": "verified", "runtime_verification_status": "verified_passed",
+      "streamed_delta_count": 74, "first_token_latency_ms": 237.2, "elapsed_seconds": 4.5, "approvals_granted": 0,
+      "final_bytes_sha256": {"hello.html": "71a18a0f8100a93d786ae9c05ea47ded8a46b37e8f66dd7210becc6ccc6d9f1d"},
+      "independent_verifier": {"status": "passed", "checks": ["entry_html", "initial_load", "expected_text", "browser_health"], "browser_status": "verified_passed"},
+      "post_restart": {"status": "passed", "run_status": "verified"}, "errors": {}
+    },
+    {
+      "run": "desktop_warm", "case_id": "1", "status": "passed", "terminal_status": "verified", "runtime_verification_status": "verified_passed",
+      "streamed_delta_count": 815, "first_token_latency_ms": 346.3, "elapsed_seconds": 13.8, "approvals_granted": 0,
+      "final_bytes_sha256": {
+        "index.html": "eb526fe9926c893d7c710c03b222932c8cc501f2a9eec05f3a5091c0a34f5391",
+        "styles.css": "44aa78875bddf7fdd33f26f583685b42110c935bbb71939da4bb523eab67015c",
+        "app.js": "0b9ce688876207a1d6a1102fd90fc10fcf8e1064d8a1c1d7ea9597822951149d"
+      },
+      "independent_verifier": {"status": "passed", "checks": ["entry_html", "initial_load", "expected_text", "task_creation", "reload", "reopen", "browser_health"], "browser_status": "verified_passed"},
+      "post_restart": {"status": "passed", "run_status": "verified"}, "errors": {}
+    },
+    {
+      "run": "desktop_warm", "case_id": "2", "status": "passed", "terminal_status": "verified", "runtime_verification_status": "verified_passed",
+      "streamed_delta_count": 193, "first_token_latency_ms": 1609.3, "elapsed_seconds": 6.8, "approvals_granted": 1,
+      "final_bytes_sha256": {"index.html": "3fc9f871bbfc3e6150244fec95d24812d5b88287de89b21776b19e8a8c2addf4"},
+      "independent_verifier": {"status": "passed", "checks": ["initial_load", "existing_rows", "completed_hides_unread", "all_restores_unread"]},
+      "protected_files_status": "passed",
+      "post_restart": {"status": "passed", "run_status": "verified"}, "errors": {}
+    },
+    {
+      "run": "desktop_warm", "case_id": "3", "status": "passed", "terminal_status": "verified", "runtime_verification_status": "verified_passed",
+      "streamed_delta_count": 259, "first_token_latency_ms": 337.6, "elapsed_seconds": 10.6, "approvals_granted": 0,
+      "final_bytes_sha256": {"cli.py": "c6a3514877aedfd0fb1353022b33863bb5cbef2e73c75a116418bc9daf0a180b"},
+      "independent_verifier": {"status": "passed", "oracle_exit_codes": {"valid_three": 0, "valid_one": 0, "corrupt_input": 1}},
+      "post_restart": {"status": "passed", "run_status": "verified"}, "errors": {}
+    },
+    {
+      "run": "desktop_warm", "case_id": "4", "status": "passed", "terminal_status": "verified", "runtime_verification_status": "verified_passed",
+      "streamed_delta_count": 60, "first_token_latency_ms": 4465.6, "elapsed_seconds": 15.0, "approvals_granted": 1,
+      "final_bytes_sha256": {"cli.py": "e076a8c2fb824260caf5726d937c2ab5ef991cf0c7d9140e82e2c3b2434b2858"},
+      "independent_verifier": {"status": "passed", "oracle_exit_codes": {"legacy": 0, "json": 0}},
+      "protected_files_status": "passed",
+      "post_restart": {"status": "passed", "run_status": "verified"}, "errors": {}
+    },
+    {
+      "run": "desktop_warm", "case_id": "5", "status": "passed", "terminal_status": "verified", "runtime_verification_status": "verified_passed",
+      "streamed_delta_count": 5038, "first_token_latency_ms": 525.9, "elapsed_seconds": 67.7, "approvals_granted": 0,
+      "final_bytes_sha256": {
+        "math_core.py": "d1115902c60e4f3438a84142400234a3397e71407e4ecb47ba7805ed86355a86",
+        "cli.py": "1d2d3cea39384f9de1cc417e66d9fe56cf303da6097e1214c0fb31e42fed512a"
+      },
+      "independent_verifier": {"status": "passed", "oracle_exit_codes": {"valid_3_4": 0, "valid_2_2": 0, "non_integer": 2, "missing_arguments": 2}},
+      "post_restart": {"status": "passed", "run_status": "verified"}, "errors": {}
+    },
+    {
+      "run": "gui", "case_id": "gui_case1_english_hello", "status": "passed",
+      "first_stream_visible_ms": 454.5, "verified_complete_ms": 2490.2, "node_wall_clock_ms": 2729.72,
+      "status_transitions": [{"status": "idle", "at_ms": 3.5}, {"status": "running", "at_ms": 82.2}, {"status": "verified", "at_ms": 2490.2}],
+      "final_bytes_sha256": {"hello.html": "74c003923a63852b7c27b2be28cc0e2b0d05cd007b37e69708c27dd633baba30"},
+      "hello_html_bytes": 231, "preview_text": "Hello, World!",
+      "reload_restored": {"messages": 2, "diff_state": "verified", "verification_kinds": ["web_behavior"], "run_status": "verified", "no_new_writes": true},
+      "screenshots": 5, "console_error_count": 0, "page_error_count": 0
+    },
+    {
+      "run": "gui", "case_id": "gui_case2_arabic_hello", "status": "passed",
+      "first_stream_visible_ms": 419.0, "verified_complete_ms": 2315.6, "node_wall_clock_ms": 2399.27,
+      "status_transitions": [{"status": "idle", "at_ms": 3.9}, {"status": "running", "at_ms": 69.8}, {"status": "verified", "at_ms": 2315.6}],
+      "final_bytes_sha256": {"hello.html": "71a18a0f8100a93d786ae9c05ea47ded8a46b37e8f66dd7210becc6ccc6d9f1d"},
+      "hello_html_bytes": 253, "arabic_response_source": "streamed_draft", "assistant_final_message": "The requested files passed independent verification.",
+      "screenshots": 1, "console_error_count": 0, "page_error_count": 0
+    }
+  ]
+}
