@@ -2580,6 +2580,13 @@ def repair_module_source(
 
 @dataclass(frozen=True)
 class TopologyPlannerAgent:
+    """Planner: split a project prompt into a validated, acyclic ``SwarmProjectSpec``.
+
+    Stateless adapter over ``plan_project_topology``. ``run`` returns the spec and the call
+    metric. A rejected plan is retried once; exact ``target_files`` then fall back to a
+    deterministic spec, otherwise ``ValueError`` is raised.
+    """
+
     client: ModelClient
 
     def run(
@@ -2601,6 +2608,13 @@ class TopologyPlannerAgent:
 
 @dataclass(frozen=True)
 class InterfaceContractArchitectAgent:
+    """Architect: author one bounded cross-module interface and data-shape contract before drafting.
+
+    Stateless adapter over ``compile_project_interface_contract``. ``run`` returns plain-prose
+    contract text of at most ``MAX_INTERFACE_CONTRACT_CHARS`` characters (empty when the model
+    reply is unusable) and the call metric.
+    """
+
     client: ModelClient
 
     def run(
@@ -2618,6 +2632,13 @@ class InterfaceContractArchitectAgent:
 
 @dataclass(frozen=True)
 class SpecChecklistAgent:
+    """Checklist author: compile a short, code-free contract and edge-case checklist for one module.
+
+    Stateless adapter over ``compile_leaf_checklist``. ``run`` returns ``-`` bullets of at most
+    ``MAX_CHECKLIST_CHARS`` characters (a deterministic fallback when the model reply is unusable)
+    and the call metric.
+    """
+
     client: ModelClient
 
     def run(
@@ -2643,6 +2664,13 @@ class SpecChecklistAgent:
 
 @dataclass(frozen=True)
 class LeafBuilderAgent:
+    """Builder: draft the complete initial source for one module.
+
+    Stateless adapter over ``draft_module_source``, which uses the checklist and bounded read-only
+    upstream context. ``run`` returns the extracted source (``None`` when the reply is unusable or
+    has no code block) and the call metric.
+    """
+
     client: ModelClient
 
     def run(
@@ -2674,6 +2702,13 @@ class LeafBuilderAgent:
 
 @dataclass(frozen=True)
 class AdversarialFalsifierAgent:
+    """Layer 4 falsifier: write a standalone adversarial probe script for a candidate module.
+
+    Stateless adapter over ``generate_falsification_probe``. ``run`` returns a Python or Node.js
+    probe of at most ``MAX_FALSIFIER_LINES`` lines and the call metric, or ``None`` for modules
+    without a runnable probe target (HTML, CSS, DOM scripts) and for unusable replies.
+    """
+
     client: ModelClient
 
     def run(
@@ -2701,6 +2736,13 @@ class AdversarialFalsifierAgent:
 
 @dataclass(frozen=True)
 class FunctionFalsifierAgent:
+    """Layer 4 falsifier: write a black-box probe dedicated to one exported function.
+
+    Stateless adapter over ``generate_function_falsifier_probe``. ``run`` returns a Python or
+    Node.js probe of at most ``MAX_FALSIFIER_LINES`` lines and the call metric, or ``None`` for an
+    empty export name, a non-runnable module, or an unusable reply.
+    """
+
     client: ModelClient
 
     def run(
@@ -2730,6 +2772,13 @@ class FunctionFalsifierAgent:
 
 @dataclass(frozen=True)
 class IntegrationVerifierAgent:
+    """Layer 4.5 verifier: write one cross-module end-to-end probe for the staged project.
+
+    Stateless adapter over ``generate_integration_probe``. ``run`` returns a Python or Node.js
+    probe of at most ``MAX_FALSIFIER_LINES`` lines and the call metric, or ``None`` when the
+    topology has no runnable logic modules or the reply is unusable.
+    """
+
     client: ModelClient
 
     def run(
@@ -2751,6 +2800,13 @@ class IntegrationVerifierAgent:
 
 @dataclass(frozen=True)
 class FailureArbitratorAgent:
+    """Layer 4 referee: decide whether a failing falsifier probe exposed a genuine candidate bug.
+
+    Stateless adapter over ``arbitrate_probe_failure``. ``run`` returns ``(is_candidate_bug,
+    diagnosis)`` and the call metric. Anything other than an explicit ``CANDIDATE_BUG`` verdict,
+    including an unusable reply, leaves the probe failure unconfirmed.
+    """
+
     client: ModelClient
 
     def run(
@@ -2776,6 +2832,13 @@ class FailureArbitratorAgent:
 
 @dataclass(frozen=True)
 class SemanticSpecAuditorAgent:
+    """Auditor: independent static review of a candidate against its specification.
+
+    Stateless adapter over ``audit_module_semantics``. ``run`` returns ``(passed, defects)`` and the
+    call metric, where ``defects`` holds at most three concise fix instructions. An unusable reply
+    passes the candidate.
+    """
+
     client: ModelClient
 
     def run(
@@ -2803,6 +2866,13 @@ class SemanticSpecAuditorAgent:
 
 @dataclass(frozen=True)
 class BrowserInteractionAuthor:
+    """Layer 5 author: script a declarative UI smoke sequence for the certified HTML.
+
+    Stateless adapter over ``generate_ui_smoke_actions``. ``run`` returns at most
+    ``MAX_UI_SMOKE_ACTIONS`` validated ``UISmokeAction`` steps, restricted to ``#id`` selectors
+    found in the HTML certificate summary, and the call metric.
+    """
+
     client: ModelClient
 
     def run(
@@ -2822,6 +2892,14 @@ class BrowserInteractionAuthor:
 
 @dataclass(frozen=True)
 class RootCauseDiagnosticianAgent:
+    """Repair planner: diagnose why a candidate failed verification before it is repaired.
+
+    Stateless adapter over ``diagnose_verification_failure``. ``run`` returns a short, code-free
+    bullet patch plan of at most ``MAX_DIAGNOSIS_PLAN_CHARS`` characters (empty when the reply is
+    unusable) and the call metric. It is meant to feed ``DiagnosticRepairAgent`` as its
+    ``diagnosis_plan``.
+    """
+
     client: ModelClient
 
     def run(
@@ -2847,6 +2925,14 @@ class RootCauseDiagnosticianAgent:
 
 @dataclass(frozen=True)
 class DiagnosticRepairAgent:
+    """Repairer: rewrite a failed module so every reported verification defect is fixed.
+
+    Stateless adapter over ``repair_module_source``. The prior source is passed as data first and
+    the concrete defects last; ``diagnosis_plan`` and ``force_fresh_redraft`` tune the strategy.
+    ``run`` returns the complete repaired source (``None`` when the reply is unusable or has no
+    code block) and the call metric.
+    """
+
     client: ModelClient
 
     def run(

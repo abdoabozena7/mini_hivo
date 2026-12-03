@@ -1,0 +1,29 @@
+{
+  "date": "2026-12-01",
+  "author": "Codex",
+  "type": "change",
+  "subsystem": "offline verification",
+  "branch": "codex/offline-check-git-env",
+  "base_commit": "8325b67d062f7e0405111598dbef6a09e3644ec7",
+  "tested_revision": "8325b67d062f7e0405111598dbef6a09e3644ec7 plus uncommitted worktree changes",
+  "source_sha256": {
+    "scripts/check.py": "22f845a809f37b341aaae05c7835c909688ca29b4f6fe46966c33f1bbe2e1e9d",
+    "tests/test_check_runner.py": "a3b9991e66360b3c9b378de7cce46c41286aeb19cb482858f22208475a28bda5"
+  },
+  "environment": {
+    "os": "Windows",
+    "python": "3.13.7",
+    "runtime_tools": "Git 2.50.1.windows.1, Ollama 0.40.16"
+  },
+  "models": {
+    "orchestrator": "none",
+    "worker": "Ollama qwen2.5-coder:3b",
+    "worker_context": 4096,
+    "thinking": false
+  },
+  "reproduction_commands": [
+    "python -m unittest -v tests.test_check_runner",
+    "python scripts/check.py -v",
+    "python scripts/update_worklog_index.py --check"
+  ]
+}

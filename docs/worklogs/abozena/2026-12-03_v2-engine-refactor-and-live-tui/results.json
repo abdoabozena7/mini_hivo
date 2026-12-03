@@ -1,0 +1,342 @@
+{
+  "meta": {
+    "description": "Path-sanitized summary derived from three retained raw results.json files (gitignored under output/). Latencies are the runner-reported values; no generated source is included.",
+    "model": "qwen2.5-coder:3b",
+    "model_digest": "f72c60cabf6237b07f6e632b2c48d533cef25eda2efbd34bed21c5e9c01e6225",
+    "git_head": "3887c51fa62609451e35c2bb3bf2c0ae4d9c7ccd",
+    "engine_worktree_dirty": true,
+    "gpu_residency": "100% GPU (maintainer-observed with ollama ps; not captured in the raw results.json files)",
+    "sources": {
+      "tui_live_smoke": {
+        "raw_results": "output/tui-live-smoke-v1/results.json",
+        "runner": "scripts/run_tui_live_smoke.py",
+        "runner_sha256": "19895964f85a00ed87c570f7c6a810fd1162c1212dd74d6d974c451237b93f26",
+        "started_at_utc": "2026-12-03T20:03:12.710576+00:00",
+        "finished_at_utc": "2026-12-03T20:04:13.921836+00:00"
+      },
+      "matrix_run_1": {
+        "raw_results": "output/main-live-refactored-3b/results.json",
+        "runner": "scripts/run_main_live_verification.py",
+        "runner_sha256": "043455ca4ae311dfb013e58b1e75abc40416e68c30b049d469c5b74e9a7054c8",
+        "started_at_utc": "2026-12-03T20:06:41.964798+00:00",
+        "finished_at_utc": "2026-12-03T20:08:54.493601+00:00",
+        "engine_state": "SOLID refactor and TUI present; _extract_single_source_block not yet accepting a single fenced block with surrounding prose"
+      },
+      "matrix_run_2": {
+        "raw_results": "output/main-live-refactored-3b-v2/results.json",
+        "runner": "scripts/run_main_live_verification.py",
+        "runner_sha256": "043455ca4ae311dfb013e58b1e75abc40416e68c30b049d469c5b74e9a7054c8",
+        "started_at_utc": "2026-12-03T20:14:38.712881+00:00",
+        "finished_at_utc": "2026-12-03T20:18:24.390665+00:00",
+        "engine_state": "Run 1 engine plus the single-fenced-block draft extraction fix"
+      }
+    }
+  },
+  "summary": {
+    "offline_gate": {
+      "command": "python scripts/check.py",
+      "tests_run": 568,
+      "failures": 0,
+      "errors": 0,
+      "skipped": 4,
+      "exit_code": 0
+    },
+    "tui_live_smoke": {
+      "total": 4,
+      "verified": 4,
+      "failed": 0,
+      "blocked": 0,
+      "skipped": 0,
+      "interrupted": 0
+    },
+    "matrix_run_1": {
+      "total": 6,
+      "verified": 5,
+      "failed": 1,
+      "blocked": 0,
+      "skipped": 0,
+      "interrupted": 0,
+      "failed_cases": ["M3"]
+    },
+    "matrix_run_2": {
+      "total": 6,
+      "verified": 6,
+      "failed": 0,
+      "blocked": 0,
+      "skipped": 0,
+      "interrupted": 0,
+      "exit_code": 0
+    },
+    "sample_size_note": "Single trial per case on one model and one host; N=4 and N=6 are descriptive, with no pass^k or significance claim."
+  },
+  "cases": [
+    {
+      "suite": "tui_live_smoke",
+      "case_id": "T1",
+      "name": "tui_doctor_and_sessions",
+      "status": "verified",
+      "wall_elapsed_ms": 861.5689,
+      "oracle": "CLI exit 0 for --doctor and --sessions, doctor ok=true, zero files in the workspace",
+      "details": {
+        "doctor_returncode": 0,
+        "sessions_returncode": 0,
+        "doctor_ok": true,
+        "ollama_reachable": true,
+        "model_present": true,
+        "workspace_files": []
+      }
+    },
+    {
+      "suite": "tui_live_smoke",
+      "case_id": "T2",
+      "name": "tui_live_chat_streaming_bilingual",
+      "status": "verified",
+      "wall_elapsed_ms": 8369.4969,
+      "oracle": "CLI exit 0, streamed_chunks >= 2, no <think> tag, SQLite and JSONL persistence, empty workspace",
+      "details": {
+        "returncode": 0,
+        "streamed_chunks": 8,
+        "response_chars": 15,
+        "has_english": false,
+        "has_arabic": false,
+        "think_tag_leak": false,
+        "sqlite_turn_count": 1,
+        "sqlite_completed_turns": 1,
+        "jsonl_trace_count": 1,
+        "workspace_files": [],
+        "caveat": "The oracle does not require English or Arabic content, and the recorded 15-character response contained neither; only streaming, cleanliness and persistence are verified."
+      }
+    },
+    {
+      "suite": "tui_live_smoke",
+      "case_id": "T3",
+      "name": "tui_single_file_synthesis",
+      "status": "verified",
+      "wall_elapsed_ms": 785.2663,
+      "oracle": "Independent host Python subprocess: cube(3)==27, cube(-2)==-8, cube(0)==0, plus workspace isolation",
+      "details": {
+        "returncode": 0,
+        "changed_files": ["math_tool.py"],
+        "has_unified_diff": true,
+        "workspace_files": ["math_tool.py"],
+        "host_oracle_passed": true
+      }
+    },
+    {
+      "suite": "tui_live_smoke",
+      "case_id": "T4",
+      "name": "tui_swarm_5layer_build_and_session_resume",
+      "status": "verified",
+      "wall_elapsed_ms": 50492.3839,
+      "oracle": "Live swarm progress events, independent app_cli.py valid/invalid CLI checks, --sessions and --session resume in SQLite",
+      "details": {
+        "returncode": 0,
+        "workspace_files": ["app_cli.py", "core_ops.py"],
+        "progress_event_count": 13,
+        "progress_event_kinds": ["layer_catch", "stage_completed", "stage_started"],
+        "cli_valid_ok": true,
+        "cli_invalid_ok": true,
+        "sessions_list_ok": true,
+        "session_resume_ok": true,
+        "sqlite_turn_count": 2,
+        "sqlite_completed_turns": 2
+      }
+    },
+    {
+      "suite": "matrix_run_1",
+      "case_id": "M1",
+      "name": "Live bilingual streaming",
+      "status": "verified",
+      "wall_elapsed_ms": 850.9175,
+      "details": {
+        "first_token_latency_ms": 401.7394,
+        "elapsed_ms": 777.1605,
+        "delta_count": 41,
+        "prompt_tokens": 92,
+        "completion_tokens": 42,
+        "has_english": true,
+        "has_arabic": true,
+        "think_tag_leak": false
+      }
+    },
+    {
+      "suite": "matrix_run_1",
+      "case_id": "M2",
+      "name": "Direct single-file synthesis",
+      "status": "verified",
+      "wall_elapsed_ms": 7062.8673,
+      "details": {
+        "stop_reason": "candidate_verified",
+        "elapsed_ms": 4522.4691,
+        "prompt_tokens": 183,
+        "completion_tokens": 201
+      }
+    },
+    {
+      "suite": "matrix_run_1",
+      "case_id": "M3",
+      "name": "Multi-file dependency DAG",
+      "status": "failed",
+      "wall_elapsed_ms": 20993.1713,
+      "error": "No staged draft passed independent leaf acceptance.",
+      "details": {
+        "stop_reason": "leaf_check_failed",
+        "failed_leaf": "producer",
+        "leaf_stop_reason": "max_turns",
+        "leaf_error": "Worker reached max_worker_turns (8) without finishing.",
+        "elapsed_ms": 20992.1846,
+        "producer_prompt_tokens": 3643,
+        "producer_completion_tokens": 1494,
+        "rolled_back": [],
+        "rollback_conflicts": [],
+        "worker_turn_outcomes": [
+          {"turn": 1, "outcome": "candidate rejected"},
+          {"turn": 2, "outcome": "draft_no_progress"},
+          {"turn": 3, "outcome": "candidate rejected"},
+          {"turn": 4, "outcome": "TOOL_SCHEMA_ERROR"},
+          {"turn": 5, "outcome": "candidate rejected"},
+          {"turn": 6, "outcome": "TOOL_SCHEMA_ERROR"},
+          {"turn": 7, "outcome": "candidate rejected"},
+          {"turn": 8, "outcome": "TOOL_SCHEMA_ERROR"}
+        ],
+        "wasted_turns_tool_schema_error": [4, 6, 8]
+      }
+    },
+    {
+      "suite": "matrix_run_1",
+      "case_id": "M4",
+      "name": "Targeted brownfield line repair",
+      "status": "verified",
+      "wall_elapsed_ms": 3183.4312,
+      "details": {
+        "elapsed_ms": 1709.6559,
+        "authorized_lines": [6, 7],
+        "attempt_outcomes": ["accepted"]
+      }
+    },
+    {
+      "suite": "matrix_run_1",
+      "case_id": "M5",
+      "name": "Python project swarm",
+      "status": "verified",
+      "wall_elapsed_ms": 75636.2739,
+      "details": {
+        "elapsed_ms": 74925.9198,
+        "prompt_tokens": 21300,
+        "completion_tokens": 3625,
+        "layer_catches": {"layer1_syntax": 0, "layer2_linker": 0, "layer3_sandbox": 0, "layer4_falsifier": 10, "layer4_5_integration": 2, "layer5_browser": 0},
+        "role_calls": {"spec_checklist": 2, "leaf_builder": 2, "adversarial_falsifier": 2, "integration_verifier": 2, "failure_arbitrator": 4, "diagnostic_repair": 10}
+      }
+    },
+    {
+      "suite": "matrix_run_1",
+      "case_id": "M6",
+      "name": "Interactive web swarm with Chromium",
+      "status": "verified",
+      "wall_elapsed_ms": 23837.3682,
+      "details": {
+        "elapsed_ms": 20592.8047,
+        "prompt_tokens": 10322,
+        "completion_tokens": 1748,
+        "layer_catches": {"layer1_syntax": 0, "layer2_linker": 1, "layer3_sandbox": 0, "layer4_falsifier": 0, "layer4_5_integration": 0, "layer5_browser": 0},
+        "role_calls": {"spec_checklist": 3, "leaf_builder": 3, "browser_interaction_author": 1, "diagnostic_repair": 1}
+      }
+    },
+    {
+      "suite": "matrix_run_2",
+      "case_id": "M1",
+      "name": "Live bilingual streaming",
+      "status": "verified",
+      "wall_elapsed_ms": 4697.9272,
+      "details": {
+        "first_token_latency_ms": 4300.5981,
+        "elapsed_ms": 4659.9702,
+        "delta_count": 41,
+        "prompt_tokens": 92,
+        "completion_tokens": 42,
+        "has_english": true,
+        "has_arabic": true,
+        "think_tag_leak": false
+      }
+    },
+    {
+      "suite": "matrix_run_2",
+      "case_id": "M2",
+      "name": "Direct single-file synthesis",
+      "status": "verified",
+      "wall_elapsed_ms": 3490.6982,
+      "details": {
+        "stop_reason": "candidate_verified",
+        "elapsed_ms": 2636.0009,
+        "prompt_tokens": 183,
+        "completion_tokens": 201
+      }
+    },
+    {
+      "suite": "matrix_run_2",
+      "case_id": "M3",
+      "name": "Multi-file dependency DAG",
+      "status": "verified",
+      "wall_elapsed_ms": 134220.2558,
+      "details": {
+        "stop_reason": "completed",
+        "elapsed_ms": 132823.8136,
+        "verified_leaves": ["producer", "consumer"],
+        "producer": {"stop_reason": "candidate_verified", "elapsed_ms": 128630.843, "prompt_tokens": 3651, "completion_tokens": 1231, "accepted_on_worker_turn": 8, "worker_turns_budget": 8},
+        "consumer": {"stop_reason": "candidate_verified", "elapsed_ms": 1412.8107, "prompt_tokens": 537, "completion_tokens": 69, "accepted_on_worker_turn": 1},
+        "producer_worker_turn_outcomes": [
+          {"turn": 1, "outcome": "candidate rejected"},
+          {"turn": 2, "outcome": "draft_no_progress"},
+          {"turn": 3, "outcome": "candidate rejected"},
+          {"turn": 4, "outcome": "candidate rejected"},
+          {"turn": 5, "outcome": "TOOL_SCHEMA_ERROR"},
+          {"turn": 6, "outcome": "candidate rejected"},
+          {"turn": 7, "outcome": "draft_no_progress"},
+          {"turn": 8, "outcome": "candidate accepted"}
+        ],
+        "rolled_back": [],
+        "rollback_conflicts": []
+      }
+    },
+    {
+      "suite": "matrix_run_2",
+      "case_id": "M4",
+      "name": "Targeted brownfield line repair",
+      "status": "verified",
+      "wall_elapsed_ms": 1974.0847,
+      "details": {
+        "elapsed_ms": 1336.1992,
+        "authorized_lines": [6, 7],
+        "attempt_outcomes": ["accepted"]
+      }
+    },
+    {
+      "suite": "matrix_run_2",
+      "case_id": "M5",
+      "name": "Python project swarm",
+      "status": "verified",
+      "wall_elapsed_ms": 57849.2265,
+      "details": {
+        "elapsed_ms": 57123.7254,
+        "prompt_tokens": 21717,
+        "completion_tokens": 4027,
+        "layer_catches": {"layer1_syntax": 0, "layer2_linker": 0, "layer3_sandbox": 0, "layer4_falsifier": 10, "layer4_5_integration": 2, "layer5_browser": 0},
+        "role_calls": {"spec_checklist": 2, "leaf_builder": 2, "adversarial_falsifier": 2, "integration_verifier": 2, "failure_arbitrator": 4, "diagnostic_repair": 10}
+      }
+    },
+    {
+      "suite": "matrix_run_2",
+      "case_id": "M6",
+      "name": "Interactive web swarm with Chromium",
+      "status": "verified",
+      "wall_elapsed_ms": 23121.0519,
+      "details": {
+        "elapsed_ms": 20351.1324,
+        "prompt_tokens": 10322,
+        "completion_tokens": 1749,
+        "layer_catches": {"layer1_syntax": 0, "layer2_linker": 1, "layer3_sandbox": 0, "layer4_falsifier": 0, "layer4_5_integration": 0, "layer5_browser": 0},
+        "role_calls": {"spec_checklist": 3, "leaf_builder": 3, "browser_interaction_author": 1, "diagnostic_repair": 1}
+      }
+    }
+  ]
+}

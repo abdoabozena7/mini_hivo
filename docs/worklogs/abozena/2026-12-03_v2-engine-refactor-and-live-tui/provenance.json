@@ -1,0 +1,50 @@
+{
+  "date": "2026-12-03",
+  "author": "abozena",
+  "type": "experiment",
+  "subsystem": "hivo/hybrid, hivo/tui, scripts, docs",
+  "branch": "refactor/v2-engine-and-tui",
+  "base_commit": "3887c51fa62609451e35c2bb3bf2c0ae4d9c7ccd",
+  "tested_revision": "3887c51fa62609451e35c2bb3bf2c0ae4d9c7ccd plus uncommitted refactor and TUI changes (engine_worktree_dirty=true in the matrix results); source_sha256 values are of the working-tree bytes at documentation time and the two runner hashes equal meta.runner_sha256 of the retained live runs",
+  "source_sha256": {
+    "hivo/hybrid/_runner_source_draft.py": "2d6d263f4977353cc81c6b9305807a370923b54a073d6edc32e6794537fe7558",
+    "hivo/hybrid/_runner_history.py": "75fc7d57d2da636e4e902e634329f02804fc070a72f546b142cbaa4d9c666b0d",
+    "hivo/hybrid/_runner_targets.py": "cdd041ce45a86febc301fd14060d2b6d85e5085e287efe00c888b4fa92454ff4",
+    "hivo/hybrid/_linker_common.py": "80b1fdea24ae6da26f2da2274b3eb13a330f0718f823fbf38c37648f0788b410",
+    "hivo/hybrid/_linker_python.py": "8237ee5f2844c1a3408094768a71c088eaa0d1b430cfe3de4a64b8c2c871647b",
+    "hivo/hybrid/_linker_web.py": "d459d09a25204a31d8c73b6f4c23fbf00d64ce9f762ece12ddb252e378c45a35",
+    "hivo/hybrid/_linker_cross_module.py": "234d759fdc975f6d163cadc6f5367fa00158168e2730a6374400b683a39e7e1d",
+    "hivo/hybrid/compositional_linker.py": "53b96c6895af977b9d3cfaa6e2d77c56c4e0ade7338321330a8cb17be5e33286",
+    "hivo/hybrid/runner.py": "b5b22ee698d6bf08014971b4366450f0498bf13b91e0fba510bab7d729a7fc36",
+    "hivo/hybrid/local.py": "fd7e47c0eabd260a4f1c78fa0c4e4d06a77c709fb88b4d5beb5b2555ddff916d",
+    "hivo/hybrid/local_swarm.py": "8969d5d6e2769763b34e267df53cfa6af9eb848a6ac46806d1600f533a176e94",
+    "hivo/tui/cli.py": "1bacae75cb9e230020287968843983b319e083e48425fb73e76ace8433a24f20",
+    "hivo/tui/controller.py": "792bf9dbe0d4a87cbe87227ab7da42f6b4d649a9986cdc0191e43dfa6eac4de3",
+    "hivo/tui/routes.py": "0e4ac9e3419fbe196c70526193226f5f96039d58dd741eab108c0543aba60f4f",
+    "hivo/tui/session_store.py": "9b5ad6fefbfa4ed7d788080fc1eeacb886a508fe757935403711fb61b6bf316b",
+    "scripts/launch_tui.py": "4930f4c0636aa4ff9fb7b716ddce7ec8a07128e5147ae18767d16edd7863bc51",
+    "scripts/run_tui_live_smoke.py": "19895964f85a00ed87c570f7c6a810fd1162c1212dd74d6d974c451237b93f26",
+    "scripts/run_main_live_verification.py": "043455ca4ae311dfb013e58b1e75abc40416e68c30b049d469c5b74e9a7054c8",
+    "scripts/check.py": "79e634b2da0736ab5635eb52a5c01bb735eaf52cb7057d8fdb791cf92cc00f5d",
+    "tests/test_tui_unit_and_routes.py": "009d31b939d66a480453e3a2ca7eaf37e2a2ca9b31f3d5525da3fea55bc6b31e"
+  },
+  "environment": {
+    "os": "Windows 11 Pro",
+    "python": "3.13.7",
+    "gpu": "NVIDIA GeForce RTX 3060 Laptop GPU, 6144 MiB; 100% GPU residency observed by the maintainer with ollama ps (not captured in results files)",
+    "runtime_tools": "Ollama 0.40.16, Docker 29.2.1, sealed Docker sandbox and Chromium images pinned by ID in the raw matrix results meta.preflight"
+  },
+  "models": {
+    "orchestrator": "none (no cloud endpoint; local-only)",
+    "worker": "Ollama qwen2.5-coder:3b (digest f72c60cabf6237b07f6e632b2c48d533cef25eda2efbd34bed21c5e9c01e6225); no fallback"
+  },
+  "reproduction_commands": [
+    "python scripts/check.py",
+    "python scripts/run_tui_live_smoke.py --dry-run --output-dir output/tui-live-smoke-repro",
+    "python scripts/run_tui_live_smoke.py --output-dir output/tui-live-smoke-repro --model qwen2.5-coder:3b",
+    "python scripts/run_main_live_verification.py --dry-run",
+    "python scripts/run_main_live_verification.py --model qwen2.5-coder:3b --output-dir output/main-live-refactored-3b-repro",
+    "python -m unittest tests.test_hybrid_local_runner.LocalRunnerTests.test_single_fenced_block_with_preamble_recovers_while_ambiguous_fences_fail",
+    "python scripts/update_worklog_index.py --check"
+  ]
+}

@@ -77,6 +77,7 @@ class CheckRunnerTests(unittest.TestCase):
         self.assertIn("tests.test_worklog_index", all_mods)
         self.assertIn("tests.test_check_runner", all_mods)
         self.assertNotIn("tests.test_requirement_clarification", all_mods)
+        self.assertFalse(any(m.startswith("tests.test_v25_") for m in all_mods))
 
         tools_only = _MOD.discover_v2_test_modules(repo_root, tools=True)
         self.assertTrue(all(m.startswith("tests.test_tools_") for m in tools_only))
@@ -86,6 +87,47 @@ class CheckRunnerTests(unittest.TestCase):
         self.assertIn("tests.test_benchmark_stage0", bench_only)
         self.assertIn("tests.test_benchmark_runner_boundaries", bench_only)
         self.assertTrue(all(module.startswith("tests.test_benchmark_") for module in bench_only))
+
+    def test_discover_v2_test_modules_tui_scope_and_legacy_exclusion(self) -> None:
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            tests_dir = root / "tests"
+            tests_dir.mkdir()
+            for filename in (
+                "test_tools_fs_read.py",
+                "test_providers.py",
+                "test_hybrid_runner.py",
+                "test_tui_cli.py",
+                "test_tui_store.py",
+                "test_v25_1_approval_bound_execution_lifecycle.py",
+                "test_requirement_clarification.py",
+            ):
+                (tests_dir / filename).write_text("", encoding="utf-8")
+
+            all_mods = _MOD.discover_v2_test_modules(root)
+            self.assertIn("tests.test_tui_cli", all_mods)
+            self.assertIn("tests.test_tui_store", all_mods)
+            self.assertNotIn("tests.test_v25_1_approval_bound_execution_lifecycle", all_mods)
+            self.assertNotIn("tests.test_requirement_clarification", all_mods)
+
+            orch_mods = _MOD.discover_v2_test_modules(root, orchestration=True)
+            self.assertEqual(
+                orch_mods,
+                [
+                    "tests.test_providers",
+                    "tests.test_hybrid_runner",
+                    "tests.test_tui_cli",
+                    "tests.test_tui_store",
+                ],
+            )
+
+            tui_only = _MOD.discover_v2_test_modules(root, tui=True)
+            self.assertEqual(tui_only, ["tests.test_tui_cli", "tests.test_tui_store"])
+
+            # Negative boundary: no test_tui_*.py present returns empty list even with legacy v1 tests.
+            (tests_dir / "test_tui_cli.py").unlink()
+            (tests_dir / "test_tui_store.py").unlink()
+            self.assertEqual(_MOD.discover_v2_test_modules(root, tui=True), [])
 
     def test_offline_suite_isolates_git_config_overrides(self) -> None:
         env = os.environ.copy()
