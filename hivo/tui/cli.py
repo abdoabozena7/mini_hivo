@@ -56,7 +56,7 @@ def _report_path(argument: str | None, config: TuiConfig) -> Path | None:
     if path.is_relative_to(config.state_dir):
         parts = path.relative_to(config.state_dir).parts
         if parts and parts[0].casefold() in {
-            "logs", "scratch", DATABASE_NAME, DATABASE_NAME + "-wal", DATABASE_NAME + "-shm", DATABASE_NAME + "-journal",
+            "logs", "locks", "scratch", DATABASE_NAME, DATABASE_NAME + "-wal", DATABASE_NAME + "-shm", DATABASE_NAME + "-journal",
         }:
             raise ValueError("--json-report cannot replace managed TUI state.")
     if path.is_dir():
@@ -110,7 +110,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             display_doctor(view, health)
             code, report = (0 if health.ok else 2), {"ok": health.ok, **asdict(health)}
         else:
-            with SqliteSessionStore(config.state_dir) as store:
+            with SqliteSessionStore(config.state_dir, reconcile_running=not args.sessions) as store:
                 controller = TuiController(config, store, view)
                 if args.sessions:
                     records = controller.show_sessions()
