@@ -1,0 +1,65 @@
+{
+  "date": "2026-12-03",
+  "author": "abozena",
+  "type": "change",
+  "subsystem": "apps/studio, hivo/desktop, hivo/hybrid, docs",
+  "branch": "feat/orchcode-ui-port",
+  "base_commit": "fb08e01fd29a34fb552ef20a075d10480b63f9dc",
+  "tested_revision": "fb08e01fd29a34fb552ef20a075d10480b63f9dc+uncommitted-working-tree",
+  "source_sha256": {
+    "apps/studio/src/app/App.tsx": "ebfbb121dfa944e887de3cb6747de6263d86d4f1e1c97af4eb3f58709f73d047",
+    "apps/studio/src/app/SwarmDock.tsx": "873e1e3454a14c0404d2ec85e4e25ef5809fead23a8385cbf8dc855f8120123f",
+    "apps/studio/src/app/reasoningTimeline.ts": "6a19a79c034e87a1af582654b02934c07d19e926fb1460fb331b5ac589a1ec4c",
+    "apps/studio/src/app/activityStream.ts": "4a6ab995d434d6403f1777c741cf4b1c13d9cbf368cf7c9e3335bb3bf1404d6b",
+    "apps/studio/src/app/orchcodeProjection.ts": "432dd5f020b0361736b3403c382798e842505454b18744098ef624029f10d53c",
+    "apps/studio/src/app/styles.css": "f128bf15dd661f1b95cfb057016146754f4a3b64d863c126d89ccd47826c274b",
+    "apps/studio/src/api/client.ts": "6ac95b6baf908dfdd609f0bed8d538de8aa2a3c5431a7f56930697f502bbbdb4",
+    "apps/studio/src/api/tauriBridge.ts": "7b19aab7db03bc0a498b6f250cd8a8eb450684ed99db00982cea5f63c94dd8c1",
+    "apps/studio/src/store/studioStore.ts": "8f7c18a07ee58ff445017f494328937405d5adafb024d7144c86f85fa2abcdfc",
+    "apps/studio/src/main.tsx": "bf35198813c8e29ad52e6a66e950b1f71a5a5dc7361036523f08fdd32c810547",
+    "apps/studio/src/protocol/orchcode/index.ts": "36ca123ddc6e5b89e7cd8d17a9775712feecd530db474ff0948b60f3e0ce7310",
+    "apps/studio/src/lib/agentRuntime.ts": "d15453b9ab108c5543aaee7d19f757df72aaac65a8fda1928d8ccb39075f4569",
+    "apps/studio/src/lib/terminalOrchestrator.ts": "b5083fb805d7bf19b0e8b97ca419f8e56708cac26363c55ff35d482c4db53ed5",
+    "apps/studio/src/lib/tauri.ts": "6eee6052f04dfd4ebdce73f6d59ddc9a2bedca0ebad6810ef5c094439f8b7d8c",
+    "apps/studio/public/hivo-icon.png": "4cc33ee3282dd5cba5a09d5c927ac165a0fc4e0983b95bb2857b6532d0ea5c93",
+    "apps/studio/src/__tests__/orchcode_ui_integration.test.tsx": "0af9e2d6fa9b7bd6b84957fac378479e831f6c933e19abc3f715203b243c941d",
+    "apps/studio/src/__tests__/adapter_orchcode_projection.test.ts": "ebfbcdcc7d75978053c0e88352c241283dcbc2fdfaaf1916d358a871163a539e",
+    "apps/studio/src/__tests__/adapter_runtime.test.ts": "ccb3f05fbf3c703f97449d61b9eec09f4be6c849d124088aa2e1a7f5f5030aac",
+    "apps/studio/src/__tests__/adapter_store_workspace.test.ts": "e243edd9b6f7b088c003721cf60d5c2141fc615d14d222c9570f3ec4782218ac",
+    "apps/studio/src/__tests__/adapter_bootstrap.test.ts": "4b77ca3657517771e4e0db65bb2c765e1a6fce0b328030810f356af4983bfffa",
+    "apps/studio/src/__tests__/adapter_client_endpoints.test.ts": "5fe22efc7b48f13004f8eca9e96a671761f39531decb20a0af852081d197a710",
+    "apps/studio/e2e/live_ollama.spec.ts": "6b717346fa8f99426634f3e023784f3265eec93081c47fe3cfea7dcc080a72ce",
+    "scripts/run_gui_live_playwright.py": "834d06a8558ca8c438aa79d9b51bfe97626a9005f963e77e19487f33c997860b",
+    "hivo/desktop/http_server.py": "295513e5c334f8ca060dce52869f90fd29213ab8a61cdec87716e67218c40a7e",
+    "hivo/desktop/runtime_service.py": "f3b11c8e91553d0f8c42766a542aa96e11e445ed3baed9ea6159418ae7d5e588",
+    "hivo/hybrid/local_swarm.py": "8969d5d6e2769763b34e267df53cfa6af9eb848a6ac46806d1600f533a176e94",
+    "tests/test_desktop_orchcode_bridge.py": "d0b96ed0b49282ad9222914e134b5c57c0372885b5759de1b1800eff9ac08f8d",
+    "THIRD_PARTY_NOTICES.md": "f397a3171c9cc52bc93b921a947177d384491b09877030dd7dbc56b39f4a0fb4"
+  },
+  "release_bundle": {
+    "output_dir": "output/windows-release-orchcode/MiniHivoDesktop",
+    "built_at": "2026-12-03T17:58:45Z",
+    "manifest_source_dirty": true,
+    "manifest_artifacts": 164,
+    "digest_mismatches": 0,
+    "entrypoint_sha256": "720a2292e0433835b8851d66f7ee2c1a136f6bd02b5c9a4a28f3219e7407894d"
+  },
+  "environment": {
+    "os": "Windows 11 Pro x64",
+    "python": "3.13.7",
+    "gpu": "NVIDIA GeForce RTX 3060 Laptop GPU (6144 MiB)",
+    "runtime_tools": "Node v22.18.0, Cargo 1.95.0, Ollama 0.40.16, Docker 29.2.1 (not exercised by the checks in this dossier), Playwright Chromium 151.0.7922.34"
+  },
+  "models": {
+    "orchestrator": "none (local_only route; no cloud planner, no cloud key)",
+    "worker": "Ollama qwen2.5-coder:3b (think=False) for the live GUI journeys; scripted/stubbed streams for offline suites"
+  },
+  "reproduction_commands": [
+    "python scripts/check.py",
+    "python scripts/check.py --studio",
+    "npx --prefix apps/studio playwright test --config apps/studio/playwright.config.ts",
+    "python scripts/build_windows_release.py --output-dir output/windows-release-orchcode",
+    "python scripts/run_gui_live_playwright.py --worker-model qwen2.5-coder:3b --output-dir output/gui-live-orchcode-next",
+    "python scripts/update_worklog_index.py --check"
+  ]
+}

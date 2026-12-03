@@ -14,7 +14,12 @@
     "erasableSyntaxOnly": true,
     "skipLibCheck": true,
     "forceConsistentCasingInFileNames": true,
-    "types": ["vite/client"]
+    "types": ["vite/client"],
+    "baseUrl": ".",
+    "paths": {
+      "@hivo/protocol": ["./src/protocol/orchcode/index.ts"],
+      "@hivo/protocol/*": ["./src/protocol/orchcode/*"]
+    }
   },
   "include": ["src"]
 }

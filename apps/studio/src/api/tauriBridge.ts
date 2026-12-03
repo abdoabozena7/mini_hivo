@@ -34,8 +34,19 @@ declare global {
   }
 }
 
+// Web-mode bootstrap storage. The launcher's single-use ticket is consumed on the first page load, so the
+// exchanged connection is kept for the lifetime of this tab to survive a reload. The live key is written by the
+// live-model harness; the web key is written here.
+const LIVE_BOOTSTRAP_KEY = "hivo-live-bootstrap";
+const WEB_BOOTSTRAP_KEY = "hivo-web-bootstrap";
+
 export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+/** True only inside the native Tauri window; web storage must never supply a connection there. */
+export function isTauriDesktop(): boolean {
+  return isTauriRuntime();
 }
 
 async function invokeNative<T>(command: string, args?: Record<string, unknown>): Promise<T> {
@@ -55,25 +66,90 @@ export function normalizeRuntimeUrl(value: string): string {
   return url.href.replace(/\/+$/, "");
 }
 
-export async function getRuntimeConnection(): Promise<RuntimeConnection> {
-  const native = isTauriRuntime();
-  const wire = native
-    ? await invokeNative<ConnectionWire>("get_runtime_connection")
-    : (typeof window === "undefined" ? undefined : window.__HIVO_BOOTSTRAP__) ?? {};
-  const baseUrl = wire.baseUrl ?? wire.base_url ?? wire.apiUrl ?? wire.api_url ?? wire.url ??
+function wireBaseUrl(wire: ConnectionWire): string | undefined {
+  return wire.baseUrl ?? wire.base_url ?? wire.apiUrl ?? wire.api_url ?? wire.url ??
     (wire.port ? `http://127.0.0.1:${wire.port}` : undefined);
-  const authToken = wire.authToken ?? wire.auth_token ?? wire.token ?? "";
+}
+
+function wireAuthToken(wire: ConnectionWire): string {
+  return wire.authToken ?? wire.auth_token ?? wire.token ?? "";
+}
+
+function isWire(value: unknown): value is ConnectionWire {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+/** Reads one stored connection; blocked storage, corrupt JSON, a missing token or a non-loopback URL count as absent. */
+function storedBootstrap(key: string): ConnectionWire | null {
+  try {
+    const parsed: unknown = JSON.parse(window.sessionStorage.getItem(key) ?? "null");
+    if (!isWire(parsed)) return null;
+    const baseUrl = wireBaseUrl(parsed);
+    if (!baseUrl || !wireAuthToken(parsed)) return null;
+    normalizeRuntimeUrl(baseUrl);
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+// Precedence: the page-injected bootstrap, then the live-harness handshake, then this module's own cache.
+function resolveWebBootstrap(): { wire: ConnectionWire; injected: boolean } {
+  if (typeof window === "undefined") return { wire: {}, injected: false };
+  const injected = isWire(window.__HIVO_BOOTSTRAP__) ? window.__HIVO_BOOTSTRAP__ : undefined;
+  if (injected && wireBaseUrl(injected)) return { wire: injected, injected: true };
+  for (const key of [LIVE_BOOTSTRAP_KEY, WEB_BOOTSTRAP_KEY]) {
+    const stored = storedBootstrap(key);
+    if (stored) return { wire: stored, injected: false };
+  }
+  return { wire: injected ?? {}, injected: false };
+}
+
+function cacheWebBootstrap(connection: RuntimeConnection): void {
+  if (!connection.authToken) return;
+  try {
+    window.sessionStorage.setItem(WEB_BOOTSTRAP_KEY, JSON.stringify({
+      baseUrl: connection.baseUrl,
+      authToken: connection.authToken,
+      protocolVersion: connection.protocolVersion,
+      pid: connection.pid,
+    }));
+  } catch {
+    // Storage is optional; a reload then needs a fresh launch.
+  }
+}
+
+/** Drops the cached web connection, for example after the runtime rejected its token. */
+export function forgetWebBootstrap(): void {
+  if (isTauriDesktop() || typeof window === "undefined") return;
+  try {
+    window.sessionStorage.removeItem(WEB_BOOTSTRAP_KEY);
+  } catch {
+    // Storage is optional.
+  }
+}
+
+export async function getRuntimeConnection(): Promise<RuntimeConnection> {
+  const native = isTauriDesktop();
+  const web = native ? null : resolveWebBootstrap();
+  const wire = web ? web.wire : await invokeNative<ConnectionWire>("get_runtime_connection");
+  const baseUrl = wireBaseUrl(wire);
+  const authToken = wireAuthToken(wire);
   if (native && (!baseUrl || !authToken)) {
     throw new Error("The desktop runtime returned an incomplete connection.");
   }
-  return {
+  const connection: RuntimeConnection = {
     baseUrl: normalizeRuntimeUrl(baseUrl ?? import.meta.env?.VITE_HIVO_API_URL ?? "http://127.0.0.1:4317"),
     authToken,
     protocolVersion: wire.protocolVersion ?? wire.protocol_version,
     pid: wire.pid,
     startedAt: wire.startedAt ?? wire.started_at,
   };
+  if (web?.injected) cacheWebBootstrap(connection);
+  return connection;
 }
+
+export const WORKSPACE_PATH_EXAMPLE = "C:\\workspace\\my-project";
 
 let webFolderPicker: Promise<string | null> | null = null;
 
@@ -101,7 +177,7 @@ function pickFolderInBrowser(initialPath: string): Promise<string | null> {
     field.required = true;
     field.autocomplete = "off";
     field.spellcheck = false;
-    field.placeholder = "D:\\projects\\my-app";
+    field.placeholder = WORKSPACE_PATH_EXAMPLE;
     field.value = initialPath;
     field.setAttribute("aria-describedby", hint.id);
     label.append(field);
@@ -204,4 +280,5 @@ export const isTauri = isTauriRuntime;
 export const tauriBridge = {
   getRuntimeConnection, pickWorkspaceFolder, saveProviderSecret,
   getProviderSecretStatus, deleteProviderSecret, openExternalSafe,
+  isTauriDesktop, forgetWebBootstrap,
 };

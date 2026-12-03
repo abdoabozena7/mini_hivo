@@ -4,7 +4,7 @@ import type {
   PlanSnapshot, ProjectMemoryEntry, RunStatus, ServerEventEnvelope, SubmitTurnRequest,
   VerificationCheckRecord, WorkspaceRecord,
 } from "../protocol/types";
-import { normalizeRuntimeUrl } from "./tauriBridge";
+import { getRuntimeConnection, normalizeRuntimeUrl } from "./tauriBridge";
 import type { RuntimeConnection } from "./tauriBridge";
 
 export interface HealthReport {
@@ -63,6 +63,59 @@ export interface PreviewResult {
   expires_at?: string;
 }
 
+export interface GitStatusResult {
+  is_repo: boolean;
+  branch: string | null;
+  status_text: string;
+  changed_files: string[];
+}
+
+export interface GitDiffResult {
+  is_repo: boolean;
+  diff: string;
+  truncated: boolean;
+}
+
+export type WorkspaceCommandRisk = "safe" | "medium" | "dangerous";
+export type WorkspaceCommandStatus = "completed" | "failed" | "blocked";
+
+export interface WorkspaceCommandResult {
+  command: string;
+  cwd: string;
+  risk: WorkspaceCommandRisk;
+  status: WorkspaceCommandStatus;
+  exit_code: number | null;
+  stdout: string;
+  stderr: string;
+  message: string;
+}
+
+export type ProbeProviderType = "ollama" | "openai_compatible";
+
+export interface ProbeProviderModelsInput {
+  provider_type: ProbeProviderType;
+  base_url: string;
+  preset?: string;
+  api_key?: string;
+  selected_model?: string;
+}
+
+export interface ProviderModelInfo {
+  id: string;
+  name: string;
+  provider_id: string;
+  is_local: boolean;
+  supports_tools?: boolean;
+}
+
+export interface ProviderModelProbe {
+  valid: boolean;
+  provider_type: string;
+  base_url: string;
+  models: ProviderModelInfo[];
+  error: string | null;
+}
+
 export interface UserMemoryInput {
   title: string;
   content: string;
@@ -118,6 +171,17 @@ export interface AgentActivity {
   task_id?: string | null;
   detail?: string | null;
   updated_at?: string;
+  // Raw `agent.status` fields kept alongside the normalized state so the swarm projection can rebuild the agent tree.
+  id?: string;
+  label?: string;
+  status?: AgentActivityState;
+  run_id?: string | null;
+  parent_id?: string | null;
+  depth?: number;
+  kind?: string;
+  target_files?: string[];
+  current_action?: string | null;
+  summary?: string | null;
 }
 
 export interface SnapshotRun {
@@ -316,8 +380,74 @@ function listFrom<T>(value: T[] | Record<string, T[]>, key: string): T[] {
   return Array.isArray(value) ? value : value[key] ?? [];
 }
 
+const stringOr = (value: unknown, fallback: string): string => typeof value === "string" ? value : fallback;
+
+// The workspace endpoints below are newer than the rest of the API, so every response is normalized instead of trusted.
+function normalizeGitStatus(value: unknown): GitStatusResult {
+  const raw = recordOf(value);
+  return {
+    is_repo: raw?.is_repo === true,
+    branch: typeof raw?.branch === "string" && raw.branch ? raw.branch : null,
+    status_text: stringOr(raw?.status_text, ""),
+    changed_files: Array.isArray(raw?.changed_files)
+      ? raw.changed_files.filter((file): file is string => typeof file === "string") : [],
+  };
+}
+
+function normalizeGitDiff(value: unknown): GitDiffResult {
+  const raw = recordOf(value);
+  return { is_repo: raw?.is_repo === true, diff: stringOr(raw?.diff, ""), truncated: raw?.truncated === true };
+}
+
+const COMMAND_RISKS: readonly WorkspaceCommandRisk[] = ["safe", "medium", "dangerous"];
+const COMMAND_STATUSES: readonly WorkspaceCommandStatus[] = ["completed", "failed", "blocked"];
+
+function normalizeCommandResult(value: unknown, requested: string): WorkspaceCommandResult {
+  const raw = recordOf(value);
+  const exitCode = typeof raw?.exit_code === "number" && Number.isSafeInteger(raw.exit_code) ? raw.exit_code : null;
+  return {
+    command: stringOr(raw?.command, requested),
+    cwd: stringOr(raw?.cwd, ""),
+    risk: COMMAND_RISKS.find((risk) => risk === raw?.risk) ?? "medium",
+    status: COMMAND_STATUSES.find((status) => status === raw?.status) ?? (exitCode === 0 ? "completed" : "failed"),
+    exit_code: exitCode,
+    stdout: stringOr(raw?.stdout, ""),
+    stderr: stringOr(raw?.stderr, ""),
+    message: stringOr(raw?.message, raw ? "" : "The runtime returned an unreadable command result."),
+  };
+}
+
+function normalizeProbeModel(entry: unknown, providerType: string): ProviderModelInfo[] {
+  const local = providerType === "ollama";
+  if (typeof entry === "string") return entry ? [{ id: entry, name: entry, provider_id: providerType, is_local: local }] : [];
+  const raw = recordOf(entry);
+  const id = typeof raw?.id === "string" && raw.id ? raw.id : stringOr(raw?.name, "");
+  if (!raw || !id) return [];
+  return [{
+    id,
+    name: typeof raw.name === "string" && raw.name ? raw.name : id,
+    provider_id: typeof raw.provider_id === "string" && raw.provider_id ? raw.provider_id : providerType,
+    is_local: typeof raw.is_local === "boolean" ? raw.is_local : local,
+    ...(typeof raw.supports_tools === "boolean" ? { supports_tools: raw.supports_tools } : {}),
+  }];
+}
+
+function normalizeModelProbe(value: unknown, input: ProbeProviderModelsInput): ProviderModelProbe {
+  const raw = recordOf(value);
+  const providerType = typeof raw?.provider_type === "string" && raw.provider_type ? raw.provider_type : input.provider_type;
+  return {
+    valid: raw?.valid === true,
+    provider_type: providerType,
+    base_url: typeof raw?.base_url === "string" && raw.base_url ? raw.base_url : input.base_url,
+    models: Array.isArray(raw?.models) ? raw.models.flatMap((entry) => normalizeProbeModel(entry, providerType)) : [],
+    error: typeof raw?.error === "string" && raw.error ? raw.error : raw ? null : "The runtime returned an unreadable model list.",
+  };
+}
+
 export class HivoApiClient {
   readonly baseUrl: string;
+  /** When the runtime process started, if the connection handshake reported it. */
+  readonly startedAt: string | undefined;
   private readonly authToken: string;
   private readonly fetcher: typeof fetch;
   private readonly previewUrls = new Set<string>();
@@ -327,6 +457,7 @@ export class HivoApiClient {
   constructor(baseUrl: string, authToken?: string, fetcher?: typeof fetch);
   constructor(connection: string | RuntimeConnection, authOrFetch?: string | typeof fetch, fetcher?: typeof fetch) {
     this.baseUrl = normalizeRuntimeUrl(typeof connection === "string" ? connection : connection.baseUrl);
+    this.startedAt = typeof connection === "string" ? undefined : connection.startedAt;
     this.authToken = typeof connection === "string" ? (typeof authOrFetch === "string" ? authOrFetch : "") : connection.authToken;
     this.fetcher = (typeof authOrFetch === "function" ? authOrFetch : fetcher) ?? ((input, init) => fetch(input, init));
   }
@@ -356,6 +487,7 @@ export class HivoApiClient {
 
   getHealth(): Promise<HealthReport> { return this.request("/api/health"); }
   getDoctor(): Promise<DoctorReport> { return this.request("/api/doctor"); }
+  doctor(): Promise<DoctorReport> { return this.getDoctor(); }
   getProviderSettings(): Promise<ProviderSettings> { return this.request("/api/settings/providers"); }
   saveProviderSettings(settings: ProviderSettings): Promise<ProviderSettings> {
     const body: ProviderSettings = {};
@@ -372,6 +504,35 @@ export class HivoApiClient {
       body[key] = next;
     }
     return this.request("/api/settings/providers", "POST", body);
+  }
+  async probeProviderModels(input: ProbeProviderModelsInput): Promise<ProviderModelProbe> {
+    const body: Record<string, string> = { provider_type: input.provider_type, base_url: input.base_url };
+    for (const key of ["preset", "api_key", "selected_model"] as const) {
+      const value = input[key];
+      if (typeof value === "string" && value !== "") body[key] = value;
+    }
+    try {
+      return normalizeModelProbe(await this.request<unknown>("/api/settings/models", "POST", body), input);
+    } catch (error) {
+      if (!(error instanceof HivoApiError) || error.status !== 404) throw error;
+      return this.probeModelsWithoutEndpoint(input);
+    }
+  }
+  // Runtimes without /api/settings/models can only describe their configured Ollama worker, through the doctor report.
+  private async probeModelsWithoutEndpoint(input: ProbeProviderModelsInput): Promise<ProviderModelProbe> {
+    if (input.provider_type !== "ollama") {
+      return {
+        valid: false, provider_type: input.provider_type, base_url: input.base_url, models: [],
+        error: "This runtime cannot list models for OpenAI-compatible providers.",
+      };
+    }
+    const ollama = (await this.doctor()).ollama as Partial<DoctorCheck> | undefined;
+    const reachable = ollama?.status === "ok" || ollama?.status === "warn";
+    return {
+      valid: reachable, provider_type: "ollama", base_url: input.base_url,
+      models: (ollama?.models ?? []).flatMap((name) => normalizeProbeModel(name, "ollama")),
+      error: reachable ? null : ollama?.detail ?? "Ollama is not reachable.",
+    };
   }
   async listWorkspaces(): Promise<WorkspaceRecord[]> {
     return listFrom(await this.request("/api/workspaces"), "workspaces");
@@ -397,6 +558,19 @@ export class HivoApiClient {
   }
   readWorkspaceFile(workspaceId: string, path: string): Promise<WorkspaceFileResult> {
     return this.request(`${workspacePath(workspaceId)}/file${query("path", path)}`);
+  }
+  async getGitStatus(workspaceId: string): Promise<GitStatusResult> {
+    return normalizeGitStatus(await this.request<unknown>(`${workspacePath(workspaceId)}/git-status`));
+  }
+  async getGitDiff(workspaceId: string): Promise<GitDiffResult> {
+    return normalizeGitDiff(await this.request<unknown>(`${workspacePath(workspaceId)}/git-diff`));
+  }
+  async runWorkspaceCommand(
+    workspaceId: string, command: string, safetySettings?: Record<string, unknown>,
+  ): Promise<WorkspaceCommandResult> {
+    const body: Record<string, unknown> = { command };
+    if (safetySettings) body.safety_settings = safetySettings;
+    return normalizeCommandResult(await this.request<unknown>(`${workspacePath(workspaceId)}/command`, "POST", body), command);
   }
   async getPreviewUrl(workspaceId: string, path = "index.html"): Promise<PreviewResult> {
     const parts = (path || "index.html").replace(/\\/g, "/").split("/");
@@ -542,4 +716,42 @@ export class HivoApiClient {
     })().finally(() => options.signal?.removeEventListener("abort", close));
     return Object.assign(close, { close, abort: close, done });
   }
+}
+
+export { HivoApiClient as HivoDesktopClient };
+
+// One runtime client is shared by the store and the OrchCode-compatible adapters in lib/, so both talk to the same
+// authenticated service and never keep a second copy of session state.
+let activeClient: HivoApiClient | null = null;
+let activeWorkspaceId: string | null = null;
+let pendingClient: Promise<HivoApiClient> | null = null;
+
+export function setActiveHivoClient(client: HivoApiClient | null): void {
+  activeClient = client;
+  if (client === null) activeWorkspaceId = null;
+}
+
+export function getActiveHivoClient(): HivoApiClient | null {
+  return activeClient;
+}
+
+/** The workspace the shared client is currently operating on, for adapters whose callers pass no workspace id. */
+export function setActiveHivoWorkspaceId(workspaceId: string | null): void {
+  activeWorkspaceId = workspaceId;
+}
+
+export function getActiveHivoWorkspaceId(): string | null {
+  return activeWorkspaceId;
+}
+
+/** Returns the shared client, connecting through the bridge when no store has registered one yet. */
+export function requireActiveHivoClient(): Promise<HivoApiClient> {
+  if (activeClient) return Promise.resolve(activeClient);
+  pendingClient ??= getRuntimeConnection()
+    .then((connection) => {
+      activeClient ??= new HivoApiClient(connection);
+      return activeClient;
+    })
+    .finally(() => { pendingClient = null; });
+  return pendingClient;
 }

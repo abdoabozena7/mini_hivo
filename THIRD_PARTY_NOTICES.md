@@ -32,9 +32,7 @@ SOFTWARE.
 
 ## `OrchCode_Studio` UI attribution
 
-Mini Hivo Studio’s UI adaptation draws on the design and interaction patterns of
-[OrchCode_Studio](https://github.com/abdoabozena7/OrchCode_Studio_-Multi-Agent-Coding-System-).
-This track does not redistribute OrchCode source or assets.
+`OrchCode_Studio` (`Hivo Studio`, `https://github.com/abdoabozena7/OrchCode_Studio_-Multi-Agent-Coding-System-`) is first-party software authored and owned by Abdelrahman Abozena (`@abdoabozena7`). Its desktop Studio UI (`App.tsx`, `SwarmDock.tsx`, `reasoningTimeline.ts`, `activityStream.ts`, `styles.css`, `@hivo/protocol` types, and `hivo-icon` assets) is directly integrated into `apps/studio/` by its copyright holder and wired to Mini Hivo's Python v2 single-authority runtime (`hivo/desktop/`).
 
 ## Studio dependencies
 

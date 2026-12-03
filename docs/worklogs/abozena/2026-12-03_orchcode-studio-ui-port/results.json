@@ -1,0 +1,170 @@
+{
+  "meta": {
+    "type": "change verification: unit + integration + controlled functional + live-model end-to-end",
+    "branch": "feat/orchcode-ui-port",
+    "base_commit": "fb08e01fd29a34fb552ef20a075d10480b63f9dc",
+    "tested_revision": "fb08e01fd29a34fb552ef20a075d10480b63f9dc+uncommitted-working-tree",
+    "date": "2026-12-03",
+    "sanitization": "Raw results, screenshots, SQLite state and generated workspaces stay in gitignored output/. Host paths, PIDs, session/run/workspace IDs, free-text model output and prompt text were dropped; generated files are identified by byte length and SHA-256 computed from file bytes. The Arabic prompt in the raw JSON carries a text-encoding artifact and is identified by language only.",
+    "live_gui": {
+      "worker_model": "qwen2.5-coder:3b",
+      "cloud_provider": null,
+      "spec": "apps/studio/e2e/live_ollama.spec.ts",
+      "spec_sha256": "6b717346fa8f99426634f3e023784f3265eec93081c47fe3cfea7dcc080a72ce",
+      "script": "scripts/run_gui_live_playwright.py",
+      "script_sha256": "834d06a8558ca8c438aa79d9b51bfe97626a9005f963e77e19487f33c997860b",
+      "latency_definition": {
+        "first_stream_visible_ms": "Browser clock from the Enter keydown submitting the prompt to the first nonempty streaming assistant bubble in the Studio conversation.",
+        "verified_complete_ms": "Browser clock from the same submission to the toolbar run status becoming 'verified'."
+      },
+      "preflight": {
+        "ollama": "passed",
+        "tooling_npm_build": "passed",
+        "chromium": "151.0.7922.34"
+      }
+    }
+  },
+  "summary": {
+    "live_gui_final_tree": {
+      "output_dir": "output/gui-live-orchcode-verified",
+      "total": 2,
+      "passed": 2,
+      "failed": 0,
+      "blocked": 0,
+      "console_errors": 0,
+      "page_errors": 0,
+      "note": "N=2, one trial per case, one local model on one host; not a repeatability rate. Run after the six review fixes."
+    },
+    "live_gui_pre_review_fix_tree": {
+      "output_dir": "output/gui-live-orchcode-ui-final",
+      "total": 2,
+      "passed": 2,
+      "failed": 0,
+      "note": "Run before the six review fixes (first_stream_visible_ms 326.3 and 186.6; verified_complete_ms 2469.9 and 2228.4); retained for denominator honesty, superseded by the post-review-fix run."
+    },
+    "live_gui_earlier_tree": {
+      "output_dir": "output/gui-live-orchcode-ui",
+      "total": 2,
+      "passed": 2,
+      "failed": 0,
+      "note": "Run before the last edits to apps/studio/src/app/App.tsx and styles.css; retained for denominator honesty."
+    },
+    "offline_gate": {"ran": 823, "failures": 0, "errors": 0, "skipped": 6},
+    "vitest": {"files": 10, "tests": 210, "failed": 0},
+    "cargo": {"tests": 21, "failed": 0},
+    "playwright_default": {"passed": 1, "skipped": 2, "failed": 0},
+    "release_bundle": {"manifest_artifacts": 164, "digest_mismatches": 0},
+    "cloud_spend_usd": 0.0
+  },
+  "cases": [
+    {
+      "case_id": "live_gui_final/case1_english_hello",
+      "class": "live E2E",
+      "language": "en",
+      "outcome": "PASS",
+      "first_stream_visible_ms": 4233.8,
+      "verified_complete_ms": 6267.7,
+      "node_wall_clock_ms": 6466.47,
+      "oracle": "Chromium GUI: slash palette opens on '/', streamed turn, run status 'verified', preview text 'Hello, World!', reload restores 2 messages and a verified diff with no new writes",
+      "hello_html": {"bytes": 231, "sha256": "74c003923a63852b7c27b2be28cc0e2b0d05cd007b37e69708c27dd633baba30"},
+      "console_error_count": 0,
+      "page_error_count": 0
+    },
+    {
+      "case_id": "live_gui_final/case2_arabic_hello",
+      "class": "live E2E",
+      "language": "ar",
+      "outcome": "PASS",
+      "first_stream_visible_ms": 183.6,
+      "verified_complete_ms": 2343.8,
+      "node_wall_clock_ms": 2419.45,
+      "oracle": "Chromium GUI: Arabic prompt, run status 'verified', Arabic preview rendered, written file bytes match",
+      "hello_html": {"bytes": 253, "sha256": "71a18a0f8100a93d786ae9c05ea47ded8a46b37e8f66dd7210becc6ccc6d9f1d"},
+      "console_error_count": 0,
+      "page_error_count": 0
+    },
+    {
+      "case_id": "live_gui_pre_review_fix/case1_english_hello",
+      "class": "live E2E",
+      "language": "en",
+      "outcome": "PASS",
+      "first_stream_visible_ms": 326.3,
+      "verified_complete_ms": 2469.9,
+      "node_wall_clock_ms": 2662.1,
+      "hello_html": {"bytes": 231, "sha256": "74c003923a63852b7c27b2be28cc0e2b0d05cd007b37e69708c27dd633baba30"},
+      "console_error_count": 0,
+      "page_error_count": 0,
+      "note": "Superseded by live_gui_final (run after the six review fixes)."
+    },
+    {
+      "case_id": "live_gui_pre_review_fix/case2_arabic_hello",
+      "class": "live E2E",
+      "language": "ar",
+      "outcome": "PASS",
+      "first_stream_visible_ms": 186.6,
+      "verified_complete_ms": 2228.4,
+      "node_wall_clock_ms": 2418.64,
+      "hello_html": {"bytes": 253, "sha256": "71a18a0f8100a93d786ae9c05ea47ded8a46b37e8f66dd7210becc6ccc6d9f1d"},
+      "console_error_count": 0,
+      "page_error_count": 0,
+      "note": "Superseded by live_gui_final (run after the six review fixes)."
+    },
+    {
+      "case_id": "live_gui_earlier/case1_english_hello",
+      "class": "live E2E",
+      "language": "en",
+      "outcome": "PASS",
+      "first_stream_visible_ms": 6705,
+      "verified_complete_ms": 9008.9,
+      "node_wall_clock_ms": 9062.7,
+      "hello_html": {"bytes": 231, "sha256": "74c003923a63852b7c27b2be28cc0e2b0d05cd007b37e69708c27dd633baba30"},
+      "console_error_count": 0,
+      "page_error_count": 0,
+      "note": "First visible text took 6,705 ms (versus 326.3 ms on the final-tree run); cause not isolated (a cold model load is plausible but unproven)."
+    },
+    {
+      "case_id": "live_gui_earlier/case2_arabic_hello",
+      "class": "live E2E",
+      "language": "ar",
+      "outcome": "PASS",
+      "first_stream_visible_ms": 195,
+      "verified_complete_ms": 2309.3,
+      "node_wall_clock_ms": 2437.07,
+      "hello_html": {"bytes": 253, "sha256": "71a18a0f8100a93d786ae9c05ea47ded8a46b37e8f66dd7210becc6ccc6d9f1d"},
+      "console_error_count": 0,
+      "page_error_count": 0
+    },
+    {
+      "case_id": "offline_gate",
+      "class": "unit + integration + controlled functional + regression",
+      "command": "python scripts/check.py",
+      "outcome": "PASS",
+      "ran": 823,
+      "failures": 0,
+      "errors": 0,
+      "skipped": 6,
+      "exit_code": 0,
+      "note": "Includes tests/test_desktop_orchcode_bridge.py and the worklog check; the skips are counted, not passed."
+    },
+    {
+      "case_id": "studio_typecheck_vitest_cargo",
+      "class": "unit",
+      "command": "python scripts/check.py --studio",
+      "outcome": "PASS",
+      "vitest_files": 10,
+      "vitest_tests": 210,
+      "cargo_tests": 21,
+      "exit_code": 0
+    },
+    {
+      "case_id": "playwright_default",
+      "class": "controlled functional",
+      "command": "npx --prefix apps/studio playwright test --config apps/studio/playwright.config.ts",
+      "outcome": "PASS",
+      "passed": 1,
+      "skipped": 2,
+      "exit_code": 0,
+      "note": "The 2 skipped specs are the live-Ollama specs, which run only through scripts/run_gui_live_playwright.py."
+    }
+  ]
+}

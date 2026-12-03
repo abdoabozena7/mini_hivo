@@ -27,6 +27,7 @@ _MAX_SEQ = (1 << 53) - 1
 _LOOPBACK_ORIGIN = re.compile(r"http://(?:127\.0\.0\.1|localhost)(?::([0-9]{1,5}))?\Z")
 _STUDIO_DIST = Path(__file__).resolve().parents[2] / "apps" / "studio" / "dist"
 _ASSET_PART = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*\Z")
+_STUDIO_ROOT_ICONS = frozenset({"hivo-icon.png", "hivo-icon.ico"})
 _WIN_RESERVED = re.compile(r"(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])\Z", re.IGNORECASE)
 _STUDIO_MIME = {
     ".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8",
@@ -278,6 +279,8 @@ class _Handler(BaseHTTPRequestHandler):
             return self._json(200, {"ticket": self.server.mint_bootstrap_ticket(), "expires_in": _BOOTSTRAP_TTL})
         if method == "GET" and parts == ["doctor"]:
             return self._json(200, svc.doctor())
+        if method == "POST" and parts == ["settings", "models"]:
+            return self._json(200, svc.discover_models(body))
         if parts == ["settings", "providers"]:
             if method == "GET":
                 return self._json(200, svc.get_provider_settings())
@@ -303,6 +306,13 @@ class _Handler(BaseHTTPRequestHandler):
                 return self._json(200, {"files": svc.list_files(wid)})
             if method == "GET" and not rest and action == "file":
                 return self._json(200, svc.get_file(wid, self._scalar(query, "path")))
+            if not rest:
+                if method == "GET" and action == "git-status":
+                    return self._json(200, svc.get_git_status(wid))
+                if method == "GET" and action == "git-diff":
+                    return self._json(200, svc.get_git_diff(wid))
+                if method == "POST" and action == "command":
+                    return self._json(200, svc.run_workspace_command(wid, body))
             if method == "GET" and action == "preview":
                 return self._preview(wid, unquote("/".join(rest), errors="strict").removesuffix("/") or "index.html")
             if not rest and action == "sessions":
@@ -373,7 +383,7 @@ class _Handler(BaseHTTPRequestHandler):
         index = url.path == "/"
         parts = ["index.html"] if index else unquote(url.path[1:], errors="strict").split("/")
         if not (index or (len(parts) > 1 and parts[0] == "assets")
-                or (len(parts) == 1 and parts[0].startswith("favicon"))) or any(
+                or (len(parts) == 1 and (parts[0].startswith("favicon") or parts[0] in _STUDIO_ROOT_ICONS))) or any(
             not _ASSET_PART.fullmatch(part)
             or part.endswith(".")
             or _WIN_RESERVED.fullmatch(part.split(".", 1)[0]) is not None

@@ -2,7 +2,7 @@
 
 > - **Status:** Living repository-layout and runbook documentation (`2026-12-03`). It describes where code lives and how to run and verify it; measured results are linked, not restated as guarantees.
 > - **Related:** [`../README.md`](../README.md) · [`PROJECT_STATUS.md`](PROJECT_STATUS.md) · [`DESKTOP_STUDIO_ARCHITECTURE.md`](DESKTOP_STUDIO_ARCHITECTURE.md) · [`../AGENTS.md`](../AGENTS.md)
-> - **Evidence:** [`worklogs/abozena/2026-12-03_studio-gui-branch-and-live-verification/REPORT.md`](worklogs/abozena/2026-12-03_studio-gui-branch-and-live-verification/REPORT.md) · [`worklogs/abozena/2026-12-03_main-branch-consolidation-and-live-audit/REPORT.md`](worklogs/abozena/2026-12-03_main-branch-consolidation-and-live-audit/REPORT.md)
+> - **Evidence:** [`worklogs/abozena/2026-12-03_orchcode-studio-ui-port/REPORT.md`](worklogs/abozena/2026-12-03_orchcode-studio-ui-port/REPORT.md) · [`worklogs/abozena/2026-12-03_studio-gui-branch-and-live-verification/REPORT.md`](worklogs/abozena/2026-12-03_studio-gui-branch-and-live-verification/REPORT.md) · [`worklogs/abozena/2026-12-03_main-branch-consolidation-and-live-audit/REPORT.md`](worklogs/abozena/2026-12-03_main-branch-consolidation-and-live-audit/REPORT.md)
 
 ---
 
@@ -22,6 +22,8 @@ feat/studio-gui    ●──●──●──●────►   main + Studio
 ```
 
 `feat/studio-gui` builds directly on `main`. It consumes the engine (`HybridAgentRunner`, `run_local_swarm`, the tool layer and the streaming providers) and does not fork or duplicate it. Retired v1 material (`mini.py`, `reports/`, `updates/`, Experiments 1–22) is historical archive on both branches and is never used for active work.
+
+**Short-lived topic branch `feat/orchcode-ui-port`** (base `fb08e01` on `feat/studio-gui`): replaces the Studio frontend in `apps/studio/` with the first-party `OrchCode_Studio` (`Hivo Studio`) UI, adds the read-only Git/check/model-discovery routes to `hivo/desktop/`, and adds live swarm node telemetry (`run_local_swarm(..., event_callback=...)`). It keeps the Python service as the only authority; see [`DESKTOP_STUDIO_ARCHITECTURE.md`](DESKTOP_STUDIO_ARCHITECTURE.md) §4, §5.1, §9 and [its dossier](worklogs/abozena/2026-12-03_orchcode-studio-ui-port/REPORT.md). It is not a third long-lived line: it merges into `feat/studio-gui`.
 
 ## 2. Where to Work
 
@@ -112,4 +114,6 @@ Both Desktop live runners accept `--dry-run` to check syntax and imports without
 
 ## 6. What Has Been Measured
 
-On `3887c51` plus the Studio working tree, with local Ollama `qwen2.5-coder:3b` (`100% GPU`) on an RTX 3060 Laptop GPU: `7/7` live Desktop API journeys (including the `swarm` route) and `2/2` live Chromium Studio GUI journeys, with first visible streamed text after `356.6 ms` and `303.5 ms` and verified completion in `2,417.6 ms` and `2,220.1 ms` (`0` console and page errors); the offline gate ran `810` tests with `0` failures and `6` skips; Vitest `60/60`; Rust `21/21`; the release build and `3/3` installed-release smoke checks passed. These are single-trial samples (`N=7`, `N=2`) on one host and one local model; they are not a repeatability rate, a cloud-orchestrator result, or a signed-release claim. Details, failed earlier attempts and limits: [the dossier](worklogs/abozena/2026-12-03_studio-gui-branch-and-live-verification/REPORT.md).
+On `3887c51` plus the Studio working tree, with local Ollama `qwen2.5-coder:3b` (`100% GPU`) on an RTX 3060 Laptop GPU: `7/7` live Desktop API journeys (including the `swarm` route) and `2/2` live Chromium Studio GUI journeys, with first visible streamed text after `356.6 ms` and `303.5 ms` and verified completion in `2,417.6 ms` and `2,220.1 ms` (`0` console and page errors); the release build and `3/3` installed-release smoke checks passed. These are single-trial samples (`N=7`, `N=2`) on one host and one local model; they are not a repeatability rate, a cloud-orchestrator result, or a signed-release claim. Details, failed earlier attempts and limits: [the dossier](worklogs/abozena/2026-12-03_studio-gui-branch-and-live-verification/REPORT.md).
+
+After the `OrchCode_Studio` UI port and its `6` review fixes, on `feat/orchcode-ui-port` (base `fb08e01`, uncommitted working tree): the offline gate ran `823` tests with `0` failures and `6` skips, Vitest passed `210` tests in `10` files, Rust passed `21` cargo tests, the default Playwright E2E passed `1` with `2` live specs skipped by design, and the `2` live Chromium GUI journeys passed again against the ported UI (`N=2`, single trial, `0` console and page errors). The Windows bundle was rebuilt from this tree (`output/windows-release-orchcode`, per-file digests verified); the `7` live Desktop API journeys were not re-run on the ported build, and the installed-release smoke reads the older `output/windows-release` bundle. Details and limits: [the UI-port dossier](worklogs/abozena/2026-12-03_orchcode-studio-ui-port/REPORT.md).
