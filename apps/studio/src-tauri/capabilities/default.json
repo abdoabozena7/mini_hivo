@@ -1,0 +1,15 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Main window: core events plus the host's explicit command allowlist. Dialog, filesystem and shell plugins are not exposed to the webview.",
+  "windows": ["main"],
+  "permissions": [
+    "core:default",
+    "allow-get-runtime-connection",
+    "allow-pick-workspace-folder",
+    "allow-save-provider-secret",
+    "allow-get-provider-secret-status",
+    "allow-delete-provider-secret",
+    "allow-open-external-safe"
+  ]
+}

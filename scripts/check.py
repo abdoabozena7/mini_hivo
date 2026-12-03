@@ -1,15 +1,17 @@
 """Unified offline verification and PR gate runner for Mini Hivo.
 
 Shared by developers, coding agents (AGENTS.md / CLAUDE.md), and GitHub Actions
-CI so local checks and PR checks stay 100% identical and strictly offline (zero
-LLM API calls, zero accidental runs of legacy live-provider tests).
+CI so the default Python checks stay identical and strictly offline (no LLM API
+calls or legacy live-provider tests). Studio toolchain checks are opt-in.
 
 Usage:
-    python scripts/check.py                  # All active v2 offline tests + worklog check
+    python scripts/check.py                  # All offline suites (including Desktop) + worklog check
     python scripts/check.py --tools          # hivo/tools offline tests only
     python scripts/check.py --orchestration  # hivo/providers + hivo/hybrid tests only
     python scripts/check.py --benchmarks     # Stage 0 benchmark self-tests only
     python scripts/check.py --worklogs       # worklog/check tests + INDEX.md --check
+    python scripts/check.py --desktop        # Desktop offline tests only
+    python scripts/check.py --studio         # Studio typecheck, unit tests, and Tauri tests
     python scripts/check.py --ci-diff BASE   # Enforce PR Hard Rule Lock + tests-touched gates
 """
 
@@ -107,9 +109,10 @@ def discover_v2_test_modules(
     orchestration: bool = False,
     benchmarks: bool = False,
     worklogs: bool = False,
+    desktop: bool = False,
 ) -> list[str]:
-    """Return sorted unittest dotted module names for the requested offline scopes."""
-    run_all = not (tools or orchestration or benchmarks or worklogs)
+    """Return unittest dotted module names for the requested offline scopes."""
+    run_all = not (tools or orchestration or benchmarks or worklogs or desktop)
     tests_dir = repo_root / "tests"
     patterns: list[str] = []
     if run_all or tools:
@@ -120,6 +123,16 @@ def discover_v2_test_modules(
         patterns.append("test_benchmark_*.py")
     if run_all or worklogs:
         patterns.extend(["test_worklog_index.py", "test_check_runner.py"])
+    if run_all or desktop:
+        patterns.extend([
+            "test_desktop_*.py",
+            "test_check_runner_desktop.py",
+            "test_redteam_*.py",
+            "test_acceptance_*.py",
+            "test_installed_release_*.py",
+            "test_audit_*.py",
+            "test_third_party_*.py",
+        ])
 
     seen: set[str] = set()
     modules: list[str] = []
@@ -142,8 +155,11 @@ def _run_cmd(cmd: list[str], cwd: Path) -> int:
         if key not in {"GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"}
         and not key.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))
     }
-    proc = subprocess.run(cmd, cwd=str(cwd), env=env)
-    return proc.returncode
+    try:
+        return subprocess.run(cmd, cwd=str(cwd), env=env).returncode
+    except OSError as exc:
+        print(f"[ERROR] Could not start {cmd[0]}: {exc}", file=sys.stderr)
+        return 1
 
 
 def _git_changed_files(repo_root: Path, base_ref: str) -> list[str]:
@@ -165,6 +181,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--orchestration", action="store_true", help="Run hivo/providers & hivo/hybrid offline tests.")
     parser.add_argument("--benchmarks", action="store_true", help="Run Stage 0 benchmark self-tests.")
     parser.add_argument("--worklogs", action="store_true", help="Run worklog/check tests and INDEX.md --check.")
+    parser.add_argument("--desktop", action="store_true", help="Run Desktop offline tests.")
+    parser.add_argument("--studio", action="store_true", help="Run Studio typecheck, Vitest, and Tauri tests (opt-in).")
     parser.add_argument("-v", "--verbose", action="store_true", help="Verbose unittest output.")
     parser.add_argument(
         "--ci-diff",
@@ -208,32 +226,49 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[OK] PR diff gates passed across {len(changed)} changed file(s) vs. {args.ci_diff}.")
         return 0
 
-    run_all = not (args.tools or args.orchestration or args.benchmarks or args.worklogs)
-    modules = discover_v2_test_modules(
-        repo_root,
+    python_scopes = dict(
         tools=args.tools,
         orchestration=args.orchestration,
         benchmarks=args.benchmarks,
         worklogs=args.worklogs,
+        desktop=args.desktop,
     )
-    if not modules:
-        print("[ERROR] No matching offline test modules discovered.", file=sys.stderr)
-        return 1
+    scoped_python = any(python_scopes.values())
+    if scoped_python or not args.studio:
+        modules = discover_v2_test_modules(repo_root, **python_scopes)
+        if not modules:
+            print("[ERROR] No matching offline test modules discovered.", file=sys.stderr)
+            return 1
 
-    unittest_cmd = [sys.executable, "-m", "unittest"]
-    if args.verbose:
-        unittest_cmd.append("-v")
-    unittest_cmd.extend(modules)
-    rc = _run_cmd(unittest_cmd, cwd=repo_root)
-    if rc != 0:
-        return rc
-
-    if run_all or args.worklogs:
-        rc = _run_cmd([sys.executable, "scripts/update_worklog_index.py", "--check"], cwd=repo_root)
+        unittest_cmd = [sys.executable, "-m", "unittest"]
+        if args.verbose:
+            unittest_cmd.append("-v")
+        unittest_cmd.extend(modules)
+        rc = _run_cmd(unittest_cmd, cwd=repo_root)
         if rc != 0:
             return rc
 
-    print("[OK] All selected Mini Hivo offline checks passed.")
+        if not scoped_python or args.worklogs:
+            rc = _run_cmd([sys.executable, "scripts/update_worklog_index.py", "--check"], cwd=repo_root)
+            if rc != 0:
+                return rc
+
+    if args.studio:
+        studio = Path("apps", "studio")
+        npx = "npx.cmd" if sys.platform == "win32" else "npx"
+        npx_prefix = [npx, "--prefix", str(studio)]
+        # npx's prefix locates packages but does not change the process directory.
+        for cmd in (
+            [*npx_prefix, "tsc", "--noEmit", "--project", str(studio / "tsconfig.json")],
+            [*npx_prefix, "vitest", "run", "--config", str(studio / "vitest.config.ts")],
+            ["cargo", "test", "--manifest-path", str(studio / "src-tauri" / "Cargo.toml")],
+        ):
+            rc = _run_cmd(cmd, cwd=repo_root)
+            if rc != 0:
+                return rc
+
+    checks = "checks" if args.studio else "offline checks"
+    print(f"[OK] All selected Mini Hivo {checks} passed.")
     return 0
 
 

@@ -1,0 +1,115 @@
+# Branch Guide: `main` vs. `feat/studio-gui` (`docs/BRANCH_GUIDE.md`)
+
+> - **Status:** Living repository-layout and runbook documentation (`2026-12-03`). It describes where code lives and how to run and verify it; measured results are linked, not restated as guarantees.
+> - **Related:** [`../README.md`](../README.md) · [`PROJECT_STATUS.md`](PROJECT_STATUS.md) · [`DESKTOP_STUDIO_ARCHITECTURE.md`](DESKTOP_STUDIO_ARCHITECTURE.md) · [`../AGENTS.md`](../AGENTS.md)
+> - **Evidence:** [`worklogs/abozena/2026-12-03_studio-gui-branch-and-live-verification/REPORT.md`](worklogs/abozena/2026-12-03_studio-gui-branch-and-live-verification/REPORT.md) · [`worklogs/abozena/2026-12-03_main-branch-consolidation-and-live-audit/REPORT.md`](worklogs/abozena/2026-12-03_main-branch-consolidation-and-live-audit/REPORT.md)
+
+---
+
+## 1. The Two-Branch Layout
+
+The repository keeps exactly two long-lived lines of work:
+
+| Branch | What it is | What it contains |
+| :--- | :--- | :--- |
+| **`main`** | The standalone, headless **v2 engine** | `hivo/tools/` (framework-free tool layer), `hivo/providers/` (OpenAI-compatible and Ollama clients, including `chat_stream` SSE/NDJSON streaming), `hivo/hybrid/` (asymmetric runtime, local runner, the 5-layer local swarm, `contract_completeness` and obligation/packet checks), `hivo/benchmarks/` and the sealed benchmark suites, the offline gate `scripts/check.py`, the live runners (`scripts/run_local_hivo.py`, `scripts/run_main_live_verification.py`, `scripts/probe_hybrid_models.py`, `scripts/run_swebench_hybrid.py`) and the worklog tooling. **No GUI code.** |
+| **`feat/studio-gui`** | `main` **plus** the Mini Hivo Desktop & Web Studio | Everything on `main`, and in addition: the **React 19 + TypeScript + Vite** Studio (`apps/studio/`), the **Tauri v2** Windows host (`apps/studio/src-tauri/`), the loopback Desktop service (`hivo/desktop/`), `scripts/launch_studio.py`, `scripts/build_windows_release.py`, the live runners `scripts/run_desktop_live_smoke.py` and `scripts/run_gui_live_playwright.py`, and the Desktop/Studio test suites (`tests/test_desktop_*.py`, `tests/test_acceptance_*.py`, `tests/test_audit_*.py`, `tests/test_redteam_*.py`, `tests/test_installed_release_smoke.py`). |
+
+```text
+main  ──●──●──●──●──────────────►   standalone v2 engine (no GUI)
+                  \
+feat/studio-gui    ●──●──●──●────►   main + Studio GUI (apps/studio, hivo/desktop, Tauri host)
+```
+
+`feat/studio-gui` builds directly on `main`. It consumes the engine (`HybridAgentRunner`, `run_local_swarm`, the tool layer and the streaming providers) and does not fork or duplicate it. Retired v1 material (`mini.py`, `reports/`, `updates/`, Experiments 1–22) is historical archive on both branches and is never used for active work.
+
+## 2. Where to Work
+
+- **Engine, tools, providers, swarm, benchmarks:** work on a branch based on `main`, verify with the offline gate and the `main` live matrix, and merge to `main` first.
+- **Studio GUI, Desktop service, Tauri host, release packaging:** work on `feat/studio-gui` (or a branch based on it).
+- **After engine changes land on `main`:** bring `feat/studio-gui` up to date with `main`, then re-run the Desktop and Studio suites of §5. Do not copy engine files into the Studio branch by hand.
+- Never develop directly on `main` or push to upstream `main`; follow [`../AGENTS.md`](../AGENTS.md) for the branch, commit and PR workflow, and record meaningful work as a dossier under [`worklogs/`](worklogs/INDEX.md).
+
+```powershell
+git switch main                # headless engine only
+git switch feat/studio-gui     # engine + Studio GUI
+```
+
+## 3. Prerequisites
+
+| Need | For | Notes |
+| :--- | :--- | :--- |
+| Python `3.13` (the version measured) and the repository's virtual environment | Everything | The Desktop service and engine are stdlib-first; the live Web/Python verifiers additionally use Python Playwright |
+| Node.js and npm | Studio (web, tests, build) | Install once: `npm ci --prefix apps/studio` |
+| Rust toolchain (`cargo`) and the Windows x64 target | Tauri host tests, desktop mode, release build | Windows x64 only for the release build |
+| Playwright Chromium | Browser E2E, live GUI run, Web verifier | `npx --prefix apps/studio playwright install chromium` |
+| Ollama with a local model (for example `qwen2.5-coder:3b`) | Live runs and real use | Pull the model first: `ollama pull qwen2.5-coder:3b` |
+| Docker with a local Python 3 image | Python behavior verification and the live Desktop API runner | Pass the image with `--docker-image` or `HIVO_DOCKER_SANDBOX_IMAGE`; runs end `verification_unavailable` without it |
+
+No cloud API key is needed for the local-only paths documented here.
+
+## 4. Running Studio
+
+Run these from the repository root on `feat/studio-gui`.
+
+### 4.1 Web Mode
+
+```powershell
+npm ci --prefix apps/studio
+python scripts/launch_studio.py --web
+```
+
+Starts one authenticated loopback Desktop service and the Vite Studio, and opens the browser with a single-use launch ticket. Relaunch to authenticate a fresh page load. `python scripts/launch_studio.py --headless-check` starts only the service, prints readiness JSON (without the token) and exits.
+
+### 4.2 Tauri Desktop Mode
+
+```powershell
+python scripts/launch_studio.py --desktop
+```
+
+Starts the Desktop service and the native Tauri window. It uses `apps/studio/src-tauri/target/release/mini-hivo-desktop.exe` when it exists (built by §4.3) and otherwise a locally installed Tauri CLI. API keys are held by the Tauri host in a per-user Windows DPAPI vault and never reach the webview.
+
+### 4.3 Windows x64 Executable and Start Menu Installer
+
+```powershell
+python scripts/build_windows_release.py --output-dir output/windows-release
+```
+
+Builds the Studio frontend, compiles `mini-hivo-desktop.exe` in release mode and assembles `output/windows-release/MiniHivoDesktop/` with `release-manifest.json` (per-file SHA-256), `Install-MiniHivoDesktop.ps1` and `Uninstall-MiniHivoDesktop.ps1`. To install for the current user (no administrator rights) and create the Start Menu shortcut:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File output/windows-release/MiniHivoDesktop/Install-MiniHivoDesktop.ps1
+```
+
+The installer verifies the bundle against the manifest, copies it to `%LOCALAPPDATA%\Programs\MiniHivoDesktop` and creates `Mini Hivo\Mini Hivo Desktop.lnk` in the Start Menu. Optional flags: `--python-runtime <dir>` to bundle an embedded Python, `--tauri-installers` for NSIS/MSI. The build is unsigned and, without `--python-runtime`, relies on a system Python.
+
+## 5. Verification Suites
+
+Label each result with its class when you report it (`dev_rules/documentation_rules.md §4`). Commands run from the repository root; use a new `output/` directory for every live run.
+
+**Offline (no API keys, no Ollama, no model calls)**
+
+| Suite | Command | Class |
+| :--- | :--- | :--- |
+| Full gate: engine + Desktop suites + worklog check | `python scripts/check.py` | unit / integration / controlled functional / regression |
+| Engine scopes | `python scripts/check.py --tools` · `--orchestration` · `--benchmarks` · `--worklogs` | unit |
+| Desktop service and verifiers only | `python scripts/check.py --desktop` | unit / controlled functional |
+| Swarm route through the Desktop service (scripted worker) | `python -m unittest tests.test_desktop_swarm_mode` | controlled functional |
+| Studio typecheck, Vitest and Rust tests | `python scripts/check.py --studio` | unit |
+| Browser E2E (real Chromium and service, scripted streaming; the live specs skip) | `npx --prefix apps/studio playwright test --config apps/studio/playwright.config.ts` | controlled functional |
+| Release bundle and installed-release smoke (skips if no release was built) | `python scripts/build_windows_release.py --output-dir output/windows-release` then `python -m unittest tests.test_installed_release_smoke -v` | integration |
+| Worklog and privacy hygiene | `python scripts/update_worklog_index.py --check` | structural |
+
+**Live (local Ollama; run only on a host that meets §3)**
+
+| Suite | Command | Class |
+| :--- | :--- | :--- |
+| `main` engine matrix (`M1`–`M6`; works on either branch) | `python scripts/run_main_live_verification.py --model qwen2.5-coder:3b --output-dir output/<new-dir>` | live E2E |
+| Desktop API journeys (`7` cases: Web, Python CLI, brownfield and `mode="swarm"`, with sidecar restart recovery) | `python scripts/run_desktop_live_smoke.py --worker-model qwen2.5-coder:3b --docker-image <local-image> --output-dir output/<new-dir> --timeout-seconds 360` | live E2E |
+| Studio GUI journeys (`2` cases through real Chromium, `http_server` and Ollama) | `python scripts/run_gui_live_playwright.py --worker-model qwen2.5-coder:3b --output-dir output/<new-dir>` | live E2E |
+
+Both Desktop live runners accept `--dry-run` to check syntax and imports without probes, files, builds or model calls. The Desktop API runner also takes `--case <id>` to repeat chosen cases.
+
+## 6. What Has Been Measured
+
+On `3887c51` plus the Studio working tree, with local Ollama `qwen2.5-coder:3b` (`100% GPU`) on an RTX 3060 Laptop GPU: `7/7` live Desktop API journeys (including the `swarm` route) and `2/2` live Chromium Studio GUI journeys, with first visible streamed text after `356.6 ms` and `303.5 ms` and verified completion in `2,417.6 ms` and `2,220.1 ms` (`0` console and page errors); the offline gate ran `810` tests with `0` failures and `6` skips; Vitest `60/60`; Rust `21/21`; the release build and `3/3` installed-release smoke checks passed. These are single-trial samples (`N=7`, `N=2`) on one host and one local model; they are not a repeatability rate, a cloud-orchestrator result, or a signed-release claim. Details, failed earlier attempts and limits: [the dossier](worklogs/abozena/2026-12-03_studio-gui-branch-and-live-verification/REPORT.md).

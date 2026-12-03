@@ -1,0 +1,661 @@
+{
+  "meta": {
+    "type": "live-model end-to-end + controlled functional + regression gates",
+    "branch": "feat/studio-gui",
+    "base_commit": "3887c51fa62609451e35c2bb3bf2c0ae4d9c7ccd",
+    "sanitization": "Raw results.json files stay in gitignored output/. Host paths, PIDs, session/run IDs, free-text model output and prompt text were dropped; prompts are identified by their language and the SHA-256 of the exact UTF-8 prompt in scripts/run_desktop_live_smoke.py. The Arabic strings in the raw JSON carry a text-encoding artifact; the generated Arabic hello.html verified on disk is correct UTF-8 and its digest below is computed from file bytes.",
+    "live_runs": {
+      "desktop_api_live": {
+        "type": "live-model end-to-end",
+        "worker_model": "qwen2.5-coder:3b",
+        "cloud_provider": null,
+        "timeout_seconds": 360.0,
+        "script_sha256": "6bb0a78a8eef0e501823c601da801efd5edba565069358aa8ac0cce447190fb8",
+        "latency_definition": "From turn submission to the first observed nonempty desktop SSE message.delta.",
+        "preflight": {
+          "ollama": {
+            "status": "passed",
+            "model": "qwen2.5-coder:3b"
+          },
+          "docker": {
+            "status": "passed",
+            "server_version": "29.2.1",
+            "image": "hivo-offline-rg-audit:6122da6"
+          },
+          "chromium": {
+            "status": "passed",
+            "version": "151.0.7922.34"
+          }
+        },
+        "git_head": "3887c51fa62609451e35c2bb3bf2c0ae4d9c7ccd",
+        "started_at": "2026-12-02T23:58:15.238Z",
+        "finished_at": "2026-12-03T00:00:40.585Z",
+        "run_dir": "output/desktop-live-7cases-green (retained locally, gitignored)"
+      },
+      "studio_gui_live": {
+        "type": "live-model end-to-end (real Chromium GUI, real http_server, real Ollama)",
+        "worker_model": "qwen2.5-coder:3b",
+        "turn_timeout_seconds": 900,
+        "spec": "apps/studio/e2e/live_ollama.spec.ts",
+        "script_sha256": "834d06a8558ca8c438aa79d9b51bfe97626a9005f963e77e19487f33c997860b",
+        "spec_sha256": "6b717346fa8f99426634f3e023784f3265eec93081c47fe3cfea7dcc080a72ce",
+        "latency_definition": {
+          "first_stream_visible_ms": "Browser clock from the Enter keydown submitting the prompt to the first nonempty streaming assistant bubble in the Studio conversation.",
+          "verified_complete_ms": "Browser clock from the same submission to the toolbar run status becoming 'verified'."
+        },
+        "git_head": "3887c51fa62609451e35c2bb3bf2c0ae4d9c7ccd",
+        "playwright_exit_code": 0,
+        "started_at": "2026-12-03T00:00:41.042+00:00",
+        "finished_at": "2026-12-03T00:00:59.617+00:00",
+        "preflight": {
+          "ollama": {
+            "status": "passed",
+            "model": "qwen2.5-coder:3b",
+            "base_url": "http://127.0.0.1:11434"
+          },
+          "tooling": {
+            "status": "passed",
+            "node": "node (resolved from PATH)",
+            "build": "npm run build"
+          },
+          "service_chromium": {
+            "status": "passed",
+            "version": "151.0.7922.34"
+          }
+        },
+        "provider_mode": "local_only",
+        "run_dir": "output/gui-live-playwright-green (retained locally, gitignored)"
+      }
+    }
+  },
+  "summary": {
+    "live": {
+      "desktop_api_live": {
+        "status": "passed",
+        "total": 7,
+        "passed": 7,
+        "failed": 0,
+        "blocked": 0,
+        "interrupted": 0,
+        "not_run": 0
+      },
+      "studio_gui_live": {
+        "status": "passed",
+        "total": 2,
+        "passed": 2,
+        "failed": 0,
+        "not_run": 0
+      },
+      "total": 9,
+      "passed": 9,
+      "failed": 0,
+      "sample_size_note": "N=7 and N=2, one trial per case; not a repeatability or reliability rate"
+    },
+    "gui_latency_ms": {
+      "first_visible_browser_delta": [
+        356.6,
+        303.5
+      ],
+      "verified_completion": [
+        2417.6,
+        2220.1
+      ],
+      "console_errors": 0,
+      "page_errors": 0
+    },
+    "retained_failed_attempts": [
+      {
+        "run": "gui-live-playwright-attempt1",
+        "result": "0/2 (case 1 failed, case 2 not run)"
+      },
+      {
+        "run": "desktop-live-7cases-final",
+        "result": "6/7 (case 5 failed independent CLI check valid_3_4)"
+      },
+      {
+        "run": "desktop-live-7cases-v2",
+        "result": "6/7 (case 5 failed independent CLI check valid_3_4)"
+      },
+      {
+        "run": "desktop-live-7cases-final2",
+        "result": "6/7 (case 5 run did not reach a verified boundary; independent checks passed)"
+      }
+    ],
+    "offline_and_toolchain_gates": [
+      {
+        "class": "unit+integration+controlled functional+regression",
+        "command": "python scripts/check.py",
+        "run": "first (before the test fix)",
+        "ran": 810,
+        "failures": 2,
+        "errors": 0,
+        "skipped": 6,
+        "failed_tests": ["tests.test_desktop_swarm_mode (2 of 3)"],
+        "exit": 1
+      },
+      {
+        "class": "unit+integration+controlled functional+regression",
+        "command": "python scripts/check.py",
+        "run": "final (after the test fix and INDEX regeneration)",
+        "ran": 810,
+        "failures": 0,
+        "errors": 0,
+        "skipped": 6,
+        "worklog_check": "passed (INDEX.md current)",
+        "exit": 0
+      },
+      {
+        "class": "unit",
+        "command": "python scripts/check.py --studio",
+        "tsc": "clean",
+        "vitest": "60/60 (4 files)",
+        "cargo_test": "21/21",
+        "exit": 0
+      },
+      {
+        "class": "controlled functional",
+        "command": "npx --prefix apps/studio playwright test --config apps/studio/playwright.config.ts",
+        "passed": 1,
+        "skipped": 2,
+        "skipped_reason": "live specs run only through scripts/run_gui_live_playwright.py",
+        "exit": 0
+      },
+      {
+        "class": "integration",
+        "command": "python scripts/build_windows_release.py --output-dir output/windows-release",
+        "exe_bytes": 4200448,
+        "exit": 0
+      },
+      {
+        "class": "integration",
+        "command": "python -m unittest tests.test_installed_release_smoke -v",
+        "passed": 3,
+        "exit": 0
+      }
+    ]
+  },
+  "cases": [
+    {
+      "suite": "desktop_api_live",
+      "case_id": "0A",
+      "description": "English: create a hello world html file (empty folder)",
+      "prompt_language": "en",
+      "prompt_sha256_utf8": "a43748e49d6b1c259431e789116d60ce86547b2b52062e3da10818ebd35ea84a",
+      "mode": "auto",
+      "status": "passed",
+      "terminal_status": "verified",
+      "runtime_verification_status": "verified_passed",
+      "stream_complete": true,
+      "streamed_delta_count": 70,
+      "first_token_latency_ms": 451.5,
+      "elapsed_seconds": 7.13,
+      "approvals_granted": 0,
+      "final_bytes_sha256": {
+        "hello.html": "74c003923a63852b7c27b2be28cc0e2b0d05cd007b37e69708c27dd633baba30"
+      },
+      "independent_verifier": {
+        "status": "passed",
+        "checks": [
+          "entry_html",
+          "initial_load",
+          "expected_text",
+          "browser_health"
+        ],
+        "browser_status": "verified_passed"
+      },
+      "runtime_checks": [
+        {
+          "id": "web_behavior",
+          "kind": "web_behavior",
+          "status": "verified_passed"
+        }
+      ],
+      "post_restart": {
+        "status": "passed",
+        "run_status": "verified"
+      },
+      "errors": {}
+    },
+    {
+      "suite": "desktop_api_live",
+      "case_id": "0B",
+      "description": "Arabic: create an HTML file displaying hello world (empty folder)",
+      "prompt_language": "ar",
+      "prompt_sha256_utf8": "c48f783a6f66552c27ae15f0e5c5ee422701c21967fc47d3ff3188fcc0a4da56",
+      "mode": "auto",
+      "status": "passed",
+      "terminal_status": "verified",
+      "runtime_verification_status": "verified_passed",
+      "stream_complete": true,
+      "streamed_delta_count": 74,
+      "first_token_latency_ms": 351.9,
+      "elapsed_seconds": 6.76,
+      "approvals_granted": 0,
+      "final_bytes_sha256": {
+        "hello.html": "71a18a0f8100a93d786ae9c05ea47ded8a46b37e8f66dd7210becc6ccc6d9f1d"
+      },
+      "independent_verifier": {
+        "status": "passed",
+        "checks": [
+          "entry_html",
+          "initial_load",
+          "expected_text",
+          "browser_health"
+        ],
+        "browser_status": "verified_passed"
+      },
+      "runtime_checks": [
+        {
+          "id": "web_behavior",
+          "kind": "web_behavior",
+          "status": "verified_passed"
+        }
+      ],
+      "post_restart": {
+        "status": "passed",
+        "run_status": "verified"
+      },
+      "errors": {}
+    },
+    {
+      "suite": "desktop_api_live",
+      "case_id": "1",
+      "description": "Arabic: 3-file Todo web app (index.html, styles.css, app.js) with persistence and reload",
+      "prompt_language": "ar",
+      "prompt_sha256_utf8": "d77a989ce23a56812c418bd71d0e04b9347b7578b907e3fbfeb381fc33e7c151",
+      "mode": "auto",
+      "status": "passed",
+      "terminal_status": "verified",
+      "runtime_verification_status": "verified_passed",
+      "stream_complete": true,
+      "streamed_delta_count": 815,
+      "first_token_latency_ms": 493.8,
+      "elapsed_seconds": 17.63,
+      "approvals_granted": 0,
+      "final_bytes_sha256": {
+        "index.html": "eb526fe9926c893d7c710c03b222932c8cc501f2a9eec05f3a5091c0a34f5391",
+        "styles.css": "44aa78875bddf7fdd33f26f583685b42110c935bbb71939da4bb523eab67015c",
+        "app.js": "0b9ce688876207a1d6a1102fd90fc10fcf8e1064d8a1c1d7ea9597822951149d"
+      },
+      "independent_verifier": {
+        "status": "passed",
+        "checks": [
+          "entry_html",
+          "initial_load",
+          "expected_text",
+          "task_creation",
+          "reload",
+          "reopen",
+          "browser_health"
+        ],
+        "browser_status": "verified_passed"
+      },
+      "runtime_checks": [
+        {
+          "id": "web_behavior",
+          "kind": "web_behavior",
+          "status": "verified_passed"
+        }
+      ],
+      "post_restart": {
+        "status": "passed",
+        "run_status": "verified"
+      },
+      "errors": {}
+    },
+    {
+      "suite": "desktop_api_live",
+      "case_id": "2",
+      "description": "English brownfield: add All/Completed filter select to existing index.html; edit no other file",
+      "prompt_language": "en",
+      "prompt_sha256_utf8": "1d3da7b35d52258fa3199be380c5b79d5d879cca7aad28d012218bb1ff9bd511",
+      "mode": "auto",
+      "status": "passed",
+      "terminal_status": "verified",
+      "runtime_verification_status": "verified_passed",
+      "stream_complete": true,
+      "streamed_delta_count": 191,
+      "first_token_latency_ms": 2490.6,
+      "elapsed_seconds": 10.24,
+      "approvals_granted": 1,
+      "final_bytes_sha256": {
+        "index.html": "a5f9a2610b7a1b7fff0286dadcbc0c9c52a9a3926d35028f47580c5a329dd19b"
+      },
+      "independent_verifier": {
+        "status": "passed",
+        "checks": [
+          "initial_load",
+          "existing_rows",
+          "completed_hides_unread",
+          "all_restores_unread"
+        ]
+      },
+      "runtime_checks": [
+        {
+          "id": "web_behavior",
+          "kind": "web_behavior",
+          "status": "verified_passed"
+        }
+      ],
+      "post_restart": {
+        "status": "passed",
+        "run_status": "verified"
+      },
+      "errors": {},
+      "protected_files": {
+        "status": "passed",
+        "before_sha256": {
+          "notes_dirty.txt": "9f9804f134d45582e1359575c3f857e0970bd0c288baf8b49d39e3dabfeb9c8b",
+          "user_draft.md": "f52d6b7ee439950b33b473708af84bb1b051eebca906771777eeee1de9f58af6"
+        },
+        "after_sha256": {
+          "notes_dirty.txt": "9f9804f134d45582e1359575c3f857e0970bd0c288baf8b49d39e3dabfeb9c8b",
+          "user_draft.md": "f52d6b7ee439950b33b473708af84bb1b051eebca906771777eeee1de9f58af6"
+        }
+      }
+    },
+    {
+      "suite": "desktop_api_live",
+      "case_id": "3",
+      "description": "English greenfield: Python cli.py reading a JSON object file; valid and corrupt input",
+      "prompt_language": "en",
+      "prompt_sha256_utf8": "ced889d548b896168895af063d7b50f172b39aa1dc48a3db78ba68477a0992d0",
+      "mode": "auto",
+      "status": "passed",
+      "terminal_status": "verified",
+      "runtime_verification_status": "verified_passed",
+      "stream_complete": true,
+      "streamed_delta_count": 260,
+      "first_token_latency_ms": 406.4,
+      "elapsed_seconds": 17.57,
+      "approvals_granted": 0,
+      "final_bytes_sha256": {
+        "cli.py": "a17a2b9bb46eacfd244842328b9e8aea1381b4a0b38f58dedfed37871f40c2c3"
+      },
+      "independent_verifier": {
+        "status": "passed",
+        "checks": {
+          "valid_three": {
+            "exit_code": 0,
+            "stdout_sha256": "9fec5401a4310b3bbdd1971cef184a3755437e61ce92a8a8c164bdcf6f2d8de2",
+            "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          },
+          "valid_one": {
+            "exit_code": 0,
+            "stdout_sha256": "3d16f311b00dd87d44cf916a3f8aca64bcddea81eac6ed5340a6933cf3656c81",
+            "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          },
+          "corrupt_input": {
+            "exit_code": 1,
+            "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "stderr_sha256": "1229c446739638167f1309d0fec33e647ccef7b9b5e0df0b4516d82073bfe420"
+          }
+        }
+      },
+      "runtime_checks": [
+        {
+          "id": "python_syntax_gate",
+          "kind": "python_behavior",
+          "status": "verified_passed"
+        },
+        {
+          "id": "python_existing_tests",
+          "kind": "python_behavior",
+          "status": "not_run"
+        },
+        {
+          "id": "python_cli_valid",
+          "kind": "python_behavior",
+          "status": "verified_passed"
+        },
+        {
+          "id": "python_cli_corrupt",
+          "kind": "python_behavior",
+          "status": "verified_passed"
+        }
+      ],
+      "post_restart": {
+        "status": "passed",
+        "run_status": "verified"
+      },
+      "errors": {}
+    },
+    {
+      "suite": "desktop_api_live",
+      "case_id": "4",
+      "description": "English brownfield: add --json flag to existing cli.py; legacy output preserved",
+      "prompt_language": "en",
+      "prompt_sha256_utf8": "9c881804275bccaf98bb147ad1278dbd588a237959fb06704a79f0030308c179",
+      "mode": "auto",
+      "status": "passed",
+      "terminal_status": "verified",
+      "runtime_verification_status": "verified_passed",
+      "stream_complete": true,
+      "streamed_delta_count": 60,
+      "first_token_latency_ms": 7812.9,
+      "elapsed_seconds": 25.15,
+      "approvals_granted": 1,
+      "final_bytes_sha256": {
+        "cli.py": "e076a8c2fb824260caf5726d937c2ab5ef991cf0c7d9140e82e2c3b2434b2858"
+      },
+      "independent_verifier": {
+        "status": "passed",
+        "checks": {
+          "legacy": {
+            "exit_code": 0,
+            "stdout_sha256": "9a57a5ebef7e57d816c4f5e757f4a9c9bfa2081a6b8360054d09c857dfe37c6f",
+            "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          },
+          "json": {
+            "exit_code": 0,
+            "stdout_sha256": "a6e22e36819f394c2c8ace8f932b2f409e5d047c67c4da9f3b015190a67b6573",
+            "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          }
+        }
+      },
+      "runtime_checks": [
+        {
+          "id": "python_syntax_gate",
+          "kind": "python_behavior",
+          "status": "verified_passed"
+        },
+        {
+          "id": "python_existing_tests",
+          "kind": "python_behavior",
+          "status": "not_run"
+        },
+        {
+          "id": "python_cli_valid",
+          "kind": "python_behavior",
+          "status": "verified_passed"
+        },
+        {
+          "id": "python_cli_corrupt",
+          "kind": "python_behavior",
+          "status": "not_run"
+        },
+        {
+          "id": "python_json_brownfield",
+          "kind": "python_behavior",
+          "status": "verified_passed"
+        }
+      ],
+      "post_restart": {
+        "status": "passed",
+        "run_status": "verified"
+      },
+      "errors": {},
+      "protected_files": {
+        "status": "passed",
+        "before_sha256": {
+          "notes_dirty.txt": "9f9804f134d45582e1359575c3f857e0970bd0c288baf8b49d39e3dabfeb9c8b",
+          "user_draft.md": "f52d6b7ee439950b33b473708af84bb1b051eebca906771777eeee1de9f58af6"
+        },
+        "after_sha256": {
+          "notes_dirty.txt": "9f9804f134d45582e1359575c3f857e0970bd0c288baf8b49d39e3dabfeb9c8b",
+          "user_draft.md": "f52d6b7ee439950b33b473708af84bb1b051eebca906771777eeee1de9f58af6"
+        }
+      }
+    },
+    {
+      "suite": "desktop_api_live",
+      "case_id": "5",
+      "description": "English swarm: math_core.py sum_of_squares plus cli.py CLI; mode=swarm",
+      "prompt_language": "en",
+      "prompt_sha256_utf8": "f5063beb70cf77eb96b97d4550ae16dd7bfe4281535d05e6da23528e83094fb6",
+      "mode": "swarm",
+      "status": "passed",
+      "terminal_status": "verified",
+      "runtime_verification_status": "verified_passed",
+      "stream_complete": true,
+      "streamed_delta_count": 3474,
+      "first_token_latency_ms": 358.9,
+      "elapsed_seconds": 57.34,
+      "approvals_granted": 0,
+      "final_bytes_sha256": {
+        "math_core.py": "c4c7ed59793746992ec11abcf3bfd9b70be50aedd35e5fd02018b14480ca591a",
+        "cli.py": "dfc479271248b2a9ca11f938a410013d8ff2a803263f5f5966006297ef75b09a"
+      },
+      "independent_verifier": {
+        "status": "passed",
+        "checks": {
+          "valid_3_4": {
+            "exit_code": 0,
+            "stdout_sha256": "1b16f896eb7ced14974786a875a451e0ccc78468ca6341a6ab5368c79776811c",
+            "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          },
+          "valid_2_2": {
+            "exit_code": 0,
+            "stdout_sha256": "da0648a73464d807bacb2988cb3ba4f7149b724d3a40799eb10dce7786923e2f",
+            "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          },
+          "non_integer": {
+            "exit_code": 1,
+            "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "stderr_sha256": "e2b06c19e53b0637db77e642a661fe72285ebdbf453bcd9f642cb3a48acddfa5"
+          },
+          "missing_arguments": {
+            "exit_code": 1,
+            "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "stderr_sha256": "81c783a82a82ed89643182210524026f217795a914a9260902d4e06868a01d3e"
+          }
+        }
+      },
+      "runtime_checks": [
+        {
+          "id": "python_syntax_gate",
+          "kind": "python_behavior",
+          "status": "verified_passed"
+        },
+        {
+          "id": "python_existing_tests",
+          "kind": "python_behavior",
+          "status": "not_run"
+        },
+        {
+          "id": "python_cli_valid",
+          "kind": "python_behavior",
+          "status": "verified_passed"
+        },
+        {
+          "id": "python_cli_corrupt",
+          "kind": "python_behavior",
+          "status": "verified_passed"
+        },
+        {
+          "id": "local_swarm_5layer",
+          "kind": "swarm_verification",
+          "status": "verified_passed"
+        }
+      ],
+      "post_restart": {
+        "status": "passed",
+        "run_status": "verified"
+      },
+      "errors": {}
+    },
+    {
+      "suite": "studio_gui_live",
+      "case_id": "case1_english_hello",
+      "description": "English: create a hello world html file (empty folder)",
+      "prompt_language": "en",
+      "prompt_sha256_utf8": "a43748e49d6b1c259431e789116d60ce86547b2b52062e3da10818ebd35ea84a",
+      "status": "passed",
+      "first_stream_visible_ms": 356.6,
+      "verified_complete_ms": 2417.6,
+      "node_wall_clock_ms": 2620.66,
+      "status_transitions": [
+        {
+          "status": "idle",
+          "at_ms": 1.6
+        },
+        {
+          "status": "running",
+          "at_ms": 37.6
+        },
+        {
+          "status": "verified",
+          "at_ms": 2417.6
+        }
+      ],
+      "hello_html": {
+        "bytes": 231,
+        "sha256": "74c003923a63852b7c27b2be28cc0e2b0d05cd007b37e69708c27dd633baba30"
+      },
+      "preview_text_matches_expected": true,
+      "console_error_count": 0,
+      "page_error_count": 0,
+      "independent_file_check": {
+        "hello_html_sha256": "74c003923a63852b7c27b2be28cc0e2b0d05cd007b37e69708c27dd633baba30",
+        "matches_gui_metrics": true
+      },
+      "screenshots_present": true,
+      "reload_restored": {
+        "messages": 2,
+        "diff_state": "verified",
+        "verification_kinds": [
+          "web_behavior"
+        ],
+        "run_status": "verified",
+        "no_new_writes": true
+      }
+    },
+    {
+      "suite": "studio_gui_live",
+      "case_id": "case2_arabic_hello",
+      "description": "Arabic: create an HTML file displaying hello world (empty folder)",
+      "prompt_language": "ar",
+      "prompt_sha256_utf8": "c48f783a6f66552c27ae15f0e5c5ee422701c21967fc47d3ff3188fcc0a4da56",
+      "status": "passed",
+      "first_stream_visible_ms": 303.5,
+      "verified_complete_ms": 2220.1,
+      "node_wall_clock_ms": 2350.8,
+      "status_transitions": [
+        {
+          "status": "idle",
+          "at_ms": 1.6
+        },
+        {
+          "status": "running",
+          "at_ms": 32.6
+        },
+        {
+          "status": "verified",
+          "at_ms": 2220.1
+        }
+      ],
+      "hello_html": {
+        "bytes": 253,
+        "sha256": "71a18a0f8100a93d786ae9c05ea47ded8a46b37e8f66dd7210becc6ccc6d9f1d"
+      },
+      "preview_text_matches_expected": true,
+      "console_error_count": 0,
+      "page_error_count": 0,
+      "independent_file_check": {
+        "hello_html_sha256": "71a18a0f8100a93d786ae9c05ea47ded8a46b37e8f66dd7210becc6ccc6d9f1d",
+        "matches_gui_metrics": true
+      },
+      "screenshots_present": true
+    }
+  ]
+}

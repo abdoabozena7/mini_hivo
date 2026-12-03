@@ -3,7 +3,8 @@
 Mini Hivo is an **asymmetric two-tier coding-agent architecture (v2)** that pairs a **cloud reasoning Orchestrator** with a **lightweight, 100% GPU-resident local Worker** over a standalone, framework-free tool and verification harness.
 
 - **Current Status & Roadmap:** [`docs/PROJECT_STATUS.md`](docs/PROJECT_STATUS.md) · [`docs/worklogs/INDEX.md`](docs/worklogs/INDEX.md) *(newest-first team radar)*
-- **Living Architecture Docs:** [`docs/TOOLS_ARCHITECTURE.md`](docs/TOOLS_ARCHITECTURE.md) · [`docs/ORCHESTRATION_ARCHITECTURE.md`](docs/ORCHESTRATION_ARCHITECTURE.md) · [`docs/HYBRID_MODEL_STRATEGY.md`](docs/HYBRID_MODEL_STRATEGY.md) · [`docs/BENCHMARKING_ARCHITECTURE.md`](docs/BENCHMARKING_ARCHITECTURE.md) · [`docs/BENCHMARK_SCORECARD.md`](docs/BENCHMARK_SCORECARD.md)
+- **Branch Layout & Runbook:** [`docs/BRANCH_GUIDE.md`](docs/BRANCH_GUIDE.md) *(`main` = headless engine; `feat/studio-gui` = `main` + Desktop & Web Studio)*
+- **Living Architecture Docs:** [`docs/TOOLS_ARCHITECTURE.md`](docs/TOOLS_ARCHITECTURE.md) · [`docs/ORCHESTRATION_ARCHITECTURE.md`](docs/ORCHESTRATION_ARCHITECTURE.md) · [`docs/HYBRID_MODEL_STRATEGY.md`](docs/HYBRID_MODEL_STRATEGY.md) · [`docs/DESKTOP_STUDIO_ARCHITECTURE.md`](docs/DESKTOP_STUDIO_ARCHITECTURE.md) · [`docs/BENCHMARKING_ARCHITECTURE.md`](docs/BENCHMARKING_ARCHITECTURE.md) · [`docs/BENCHMARK_SCORECARD.md`](docs/BENCHMARK_SCORECARD.md)
 - **Engineering Rules & Workflows:** [`AGENTS.md`](AGENTS.md) · [`dev_rules/tool_rules.md`](dev_rules/tool_rules.md) · [`dev_rules/orchestration_rules.md`](dev_rules/orchestration_rules.md) · [`dev_rules/benchmarking_rules.md`](dev_rules/benchmarking_rules.md) · [`dev_rules/documentation_rules.md`](dev_rules/documentation_rules.md)
 
 ---
@@ -13,15 +14,15 @@ Mini Hivo is an **asymmetric two-tier coding-agent architecture (v2)** that pair
 | Branch | Contents | Relationship |
 | :--- | :--- | :--- |
 | **`main`** | The standalone, headless **v2 engine**: `hivo/tools/`, `hivo/providers/` (including `chat_stream` SSE/NDJSON streaming), `hivo/hybrid/` (including the 5-layer swarm verifiers, `contract_completeness` $\kappa$ scorer and obligation/packet checks), `hivo/benchmarks/` and the benchmark suites, plus the offline gate (`scripts/check.py`) and live verification runner. No GUI code. | Source of truth for the engine; the offline gate (`python scripts/check.py`) and the live matrix runner target this branch. |
-| **`feat/studio-gui`** | The full **React 19 + Tauri v2 Desktop & Web Studio GUI**. | Builds directly on `main`: it consumes the engine above and adds the Studio front end. Engine changes land on `main` first. |
+| **`feat/studio-gui`** | **`main` plus the full React 19 + TypeScript + Vite Studio and Tauri v2 Windows host** (`apps/studio/`), the loopback Desktop service (`hivo/desktop/`), `scripts/launch_studio.py`, `scripts/build_windows_release.py`, the Desktop/Studio live runners and test suites. | Builds directly on `main`: it consumes the engine above and adds the Mini Hivo Desktop & Web Studio. Engine changes land on `main` first. Run, build and verify it with [`docs/BRANCH_GUIDE.md`](docs/BRANCH_GUIDE.md). |
 
-Develop and verify engine work on `main`-based branches; keep Studio GUI work on `feat/studio-gui`.
+Develop and verify engine work on `main`-based branches; keep Studio GUI work on `feat/studio-gui`. Full layout, run commands and verification suites: [`docs/BRANCH_GUIDE.md`](docs/BRANCH_GUIDE.md).
 
 ---
 
 ## Architecture (Active v2 Codebase)
 
-Mini Hivo is built as four stdlib-first Python packages under `hivo/`:
+Mini Hivo is built as four stdlib-first Python packages under `hivo/` (plus `hivo/desktop/` and `apps/studio/` on `feat/studio-gui`):
 
 | Package | Responsibility | Key Entrypoints / Specs |
 | :--- | :--- | :--- |
@@ -29,6 +30,7 @@ Mini Hivo is built as four stdlib-first Python packages under `hivo/`:
 | [`hivo/providers/`](hivo/providers/) | Stdlib-only (`urllib.request`) provider-agnostic transport for OpenAI-compatible cloud endpoints (`groq`, `nvidia`, `openrouter`, `cerebras`, `gemini`) and local Ollama, with `.env` secret isolation, `<think>`/`reasoning_content` telemetry stripping, deadline-clamped `429`/`5xx` backoff, and `chat_stream` (OpenAI-compatible SSE, Ollama NDJSON; incremental visible-text callbacks, tool calls returned only after the terminal event) | [`docs/ORCHESTRATION_ARCHITECTURE.md`](docs/ORCHESTRATION_ARCHITECTURE.md), [`docs/HYBRID_MODEL_STRATEGY.md`](docs/HYBRID_MODEL_STRATEGY.md) |
 | [`hivo/hybrid/`](hivo/hybrid/) | Asymmetric two-tier runtime (`HybridAgentRunner`): cloud thinking Orchestrator (`think=True`, read/plan/verify/delegate only — never writes code directly) + fenced 3-tool local Worker (`read_file`, `edit_file`, `write_file`; `think=False`, capped `num_ctx`, `O(target_files)` atomic byte rollback, 2-pass anchor-pinned history compaction); local 5-layer swarm verifiers; standalone 5-dimension `contract_completeness` $\kappa$ scorer ([`docs/DECOMPOSITION_CAPABILITY_PAPER.md`](docs/DECOMPOSITION_CAPABILITY_PAPER.md), [`evidence/asymmetric-decomposition-scaling/`](evidence/asymmetric-decomposition-scaling/README.md)) and `obligations_and_packets.py` planning checks; free-tier example config [`configs/hybrid-free.example.json`](configs/hybrid-free.example.json) | [`docs/ORCHESTRATION_ARCHITECTURE.md`](docs/ORCHESTRATION_ARCHITECTURE.md) |
 | [`hivo/benchmarks/`](hivo/benchmarks/) | Sealed evaluation & verification core: `.git` history stripping, `--network none` isolation, pre-solve Baseline Oracle quarantine (`INVALID_BASELINE`), final-diff protected-path anti-tamper gating, deterministic trace cheat-scanner, 3-key KPI aggregator (`pass^k`, `$/resolved`, cache hit `%`), and zero-LLM host preflight CLI | [`docs/BENCHMARKING_ARCHITECTURE.md`](docs/BENCHMARKING_ARCHITECTURE.md), [`docs/BENCHMARK_SCORECARD.md`](docs/BENCHMARK_SCORECARD.md) |
+| [`hivo/desktop/`](hivo/desktop/) + [`apps/studio/`](apps/studio/) *(`feat/studio-gui` only)* | Mini Hivo Desktop & Web Studio: an authenticated loopback HTTP/SSE service (single AppData SQLite authority, per-workspace writer leases, pre-write mutation journal, approvals, `auto`/`swarm`/`hybrid` routes) driving the engine above, independent Chromium/Docker behavioral verifiers, a React 19 UI (slash palette, Plan/Todo, Diff, Live, Advanced Trace) and a Tauri v2 Windows host with a DPAPI key vault | [`docs/DESKTOP_STUDIO_ARCHITECTURE.md`](docs/DESKTOP_STUDIO_ARCHITECTURE.md) |
 
 ---
 
@@ -39,11 +41,13 @@ Mini Hivo is built as four stdlib-first Python packages under `hivo/`:
 Every contributor and CI run shares the same strictly offline check suite:
 
 ```powershell
-python scripts/check.py                  # Full active v2 offline test suite (522 tests at the 2026-12-03 consolidation) + worklog INDEX check
+python scripts/check.py                  # Full offline suite: engine + Desktop (810 tests on feat/studio-gui, 2026-12-03; 522 on main) + worklog INDEX check
 python scripts/check.py --tools          # hivo/tools offline tests only
 python scripts/check.py --orchestration  # hivo/providers + hivo/hybrid offline tests only
 python scripts/check.py --benchmarks     # Stage 0 benchmark self-tests only
 python scripts/check.py --worklogs       # Worklog & INDEX.md hygiene checks only
+python scripts/check.py --desktop        # Desktop service/verifier offline tests only (feat/studio-gui)
+python scripts/check.py --studio         # Studio tsc + Vitest + Rust tests (feat/studio-gui; needs npm ci and cargo)
 ```
 
 `scripts/check.py` runs its child processes with the inherited `GIT_CONFIG_COUNT`, `GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_KEY_*` and `GIT_CONFIG_VALUE_*` variables removed, so tests that build their own Git repositories are not affected by a caller's Git configuration.
@@ -107,6 +111,22 @@ Only the relative path in `--target` is writable. The default local policy asks 
   python scripts/run_main_live_verification.py --dry-run
   python scripts/run_main_live_verification.py --model qwen2.5-coder:3b --secondary-model qwen3.5:2b-q4_K_M --output-dir output/main-live-verification-next
   ```
+
+### 5. Mini Hivo Desktop & Web Studio (`feat/studio-gui` only)
+
+On `feat/studio-gui` (`git switch feat/studio-gui`), install the Studio dependencies once (`npm ci --prefix apps/studio`) and use a local Ollama model plus Docker for real runs:
+
+```powershell
+python scripts/launch_studio.py --web        # Web Studio in the browser (authenticated loopback service + Vite)
+python scripts/launch_studio.py --desktop    # native Tauri desktop window
+python scripts/build_windows_release.py --output-dir output/windows-release   # Windows x64 exe + per-user Start Menu installer
+python scripts/check.py --studio             # Studio tsc + Vitest + Rust tests
+npx --prefix apps/studio playwright test --config apps/studio/playwright.config.ts   # browser E2E (scripted streaming)
+python scripts/run_desktop_live_smoke.py --worker-model qwen2.5-coder:3b --docker-image <local-image> --output-dir output/desktop-live-next   # 7 live Desktop API journeys
+python scripts/run_gui_live_playwright.py --worker-model qwen2.5-coder:3b --output-dir output/gui-live-next                               # 2 live Chromium GUI journeys
+```
+
+Measured on `3887c51` plus the Studio tree with local Ollama `qwen2.5-coder:3b`: `7/7` live Desktop API journeys (including `mode="swarm"`) and `2/2` live Chromium GUI journeys (first visible streamed text `356.6 ms` / `303.5 ms`, verified completion `2,417.6 ms` / `2,220.1 ms`, `0` console/page errors). These are single-trial samples (`N=7`, `N=2`), local-only, with an unsigned release build; see [`docs/worklogs/abozena/2026-12-03_studio-gui-branch-and-live-verification/REPORT.md`](docs/worklogs/abozena/2026-12-03_studio-gui-branch-and-live-verification/REPORT.md) and the full runbook in [`docs/BRANCH_GUIDE.md`](docs/BRANCH_GUIDE.md).
 
 ---
 

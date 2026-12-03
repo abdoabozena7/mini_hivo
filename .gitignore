@@ -35,3 +35,14 @@ output/
 /list/project-7/
 /list/project-8/
 /list/project-9/
+
+# Studio build outputs, dependencies and test artifacts.
+/apps/studio/node_modules/
+/apps/studio/dist/
+/apps/studio/src-tauri/target/
+/apps/studio/src-tauri/gen/
+/apps/studio/test-results/
+/apps/studio/playwright-report/
+/apps/studio/src-tauri/resources/
+/apps/studio/node-compile-cache/
+/apps/studio/playwright-transform-cache/
