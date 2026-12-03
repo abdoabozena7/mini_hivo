@@ -344,6 +344,10 @@ class OpenAICompatClient:
             payload[key] = value
         return payload
 
+    def measure_request(self, messages, *, request_budget=None, **kwargs):
+        """Measure the actual final body without credentials or transport."""
+        return _measure_payload(self._build_payload(messages, **kwargs), request_budget)
+
     def chat(
         self,
         messages: Sequence[Mapping[str, Any]],
@@ -354,6 +358,7 @@ class OpenAICompatClient:
         max_tokens: int | None = None,
         think: bool | None = None,
         deadline_monotonic: float | None = None,
+        request_budget=None,
     ) -> ModelResponse:
         url = f"{self.config.base_url}/chat/completions"
         headers = self._auth_headers()
@@ -365,6 +370,10 @@ class OpenAICompatClient:
             max_tokens=max_tokens,
             think=think,
         )
+
+        if request_budget is not None and not _measure_payload(payload, request_budget).fits(request_budget):
+            raise ProviderError("Request budget exceeded before transport", retryable=False,
+                                provider_type=self.config.provider_type)
 
         last_err: ProviderError | None = None
         for attempt in range(self.config.max_retries + 1):
@@ -546,6 +555,10 @@ class OllamaClient:
             payload[key] = value
         return payload
 
+    def measure_request(self, messages, *, request_budget=None, **kwargs):
+        """Measure the actual final body without credentials or transport."""
+        return _measure_payload(self._build_payload(messages, **kwargs), request_budget)
+
     def chat(
         self,
         messages: Sequence[Mapping[str, Any]],
@@ -556,6 +569,7 @@ class OllamaClient:
         max_tokens: int | None = None,
         think: bool | None = None,
         deadline_monotonic: float | None = None,
+        request_budget=None,
     ) -> ModelResponse:
         url = f"{self.config.base_url}/api/chat"
         headers = dict(self.config.extra_headers)
@@ -567,6 +581,10 @@ class OllamaClient:
             max_tokens=max_tokens,
             think=think,
         )
+
+        if request_budget is not None and not _measure_payload(payload, request_budget).fits(request_budget):
+            raise ProviderError("Request budget exceeded before transport", retryable=False,
+                                provider_type=self.config.provider_type)
 
         last_err: ProviderError | None = None
         for attempt in range(self.config.max_retries + 1):
@@ -693,3 +711,14 @@ def create_client(
     if config.provider_type == "ollama":
         return OllamaClient(config, transport=transport, sleep_fn=sleep_fn)
     raise ProviderConfigError(f"Unsupported provider_type: {config.provider_type!r}")
+
+
+def _measure_payload(payload, budget=None):
+    import math
+    from .types import RequestBudget, RequestSize
+    budget = budget or RequestBudget()
+    body = json.dumps(payload, ensure_ascii=False)
+    byte_count = len(body.encode("utf-8"))
+    return RequestSize(len(body), byte_count,
+                       len(json.dumps(payload.get("messages", []), ensure_ascii=False)),
+                       math.ceil(byte_count / budget.bytes_per_token * (1 + budget.safety_margin)))

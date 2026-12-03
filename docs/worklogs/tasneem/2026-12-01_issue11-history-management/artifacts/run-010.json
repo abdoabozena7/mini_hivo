@@ -1,0 +1,439 @@
+{
+  "meta": {
+    "classification": "sanitized derivative of preserved real-model local diagnostic",
+    "run": 10,
+    "raw_artifacts": "local-only; no credentials, raw transcripts or host paths published"
+  },
+  "summary": {
+    "run": 10,
+    "status": "history_error",
+    "error": "History budget exceeded: protected root, plan and latest exchange cannot fit",
+    "elapsed_sec": 39.938,
+    "completed_orchestrator_responses": 4,
+    "attempted_orchestrator_turns": 5,
+    "plan_steps": 7,
+    "worker_dispatches": 0,
+    "worker_inference_requests": 0,
+    "modified_files": [],
+    "oracle_before": 0,
+    "oracle_after": 0,
+    "oracle_total": 10,
+    "http_status_counts": {
+      "200": 4,
+      "429": 2
+    },
+    "reported_usage": {
+      "prompt_tokens": 14339,
+      "completion_tokens": 668,
+      "total_tokens": 15007,
+      "reasoning_tokens": 73,
+      "cached_tokens": 5120
+    },
+    "quota_guard_initial_reported_tokens": 10784,
+    "history_error_observed": true
+  },
+  "source_sha256": {
+    "hivo/hybrid/history.py": "754d66fa745f6aafa6b178d1260027c9db5adc344841455184e85f7fd5704cb6",
+    "hivo/hybrid/runner.py": "3175880408717fe606fe67c508c6eabfa4c7973e1961f901e930e2680faac158",
+    "hivo/providers/clients.py": "b9f4e5c6d567d6d9aaf16ecc039a8be87f644a710791ea5cff6a08924fae0057",
+    "hivo/providers/types.py": "8816b95cfa4be2a11e96c2474dedb85d769d11be31f819f6f34ab2a3bc1b3270",
+    "tests/test_hybrid_history.py": "f80c2ae86c26c3d16c7a6b42839d4f62d5137853cc936a6162211ed74f36b77e",
+    "tests/test_hybrid_runner.py": "2ad2c84efe3e22014b5e8561ef9055e7092311f7c9d34891668072c6ff3448b3",
+    "tests/test_providers_budget.py": "5c0f9ead40409e7e9ff590a3447c69ebd13ef42743bd8e97ddb83cce89ea3aaf",
+    "hivo/hybrid/prompts.py": "211515e1157a4cfbbf981e4b5d2c46048f718da6e8ab70bb06954a33e17ee9f6"
+  },
+  "config": {
+    "orchestrator": {
+      "provider_type": "openai_compat",
+      "base_url": "https://api.groq.com/openai/v1",
+      "model": "qwen/qwen3.8-27b",
+      "api_key_env": "GROQ_API_KEY",
+      "think": true,
+      "reasoning_effort": "medium",
+      "reasoning_format": "parsed",
+      "max_tokens": 2048,
+      "num_ctx": null,
+      "keep_alive": "10m",
+      "temperature": 0.0,
+      "structured_mode": "json_object",
+      "timeout_sec": 120.0,
+      "max_retries": 4,
+      "retry_backoff_sec": 2.0,
+      "extra_headers": [],
+      "extra_body": []
+    },
+    "worker": {
+      "provider_type": "ollama",
+      "base_url": "http://127.0.0.1:11434",
+      "model": "qwen3.5:2b-q4_K_M",
+      "api_key_env": null,
+      "think": false,
+      "reasoning_effort": null,
+      "reasoning_format": null,
+      "max_tokens": 2048,
+      "num_ctx": 4096,
+      "keep_alive": "20m",
+      "temperature": 0.0,
+      "structured_mode": "json_schema",
+      "timeout_sec": 180.0,
+      "max_retries": 2,
+      "retry_backoff_sec": 0.5,
+      "extra_headers": [],
+      "extra_body": []
+    },
+    "orchestrator_profile": null,
+    "worker_profile": null,
+    "include_run_command": true,
+    "allowed_commands": [
+      "node"
+    ],
+    "protected_paths": [],
+    "extra_orchestrator_tools": [],
+    "orchestrator_max_read_lines": 200,
+    "orchestrator_max_output_chars": 16000,
+    "max_orchestrator_turns": 24,
+    "max_worker_turns": 6,
+    "max_worker_dispatches": 10,
+    "max_consecutive_worker_errors": 2,
+    "worker_max_read_lines": 180,
+    "max_history_chars": 14000,
+    "worker_max_history_chars": 10000,
+    "max_worker_diff_chars": 2000,
+    "max_elapsed_sec": 360,
+    "auto_checkpoint_worker": true,
+    "orchestrator_request_budget": {
+      "max_serialized_chars": 18000,
+      "max_estimated_input_tokens": 6000,
+      "bytes_per_token": 3.0,
+      "safety_margin": 0.15
+    },
+    "worker_request_budget": {
+      "max_serialized_chars": 5000,
+      "max_estimated_input_tokens": 1800,
+      "bytes_per_token": 3.0,
+      "safety_margin": 0.15
+    }
+  },
+  "prompt_sha256": "8764c5ea7765bdf7ca3ea117bbdc20d1b6d323ba1fd11471f7b421e9dd98c132",
+  "actions": [
+    {
+      "response": 1,
+      "role": "orchestrator",
+      "calls": [
+        {
+          "tool": "list_files",
+          "arguments": {
+            "max_depth": 3
+          }
+        },
+        {
+          "tool": "code_intel",
+          "arguments": {
+            "action": "repo_map",
+            "path": "."
+          }
+        }
+      ],
+      "usage": {
+        "queue_time": 0.139945084,
+        "prompt_tokens": 2785,
+        "prompt_time": 0.204486347,
+        "completion_tokens": 87,
+        "completion_time": 0.201871731,
+        "total_tokens": 2872,
+        "total_time": 0.406358078,
+        "completion_tokens_details": {
+          "reasoning_tokens": 19
+        }
+      }
+    },
+    {
+      "response": 2,
+      "role": "orchestrator",
+      "calls": [
+        {
+          "tool": "read_file",
+          "arguments": {
+            "path": "style.css"
+          }
+        },
+        {
+          "tool": "read_file",
+          "arguments": {
+            "path": "game.js"
+          }
+        },
+        {
+          "tool": "read_file",
+          "arguments": {
+            "path": "index.html"
+          }
+        }
+      ],
+      "usage": {
+        "queue_time": 0.061805184,
+        "prompt_tokens": 3484,
+        "prompt_time": 0.140781353,
+        "completion_tokens": 96,
+        "completion_time": 0.374753404,
+        "total_tokens": 3580,
+        "total_time": 0.515534757,
+        "prompt_tokens_details": {
+          "cached_tokens": 2048
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 16
+        }
+      }
+    },
+    {
+      "response": 3,
+      "role": "orchestrator",
+      "calls": [
+        {
+          "tool": "read_file",
+          "arguments": {
+            "end_line": 35,
+            "path": "style.css",
+            "start_line": 1
+          }
+        },
+        {
+          "tool": "read_file",
+          "arguments": {
+            "end_line": 144,
+            "path": "style.css",
+            "start_line": 51
+          }
+        },
+        {
+          "tool": "read_file",
+          "arguments": {
+            "end_line": 34,
+            "path": "game.js",
+            "start_line": 1
+          }
+        },
+        {
+          "tool": "read_file",
+          "arguments": {
+            "end_line": 130,
+            "path": "game.js",
+            "start_line": 38
+          }
+        }
+      ],
+      "usage": {
+        "queue_time": 0.082525534,
+        "prompt_tokens": 4095,
+        "prompt_time": 0.423266076,
+        "completion_tokens": 237,
+        "completion_time": 1.5412141080000001,
+        "total_tokens": 4332,
+        "total_time": 1.9644801840000001,
+        "prompt_tokens_details": {
+          "cached_tokens": 1024
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 27
+        }
+      }
+    },
+    {
+      "response": 4,
+      "role": "orchestrator",
+      "calls": [
+        {
+          "tool": "update_plan",
+          "arguments": {
+            "steps": [
+              {
+                "id": "css-hud",
+                "status": "in_progress",
+                "title": "Fix .hud to sit in normal flow above .stage (style.css)"
+              },
+              {
+                "id": "css-overlay",
+                "status": "pending",
+                "title": "Fix .overlay.hidden to not block canvas (style.css)"
+              },
+              {
+                "id": "js-rightwall",
+                "status": "pending",
+                "title": "Fix right-wall bounce in game.js"
+              },
+              {
+                "id": "js-scoring",
+                "status": "pending",
+                "title": "Brick scoring + high score load/save + win (game.js)"
+              },
+              {
+                "id": "js-lives",
+                "status": "pending",
+                "title": "Lives decrement + game over (game.js)"
+              },
+              {
+                "id": "js-pause-reset",
+                "status": "pending",
+                "title": "togglePause + resetGame preserving highScore (game.js)"
+              },
+              {
+                "id": "verify",
+                "status": "pending",
+                "title": "Verify game.js with node"
+              }
+            ]
+          }
+        }
+      ],
+      "usage": {
+        "queue_time": 0.74569238,
+        "prompt_tokens": 3975,
+        "prompt_time": 0.209026155,
+        "completion_tokens": 248,
+        "completion_time": 1.025249646,
+        "total_tokens": 4223,
+        "total_time": 1.234275801,
+        "prompt_tokens_details": {
+          "cached_tokens": 2048
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 11
+        }
+      }
+    }
+  ],
+  "request_views": [
+    {
+      "request": 1,
+      "size": {
+        "serialized_chars": 10726,
+        "utf8_bytes": 10726,
+        "message_chars": 4437,
+        "estimated_input_tokens": 4112,
+        "tokens_exact": false
+      },
+      "reads": [],
+      "searches": [],
+      "cache_chars": 0
+    },
+    {
+      "request": 2,
+      "size": {
+        "serialized_chars": 13132,
+        "utf8_bytes": 13132,
+        "message_chars": 6843,
+        "estimated_input_tokens": 5034,
+        "tokens_exact": false
+      },
+      "reads": [],
+      "searches": [],
+      "cache_chars": 0
+    },
+    {
+      "request": 3,
+      "size": {
+        "serialized_chars": 15104,
+        "utf8_bytes": 15106,
+        "message_chars": 8815,
+        "estimated_input_tokens": 5791,
+        "tokens_exact": false
+      },
+      "reads": [
+        {
+          "path": "style.css",
+          "start_line": 36,
+          "end_line": 50,
+          "source_chars": 396,
+          "ok": true,
+          "error_code": null
+        },
+        {
+          "path": "game.js",
+          "start_line": 35,
+          "end_line": 37,
+          "source_chars": 68,
+          "ok": true,
+          "error_code": null
+        },
+        {
+          "path": "index.html",
+          "start_line": 1,
+          "end_line": 10,
+          "source_chars": 338,
+          "ok": true,
+          "error_code": null
+        }
+      ],
+      "searches": [],
+      "cache_chars": 334
+    },
+    {
+      "request": 4,
+      "size": {
+        "serialized_chars": 15012,
+        "utf8_bytes": 15014,
+        "message_chars": 8723,
+        "estimated_input_tokens": 5756,
+        "tokens_exact": false
+      },
+      "reads": [
+        {
+          "path": null,
+          "start_line": null,
+          "end_line": null,
+          "source_chars": 0,
+          "ok": false,
+          "error_code": "CONTEXT_PLAN_REQUIRED"
+        },
+        {
+          "path": null,
+          "start_line": null,
+          "end_line": null,
+          "source_chars": 0,
+          "ok": false,
+          "error_code": "CONTEXT_PLAN_REQUIRED"
+        },
+        {
+          "path": null,
+          "start_line": null,
+          "end_line": null,
+          "source_chars": 0,
+          "ok": false,
+          "error_code": "CONTEXT_PLAN_REQUIRED"
+        },
+        {
+          "path": null,
+          "start_line": null,
+          "end_line": null,
+          "source_chars": 0,
+          "ok": false,
+          "error_code": "CONTEXT_PLAN_REQUIRED"
+        }
+      ],
+      "searches": [],
+      "cache_chars": 1333
+    }
+  ],
+  "artifact_integrity": {
+    "baseline_and_after_pass_counts": [
+      0,
+      0
+    ],
+    "candidate_sha256": {
+      "index.html": "092ad55b813cd5831e0cc01f99a172a4157b84148492d307756e4fb1ef265335",
+      "style.css": "39f396dcd71acec2810dd2f2f6479b191a402e480f66ec739d90c433cb29ef1a",
+      "game.js": "b1d372a59ae5683a4a87f892f978fb0c6616687bde723446107a0c808f994974"
+    }
+  },
+  "original_artifact_sha256": {
+    "requests.jsonl": "5d4951957aeaea9e8e52bfc8fd6842b97f5b08bcf170348f0d4bcced4bdb4989",
+    "responses.jsonl": "8543969e5655b1845ac5c51ebc7345b071e364be8215312b94d1356f8007e665",
+    "trace.jsonl": "fcce82c1369c0afb1b9b20f17745578baf9e839484d2dd1947a36b17892cab6d",
+    "result.json": "4e47c76ebe53e24adc712682a6264d41aa17a34af5c8360adc9b33e1636f3ec0",
+    "config.json": "cf71b0f7a079bccdb5a309cc2c3e78e86e3b07fd03e5b7f3d895b43d86df5ded",
+    "before-oracle.json": "44956fdb6646489ba077c635f12f1e3fcec09df02d5ea1f111313450bfb83490",
+    "after-oracle.json": "a83725b4725505759a640d333937f30e0d64cc750223ff748e81885707c0347d"
+  },
+  "tool_profile_sha256": "f225ee368988b7e1358430c33d95caf91d1af1732efeb7e3452445f75f7aa1f8"
+}

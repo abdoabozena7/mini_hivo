@@ -429,7 +429,7 @@ class TestHybridAgentRunnerControlledE2E(unittest.TestCase):
                     orchestrator=orch_cfg,
                     worker=ollama_worker(),
                     extra_orchestrator_tools=(custom_spec,),
-                    max_history_chars=4000,
+                    max_history_chars=6500,
                 ),
                 orchestrator_client=create_client(orch_cfg, api_key="k", transport=orch_transport),
                 worker_client=create_client(ollama_worker(), transport=lambda *_: _ollama_ok(content="unused")),
@@ -437,10 +437,19 @@ class TestHybridAgentRunnerControlledE2E(unittest.TestCase):
             res = runner.run("Verify tests in container.")
             self.assertEqual(res.status, "completed")
             self.assertEqual(len(custom_calls), 4)
-            # On turn 5, earliest bulky tool message must have been compacted
+            # Independent execution outcomes stay represented; verbose diagnostics are bounded.
             turn5_msgs = seen_payloads[-1]["messages"]
             first_tool_msg = next(m for m in turn5_msgs if m.get("role") == "tool")
-            self.assertIn("compacted from", first_tool_msg["content"])
+            represented = {m.get("tool_call_id") for m in turn5_msgs}
+            for message in turn5_msgs:
+                if message.get("content", "").startswith('<history_outcomes untrusted_data="true">'):
+                    state = json.loads(message["content"].split('>',1)[1].rsplit('<',1)[0])
+                    represented.update(e["call_id"] for e in state["entries"])
+                    self.assertTrue(all(e["receipt"]["data"]["exit_code"] == 0 for e in state["entries"]))
+            self.assertTrue({"c1", "c2", "c3", "c4"}.issubset(represented))
+            self.assertIn("history_projection", first_tool_msg["content"])
+            self.assertIn('"exit_code": 0', first_tool_msg["content"])
+            self.assertLessEqual(len(json.dumps(turn5_msgs, ensure_ascii=False)), 6500)
 
     def test_provider_failure_is_explicit_and_config_swap_works_across_presets(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

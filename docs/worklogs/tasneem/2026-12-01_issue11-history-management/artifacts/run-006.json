@@ -1,0 +1,237 @@
+{
+  "meta": {
+    "classification": "sanitized derivative of preserved real-model local diagnostic",
+    "run": 6,
+    "raw_artifacts": "local-only; no credentials, raw transcripts or host paths published"
+  },
+  "summary": {
+    "run": 6,
+    "status": "history_error",
+    "error": "History budget exceeded: protected root, plan and latest exchange cannot fit",
+    "elapsed_sec": 1.937,
+    "completed_orchestrator_responses": 2,
+    "attempted_orchestrator_turns": 3,
+    "plan_steps": 0,
+    "worker_dispatches": 0,
+    "worker_inference_requests": 0,
+    "modified_files": [],
+    "oracle_before": 0,
+    "oracle_after": 0,
+    "oracle_total": 10,
+    "http_status_counts": {
+      "200": 2
+    },
+    "reported_usage": {
+      "prompt_tokens": 6155,
+      "completion_tokens": 183,
+      "total_tokens": 6338,
+      "reasoning_tokens": 35,
+      "cached_tokens": 3072
+    },
+    "quota_guard_initial_reported_tokens": 0,
+    "history_error_observed": true
+  },
+  "source_sha256": {
+    "hivo/hybrid/history.py": "3587d753d909a40111515296ff4a67964bab7626070fc6e4cb25da1c3aee148f",
+    "hivo/hybrid/runner.py": "2751304f2254f204d15236e8116a2fbb0f78406a3f2ec506dbe2b2a800ee0e41",
+    "hivo/providers/clients.py": "b9f4e5c6d567d6d9aaf16ecc039a8be87f644a710791ea5cff6a08924fae0057",
+    "hivo/providers/types.py": "8816b95cfa4be2a11e96c2474dedb85d769d11be31f819f6f34ab2a3bc1b3270",
+    "tests/test_hybrid_history.py": "54b3e01f7ea8f10865e9a27e95163d48c645f076fabfc43781f5a4526b61eb84",
+    "tests/test_hybrid_runner.py": "2ad2c84efe3e22014b5e8561ef9055e7092311f7c9d34891668072c6ff3448b3",
+    "tests/test_providers_budget.py": "5c0f9ead40409e7e9ff590a3447c69ebd13ef42743bd8e97ddb83cce89ea3aaf"
+  },
+  "config": {
+    "orchestrator": {
+      "provider_type": "openai_compat",
+      "base_url": "https://api.groq.com/openai/v1",
+      "model": "qwen/qwen3.8-27b",
+      "api_key_env": "GROQ_API_KEY",
+      "think": true,
+      "reasoning_effort": "medium",
+      "reasoning_format": "parsed",
+      "max_tokens": 2048,
+      "num_ctx": null,
+      "keep_alive": "10m",
+      "temperature": 0.0,
+      "structured_mode": "json_object",
+      "timeout_sec": 120.0,
+      "max_retries": 4,
+      "retry_backoff_sec": 2.0,
+      "extra_headers": [],
+      "extra_body": []
+    },
+    "worker": {
+      "provider_type": "ollama",
+      "base_url": "http://127.0.0.1:11434",
+      "model": "qwen3.5:2b-q4_K_M",
+      "api_key_env": null,
+      "think": false,
+      "reasoning_effort": null,
+      "reasoning_format": null,
+      "max_tokens": 2048,
+      "num_ctx": 4096,
+      "keep_alive": "20m",
+      "temperature": 0.0,
+      "structured_mode": "json_schema",
+      "timeout_sec": 180.0,
+      "max_retries": 2,
+      "retry_backoff_sec": 0.5,
+      "extra_headers": [],
+      "extra_body": []
+    },
+    "orchestrator_profile": null,
+    "worker_profile": null,
+    "include_run_command": true,
+    "allowed_commands": [
+      "node"
+    ],
+    "protected_paths": [],
+    "extra_orchestrator_tools": [],
+    "orchestrator_max_read_lines": 200,
+    "orchestrator_max_output_chars": 16000,
+    "max_orchestrator_turns": 24,
+    "max_worker_turns": 6,
+    "max_worker_dispatches": 10,
+    "max_consecutive_worker_errors": 2,
+    "worker_max_read_lines": 180,
+    "max_history_chars": 14000,
+    "worker_max_history_chars": 10000,
+    "max_worker_diff_chars": 2000,
+    "max_elapsed_sec": 360,
+    "auto_checkpoint_worker": true,
+    "orchestrator_request_budget": {
+      "max_serialized_chars": 18000,
+      "max_estimated_input_tokens": 6000,
+      "bytes_per_token": 3.0,
+      "safety_margin": 0.15
+    },
+    "worker_request_budget": {
+      "max_serialized_chars": 5000,
+      "max_estimated_input_tokens": 1800,
+      "bytes_per_token": 3.0,
+      "safety_margin": 0.15
+    }
+  },
+  "prompt_sha256": "8764c5ea7765bdf7ca3ea117bbdc20d1b6d323ba1fd11471f7b421e9dd98c132",
+  "actions": [
+    {
+      "response": 1,
+      "role": "orchestrator",
+      "calls": [
+        {
+          "tool": "list_files",
+          "arguments": {
+            "max_depth": 3
+          }
+        },
+        {
+          "tool": "code_intel",
+          "arguments": {
+            "action": "repo_map",
+            "path": "."
+          }
+        }
+      ],
+      "usage": {
+        "queue_time": 0.018304787,
+        "prompt_tokens": 2728,
+        "prompt_time": 0.209781527,
+        "completion_tokens": 87,
+        "completion_time": 0.198112072,
+        "total_tokens": 2815,
+        "total_time": 0.407893599,
+        "completion_tokens_details": {
+          "reasoning_tokens": 19
+        }
+      }
+    },
+    {
+      "response": 2,
+      "role": "orchestrator",
+      "calls": [
+        {
+          "tool": "read_file",
+          "arguments": {
+            "path": "style.css"
+          }
+        },
+        {
+          "tool": "read_file",
+          "arguments": {
+            "path": "game.js"
+          }
+        },
+        {
+          "tool": "read_file",
+          "arguments": {
+            "path": "index.html"
+          }
+        }
+      ],
+      "usage": {
+        "queue_time": 0.202349192,
+        "prompt_tokens": 3427,
+        "prompt_time": 0.045724793,
+        "completion_tokens": 96,
+        "completion_time": 0.65295764,
+        "total_tokens": 3523,
+        "total_time": 0.698682433,
+        "prompt_tokens_details": {
+          "cached_tokens": 3072
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 16
+        }
+      }
+    }
+  ],
+  "request_views": [
+    {
+      "request": 1,
+      "size": {
+        "serialized_chars": 10407,
+        "utf8_bytes": 10407,
+        "message_chars": 4118,
+        "estimated_input_tokens": 3990,
+        "tokens_exact": false
+      },
+      "reads": [],
+      "searches": [],
+      "cache_chars": 0
+    },
+    {
+      "request": 2,
+      "size": {
+        "serialized_chars": 12813,
+        "utf8_bytes": 12813,
+        "message_chars": 6524,
+        "estimated_input_tokens": 4912,
+        "tokens_exact": false
+      },
+      "reads": [],
+      "searches": [],
+      "cache_chars": 0
+    }
+  ],
+  "artifact_integrity": {
+    "baseline_and_after_pass_counts": [
+      0,
+      0
+    ],
+    "candidate_sha256": {
+      "index.html": "092ad55b813cd5831e0cc01f99a172a4157b84148492d307756e4fb1ef265335",
+      "style.css": "39f396dcd71acec2810dd2f2f6479b191a402e480f66ec739d90c433cb29ef1a",
+      "game.js": "b1d372a59ae5683a4a87f892f978fb0c6616687bde723446107a0c808f994974"
+    }
+  },
+  "original_artifact_sha256": {
+    "requests.jsonl": "70454938af6cffe560dd7c22725d50c0b48b8cc7dea51745e6dabd8bd214c21f",
+    "responses.jsonl": "bd6a6b81d522013a1d123459c1c027c36cd22b4b34defd8c99aa8f2c23b89caf",
+    "trace.jsonl": "e874dd71af67b2529e01e4c3c1962262d3ef826dc7cc5d00352e3597f2c99aab",
+    "result.json": "58d82d718bbba1ccd02619d3d181f359fc93c6b1828736c7bad20ba3ab177c12",
+    "config.json": "cf71b0f7a079bccdb5a309cc2c3e78e86e3b07fd03e5b7f3d895b43d86df5ded",
+    "before-oracle.json": "44956fdb6646489ba077c635f12f1e3fcec09df02d5ea1f111313450bfb83490",
+    "after-oracle.json": "1f8b962624b221292a38917b0e0266801ab8b67639fc4ecff52bd1b790bdef59"
+  },
+  "tool_profile_sha256": "f225ee368988b7e1358430c33d95caf91d1af1732efeb7e3452445f75f7aa1f8"
+}

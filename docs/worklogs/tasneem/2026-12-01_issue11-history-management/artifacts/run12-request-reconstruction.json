@@ -1,0 +1,269 @@
+{
+  "class": "offline rehydration of actual Run12 read requests from unchanged fixture using production tools; no model calls",
+  "cases": [
+    {
+      "request": 1,
+      "size": {
+        "serialized_chars": 10726,
+        "utf8_bytes": 10726,
+        "message_chars": 4437,
+        "estimated_input_tokens": 4112,
+        "tokens_exact": false
+      },
+      "reads": []
+    },
+    {
+      "request": 2,
+      "size": {
+        "serialized_chars": 13132,
+        "utf8_bytes": 13132,
+        "message_chars": 6843,
+        "estimated_input_tokens": 5034,
+        "tokens_exact": false
+      },
+      "reads": []
+    },
+    {
+      "request": 3,
+      "size": {
+        "serialized_chars": 15637,
+        "utf8_bytes": 15639,
+        "message_chars": 9348,
+        "estimated_input_tokens": 5995,
+        "tokens_exact": false
+      },
+      "reads": [
+        {
+          "requested": {
+            "path": "style.css"
+          },
+          "delivered": [
+            1,
+            38
+          ],
+          "source_chars": 890
+        },
+        {
+          "requested": {
+            "path": "game.js"
+          },
+          "delivered": [
+            1,
+            31
+          ],
+          "source_chars": 1063
+        },
+        {
+          "requested": {
+            "path": "index.html"
+          },
+          "delivered": [
+            1,
+            19
+          ],
+          "source_chars": 865
+        }
+      ]
+    },
+    {
+      "request": 4,
+      "size": {
+        "serialized_chars": 15647,
+        "utf8_bytes": 15647,
+        "message_chars": 9358,
+        "estimated_input_tokens": 5999,
+        "tokens_exact": false
+      },
+      "reads": [
+        {
+          "requested": {
+            "end_line": 144,
+            "path": "style.css",
+            "start_line": 1
+          },
+          "delivered": [
+            1,
+            96
+          ],
+          "source_chars": 2267
+        },
+        {
+          "requested": {
+            "end_line": 301,
+            "path": "game.js",
+            "start_line": 1
+          },
+          "delivered": [
+            1,
+            33
+          ],
+          "source_chars": 1096
+        }
+      ]
+    },
+    {
+      "request": 5,
+      "size": {
+        "serialized_chars": 15630,
+        "utf8_bytes": 15632,
+        "message_chars": 9341,
+        "estimated_input_tokens": 5993,
+        "tokens_exact": false
+      },
+      "reads": [
+        {
+          "requested": {
+            "path": "style.css"
+          },
+          "delivered": [
+            1,
+            18
+          ],
+          "source_chars": 355
+        },
+        {
+          "requested": {
+            "path": "game.js"
+          },
+          "delivered": [
+            1,
+            7
+          ],
+          "source_chars": 177
+        },
+        {
+          "requested": {
+            "path": "index.html"
+          },
+          "delivered": [
+            1,
+            9
+          ],
+          "source_chars": 308
+        }
+      ]
+    },
+    {
+      "request": 6,
+      "size": {
+        "serialized_chars": 15642,
+        "utf8_bytes": 15642,
+        "message_chars": 9353,
+        "estimated_input_tokens": 5997,
+        "tokens_exact": false
+      },
+      "reads": [
+        {
+          "requested": {
+            "end_line": 144,
+            "path": "style.css",
+            "start_line": 1
+          },
+          "delivered": [
+            1,
+            42
+          ],
+          "source_chars": 978
+        },
+        {
+          "requested": {
+            "end_line": 301,
+            "path": "game.js",
+            "start_line": 1
+          },
+          "delivered": [
+            1,
+            31
+          ],
+          "source_chars": 1063
+        }
+      ]
+    },
+    {
+      "request": 7,
+      "size": {
+        "serialized_chars": 14283,
+        "utf8_bytes": 14283,
+        "message_chars": 7994,
+        "estimated_input_tokens": 5476,
+        "tokens_exact": false
+      },
+      "reads": [
+        {
+          "requested": {
+            "end_line": 60,
+            "path": "style.css",
+            "start_line": 30
+          },
+          "delivered": [
+            30,
+            60
+          ],
+          "source_chars": 705
+        }
+      ]
+    },
+    {
+      "request": 8,
+      "size": {
+        "serialized_chars": 15357,
+        "utf8_bytes": 15357,
+        "message_chars": 9068,
+        "estimated_input_tokens": 5887,
+        "tokens_exact": false
+      },
+      "reads": [
+        {
+          "requested": {
+            "end_line": 144,
+            "path": "style.css",
+            "start_line": 43
+          },
+          "delivered": [
+            43,
+            144
+          ],
+          "source_chars": 2414
+        }
+      ]
+    },
+    {
+      "request": 9,
+      "size": {
+        "serialized_chars": 15639,
+        "utf8_bytes": 15639,
+        "message_chars": 9350,
+        "estimated_input_tokens": 5995,
+        "tokens_exact": false
+      },
+      "reads": [
+        {
+          "requested": {
+            "end_line": 88,
+            "path": "style.css",
+            "start_line": 1
+          },
+          "delivered": [
+            1,
+            44
+          ],
+          "source_chars": 1049
+        },
+        {
+          "requested": {
+            "end_line": 144,
+            "path": "style.css",
+            "start_line": 99
+          },
+          "delivered": [
+            99,
+            144
+          ],
+          "source_chars": 1062
+        }
+      ]
+    }
+  ],
+  "passed": 9,
+  "total": 9
+}

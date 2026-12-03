@@ -395,3 +395,36 @@ def ollama_worker(
         max_retries=2,
         retry_backoff_sec=0.5,
     )
+
+
+@dataclass(frozen=True)
+class RequestBudget:
+    """Optional local request limits; token estimates are not tokenizer counts."""
+    max_serialized_chars: int | None = None
+    max_estimated_input_tokens: int | None = None
+    bytes_per_token: float = 3.0
+    safety_margin: float = 0.15
+
+    def __post_init__(self):
+        import math
+        for cap in (self.max_serialized_chars, self.max_estimated_input_tokens):
+            if cap is not None and (type(cap) is not int or cap <= 0):
+                raise ValueError("Request budget limits must be positive integers")
+        if not math.isfinite(self.bytes_per_token) or self.bytes_per_token <= 0:
+            raise ValueError("bytes_per_token must be finite and positive")
+        if not math.isfinite(self.safety_margin) or self.safety_margin < 0:
+            raise ValueError("safety_margin must be finite and nonnegative")
+
+
+@dataclass(frozen=True)
+class RequestSize:
+    serialized_chars: int
+    utf8_bytes: int
+    message_chars: int
+    estimated_input_tokens: int
+    tokens_exact: bool = False
+
+    def fits(self, budget: RequestBudget) -> bool:
+        return ((budget.max_serialized_chars is None or self.serialized_chars <= budget.max_serialized_chars)
+                and (budget.max_estimated_input_tokens is None
+                     or self.estimated_input_tokens <= budget.max_estimated_input_tokens))

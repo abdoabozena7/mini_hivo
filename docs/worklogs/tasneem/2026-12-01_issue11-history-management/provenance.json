@@ -1,0 +1,85 @@
+{
+  "date": "2026-12-01",
+  "publication_validation_date": "2026-12-03",
+  "author": "tasneem",
+  "type": "experiment",
+  "subsystem": "hivo/hybrid / hivo/providers",
+  "branch": "tasneem/issue11-history-management",
+  "base_commit": "6122da6d9f2a781175e866a8d165beea30f90a16",
+  "tested_revision": "frozen Run13 files, identified by raw and canonical LF SHA-256 in artifacts/source-manifest.json",
+  "source_sha256": {
+    "hivo/hybrid/history.py": "e9c7cd387ee771fb9be78ad783eea00d2f4f1805d7336ec9192a98da489b5e00",
+    "hivo/hybrid/runner.py": "5add114c9b4dd178824b6386240c7984920a70adaff6a1967dd77d6357ea2bbc",
+    "hivo/providers/clients.py": "d2ff2d457ef1758eaa12df0a3e01fcac916a40a2ba4618aff0cef3bc58fcd777",
+    "hivo/providers/types.py": "f654857c1fa5d1b8f7a530efc3382e08e932e6c129dde6f509ff40ecf0cd01b0",
+    "tests/test_hybrid_history.py": "50d36fdebb9f8ed37fff0ab4c3bab0e9a36df5386597fccab8dac3bad277a5f1",
+    "tests/test_hybrid_runner.py": "326257cd43e1191dd0d0f5a3c4a5afd0f7929842ebdc530c6ce59581df302b7b",
+    "tests/test_providers_budget.py": "557314ea1a75b39727ee275168bd4cb8f239d50ae37d4245f8c3befa5c862fa4",
+    "hivo/hybrid/prompts.py": "804433ba59621e0421abefdcdbd686b9173c520c0f7db5ec3589b6d5001f324e",
+    "hivo/hybrid/history_policy.py": "24c3ab701923269eab6d251cbd6cb594b998d7426c4f89af9e8d30c25900bb0c",
+    "tests/test_hybrid_history_lifecycle.py": "31d15e57c31a8b316d16d14aea24bc98ca764715a2a675d617345525575fe643",
+    "tests/test_hybrid_history_allocation.py": "d8eb56d7c43cf3b4c456250b364c9fac79f7394e5f124944f30929ed1468febf"
+  },
+  "original_source_sha256": {
+    "hivo/hybrid/history.py": "cc441a34395f97a6edbf2f4675455037e61baf3413d9f13bcae5466d8c550730",
+    "hivo/hybrid/runner.py": "2d93a47957e23c97fd05cfaa4eef16122dc969ae43b866b2c317eba30ed22d2f",
+    "hivo/providers/clients.py": "b9f4e5c6d567d6d9aaf16ecc039a8be87f644a710791ea5cff6a08924fae0057",
+    "hivo/providers/types.py": "8816b95cfa4be2a11e96c2474dedb85d769d11be31f819f6f34ab2a3bc1b3270",
+    "tests/test_hybrid_history.py": "736a04242182bf54730cf725a112ca659074e469c8c8383772159f5078d04f57",
+    "tests/test_hybrid_runner.py": "8b23562f05755793c0a41ffc1672f8e8e8c1d1ba3c006555cedd9d9ce675879d",
+    "tests/test_providers_budget.py": "5c0f9ead40409e7e9ff590a3447c69ebd13ef42743bd8e97ddb83cce89ea3aaf",
+    "hivo/hybrid/prompts.py": "211515e1157a4cfbbf981e4b5d2c46048f718da6e8ab70bb06954a33e17ee9f6",
+    "hivo/hybrid/history_policy.py": "f0342396f784b6fc428f4c2f99deecafffc8007a7911ea045242920f95b6226f",
+    "tests/test_hybrid_history_lifecycle.py": "a66cdcc73790a0ec128dd5d638c7648d2cf221478ebbfbdc11d9cb451f64846d",
+    "tests/test_hybrid_history_allocation.py": "6da6b9932cec01c38ae36598f66560ae1ca755d8d22ec609765ac0af2ab8e6e5"
+  },
+  "environment": {
+    "os": "Windows",
+    "python": "3.12.14",
+    "worker_residency": "fully GPU resident",
+    "worker_context": 4096,
+    "isolation": "local dev-slice diagnostic, not sealed benchmark"
+  },
+  "models": {
+    "orchestrator": "Groq qwen/qwen3.8-27b; actual inference captured",
+    "worker": "Ollama qwen3.5:2b-q4_K_M configured and loaded; inference not reached"
+  },
+  "reproduction_commands": [
+    "python -B -m unittest tests.test_hybrid_history_allocation tests.test_hybrid_history_lifecycle tests.test_hybrid_history tests.test_providers_budget tests.test_hybrid_runner tests.test_providers -v",
+    "python -B scripts/check.py -v",
+    "python -B scripts/update_worklog_index.py --check"
+  ],
+  "evidence_publication": "sanitized derivative JSON only; original digests retained per run",
+  "code_state_reconstruction": "base commit plus all eleven verified frozen source/test files; no additional runtime changes",
+  "safety_boundary": "no model calls during publication; no mutation or verification gates changed",
+  "original_fixture_sha256": {
+    "docs/worklogs/kareem/2026-11-27_breakout-visual-repair-hybrid-ablation/artifacts/breakout_fixture/prompt.txt": "8764c5ea7765bdf7ca3ea117bbdc20d1b6d323ba1fd11471f7b421e9dd98c132",
+    "docs/worklogs/kareem/2026-11-27_breakout-visual-repair-hybrid-ablation/artifacts/breakout_fixture/before/game.js": "b1d372a59ae5683a4a87f892f978fb0c6616687bde723446107a0c808f994974",
+    "docs/worklogs/kareem/2026-11-27_breakout-visual-repair-hybrid-ablation/artifacts/breakout_fixture/before/index.html": "092ad55b813cd5831e0cc01f99a172a4157b84148492d307756e4fb1ef265335",
+    "docs/worklogs/kareem/2026-11-27_breakout-visual-repair-hybrid-ablation/artifacts/breakout_fixture/before/style.css": "39f396dcd71acec2810dd2f2f6479b191a402e480f66ec739d90c433cb29ef1a",
+    "docs/worklogs/kareem/2026-11-27_breakout-visual-repair-hybrid-ablation/artifacts/breakout_fixture/oracle/verify_breakout.js": "f0ee5c2c5c76e16fa369b04e87bc9be45182b985943e223856954087ca996825"
+  },
+  "fixture_canonical_lf_sha256": {
+    "docs/worklogs/kareem/2026-11-27_breakout-visual-repair-hybrid-ablation/artifacts/breakout_fixture/prompt.txt": "1dd5480d985f1fbfae637b6a1e5f145da6fd1e6739459893a8501fb34cd98584",
+    "docs/worklogs/kareem/2026-11-27_breakout-visual-repair-hybrid-ablation/artifacts/breakout_fixture/before/game.js": "5ce0bba95477f44f7c0b3f2a0802353a4f7378296acf2c88d536e42ebb08023d",
+    "docs/worklogs/kareem/2026-11-27_breakout-visual-repair-hybrid-ablation/artifacts/breakout_fixture/before/index.html": "dc4aeb5b813a7496ef19fe83fcd65042e2d455ba72fded2ef8dd57772bd0f4bd",
+    "docs/worklogs/kareem/2026-11-27_breakout-visual-repair-hybrid-ablation/artifacts/breakout_fixture/before/style.css": "8f122d282205a56573bf899c895ac639167af95a9d5b26c707422ffededbf6c7",
+    "docs/worklogs/kareem/2026-11-27_breakout-visual-repair-hybrid-ablation/artifacts/breakout_fixture/oracle/verify_breakout.js": "735d26ce53ba062e6a5355df8e9bed8324332a9c21548f43bb55b1d2e933f9b2"
+  },
+  "sanitized_artifact_sha256": {
+    "artifacts/accounting-control.json": "ec91f13c6906f7d929491cf0b3d900fff65cae8e54fb0b80074c3d54d3b4918d",
+    "artifacts/initial-offline-results.json": "5af132f0ea129a7106a94e1d021d3a75676e7b96afdd3d65940b4d86156b630a",
+    "artifacts/lifecycle-prefix-validation.json": "3a27a3857cbe9896182aabb30d298548cd85683054225295071120b0155987eb",
+    "artifacts/run-005.json": "3444e2039cc4cc1295a1ae8e646e8fc21e43a7eeb8c8f5db331d337fbc4e1a41",
+    "artifacts/run-006.json": "b745eaf6e4ac976540b223e1d9a5d9c41fd9a3de6452dac84be7485dbc303513",
+    "artifacts/run-007.json": "7d9b49fff43e1915e3830d9ccaa82f00e71911a0c48e1cf1880785cb35ef065a",
+    "artifacts/run-008.json": "58e2756f8831d2ab861131d6534b9c2ff9df76feaab16093a445ef8e4c3f01e4",
+    "artifacts/run-009.json": "e223f618c83cd901c3072272405834b758787dd91b66656b758fce0e8340f2ee",
+    "artifacts/run-010.json": "29b8c5d227a643d7d0c3e9acf0605fc5e21c618482757585d136be86431a9a34",
+    "artifacts/run-011.json": "8db62e28e377c7a2ae56306c061c5119e4b3a211138b4665daadb03b3e5f45d9",
+    "artifacts/run-012.json": "3b8eea51647933abf8ac2ce6f70e55f66a2f4d308895efff4cf7f87d9e4fda67",
+    "artifacts/run-013.json": "e6d17dfb8f8373407d934faa8ec105a7bbcc41c652a1db2287eb3d53aa01c82d",
+    "artifacts/run12-request-reconstruction.json": "fc9a59ad3878ed2e903491b5845890fafa2388a8e298273b9389a3b9498c6001",
+    "artifacts/source-manifest.json": "21327a85996e6afa9480b84fe00c2609c10cbe61c06086e2a05d9568eb42b1f1"
+  }
+}

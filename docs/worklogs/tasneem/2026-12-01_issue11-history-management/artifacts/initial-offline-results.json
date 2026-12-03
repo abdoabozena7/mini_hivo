@@ -1,0 +1,99 @@
+{
+  "meta": {
+    "date": "2026-11-27",
+    "author": "tasneem",
+    "type": "change",
+    "base_commit": "6122da6d9f2a781175e866a8d165beea30f90a16",
+    "live_calls": 0
+  },
+  "summary": {
+    "status": "historical offline validation; full gate contains baseline search failure",
+    "new_test_methods": 20,
+    "focused": {
+      "run": 37,
+      "pass": 37,
+      "fail": 0,
+      "skip": 0
+    },
+    "full_gate": {
+      "run": 92,
+      "pass": 89,
+      "fail": 1,
+      "skip": 2,
+      "exit": 1
+    },
+    "remaining_failure": "test_search_code_literal_regex_binary_skip_and_cap"
+  },
+  "cases": [
+    {
+      "name": "baseline full gate",
+      "run": 72,
+      "pass": 69,
+      "fail": 1,
+      "skip": 2,
+      "exit": 1
+    },
+    {
+      "name": "initial red",
+      "run": 16,
+      "failure_records": 10,
+      "error_records": 11,
+      "exit": 1,
+      "note": "includes subtests and a subsequently corrected HTTP-response fixture"
+    },
+    {
+      "name": "exact baseline compactor replay",
+      "run": 11,
+      "failure_records": 10,
+      "error_records": 2,
+      "exit": 1
+    },
+    {
+      "name": "treatment focused",
+      "run": 37,
+      "pass": 37,
+      "exit": 0
+    },
+    {
+      "name": "treatment full sandbox",
+      "run": 92,
+      "pass": 87,
+      "fail": 2,
+      "error": 1,
+      "skip": 2,
+      "exit": 1
+    },
+    {
+      "name": "sandbox environment recheck",
+      "run": 2,
+      "fail": 1,
+      "error": 1,
+      "exit": 1
+    },
+    {
+      "name": "treatment full child-process access",
+      "run": 92,
+      "pass": 89,
+      "fail": 1,
+      "skip": 2,
+      "exit": 1
+    },
+    {
+      "name": "offline initial request sizing",
+      "serialized_chars": 10407,
+      "utf8_bytes": 10407,
+      "message_chars": 4118,
+      "estimated_input_tokens": 3990,
+      "tokens_exact": false,
+      "live": false
+    },
+    {
+      "name": "final full gate after review and docs",
+      "run": 92,
+      "pass": 89,
+      "fail": 1,
+      "skip": 2,
+      "exit": 1
+    }
+  ]
+}

@@ -8,6 +8,9 @@ from pathlib import Path
 import time
 from typing import Any, Callable, Mapping
 
+from hivo.providers.types import RequestBudget
+from .history_policy import SOURCE_TOOLS, observation_tool
+
 from hivo.providers import (
     EndpointConfig,
     ModelClient,
@@ -24,6 +27,7 @@ from hivo.tools import (
     ToolProfile,
     ToolSpec,
     create_tool_binding,
+    err_result,
 )
 from hivo.tools.base import atomic_write_bytes, resolve_workspace_path
 
@@ -70,6 +74,8 @@ class HybridRunConfig:
     max_elapsed_sec: float = 300.0
     auto_checkpoint_worker: bool = True
     dotenv_path: str | None = None
+    orchestrator_request_budget: RequestBudget | None = None
+    worker_request_budget: RequestBudget | None = None
 
 
 @dataclass(frozen=True)
@@ -114,64 +120,24 @@ class HybridRunResult:
     trace: tuple[dict[str, Any], ...] = ()
 
 
-def _compact_history(
-    messages: list[dict[str, Any]],
-    *,
-    max_chars: int,
-    keep_recent: int = 4,
-) -> list[dict[str, Any]]:
-    """Trim bulky tool observations to enforce a hard character ceiling across turns.
+def _history_floor_metrics(error, client, options):
+    """Report numeric floor sizes without logging credentials or payloads."""
+    messages = getattr(error, "projected_messages", None)
+    if messages is None:
+        return {}
+    size = client.measure_request(messages, **options)
+    budget = options.get("request_budget")
+    return {"floor_body_chars":size.serialized_chars, "floor_utf8_bytes":size.utf8_bytes,
+            "floor_estimated_input_tokens":size.estimated_input_tokens, "tokens_exact":False,
+            "max_body_chars":getattr(budget,"max_serialized_chars",None),
+            "max_estimated_input_tokens":getattr(budget,"max_estimated_input_tokens",None)}
 
-    Pass 1 compacts older ``tool`` messages outside ``keep_recent``.
-    Pass 2 (only if still over ``max_chars``) caps remaining bulky ``tool`` messages
-    proportionally so single-request ITPM limits (e.g., Groq 7K ITPM) are never breached.
-    """
-    if max_chars <= 0 or len(messages) <= 2:
-        return messages
-    total = sum(len(str(m.get("content") or "")) for m in messages)
-    if total <= max_chars:
-        return messages
 
-    compacted = [dict(m) for m in messages]
-    protected_tail_start = max(2, len(compacted) - keep_recent)
-    for idx in range(2, protected_tail_start):
-        if total <= max_chars:
-            break
-        msg = compacted[idx]
-        if msg.get("role") != "tool":
-            continue
-        content = str(msg.get("content") or "")
-        if len(content) <= 220:
-            continue
-        tool_name = str(msg.get("name") or "tool")
-        short = content[:160] + f"\n... [older {tool_name} output compacted from {len(content)} chars] ..."
-        total -= len(content) - len(short)
-        msg["content"] = short
-
-    if total > max_chars:
-        # Pass 2: trim remaining large tool outputs (oldest first) until strictly under max_chars.
-        tool_indices = [i for i in range(2, len(compacted)) if compacted[i].get("role") == "tool"]
-        for idx in tool_indices:
-            if total <= max_chars:
-                break
-            msg = compacted[idx]
-            content = str(msg.get("content") or "")
-            is_tail = idx >= len(compacted) - 2
-            cap = 1800 if is_tail else 500
-            if len(content) <= cap:
-                continue
-            tool_name = str(msg.get("name") or "tool")
-            head = cap // 2
-            tail = max(120, cap - head - 80)
-            short = (
-                content[:head]
-                + f"\n... [{tool_name} compacted from {len(content)} chars] ...\n"
-                + content[-tail:]
-            )
-            total -= len(content) - len(short)
-            msg["content"] = short
-
-    return compacted
+def _compact_history(messages, *, max_chars, keep_recent=4, protocol="native", fits=None, wire_format="openai_compat", tool_effects=None):
+    """Return a validated projection; never split or truncate tool exchanges."""
+    from .history import compact_history
+    return compact_history(messages, max_chars=max_chars, keep_recent=keep_recent,
+                           protocol=protocol, fits=fits, wire_format=wire_format, tool_effects=tool_effects)
 
 
 def _compute_snapshot_diff(
@@ -294,6 +260,7 @@ class HybridAgentRunner:
         )
         trace: list[dict[str, Any]] = []
         plan = PlanState()
+        context_recovery = {"required": False}
         worker_reports: list[WorkerRunReport] = []
         worker_usage_total = TokenUsage()
         orch_usage_total = TokenUsage()
@@ -366,6 +333,20 @@ class HybridAgentRunner:
                 if extra_spec.name not in existing_names:
                     specs.append(extra_spec)
                     existing_names.add(extra_spec.name)
+        def guarded_inspection(handler):
+            def execute(args, context):
+                if context_recovery["required"] and not any(
+                    step.get("status") == "in_progress" for step in plan.steps
+                ):
+                    return err_result(
+                        "Context was compacted without an active task scope; further inspection requires a plan.",
+                        error_code="CONTEXT_PLAN_REQUIRED",
+                        hint="Use update_plan to declare your own small steps and one in_progress step. "
+                             "The complete original requirements remain in the root task. No mutation is forced.")
+                return handler(args, context)
+            return execute
+        specs = [replace(spec, handler=guarded_inspection(spec.handler))
+                 if spec.name in {"read_file", "search_code", "code_intel"} else spec for spec in specs]
         orch_binding = replace(orch_binding, specs=tuple(specs))
         orch_binding_holder["binding"] = orch_binding
         rendered_orch = orch_binding.render_tools()
@@ -401,15 +382,42 @@ class HybridAgentRunner:
                 break
 
             orch_turns = turn
-            call_messages = _compact_history(
-                messages,
-                max_chars=self.config.max_history_chars,
-                keep_recent=4,
-            )
+            request_options = {"tools": rendered_orch["tools"] or None}
+            budget = self.config.orchestrator_request_budget
+            if budget is not None:
+                request_options["request_budget"] = budget
+            try:
+                call_messages = _compact_history(
+                    messages, max_chars=self.config.max_history_chars,
+                    protocol=orch_binding.adapter.protocol,
+                    wire_format=self.config.orchestrator.provider_type,
+                    tool_effects={spec.name:spec.effect for spec in orch_binding.specs},
+                    fits=(lambda ms: self.orchestrator_client.measure_request(ms, **request_options).fits(budget))
+                    if budget is not None else None)
+            except ValueError as exc:
+                status, error_msg = "history_error", str(exc)
+                self._emit(trace, "orchestrator_history_error", turn=turn, error=error_msg,
+                           **_history_floor_metrics(exc,self.orchestrator_client,request_options))
+                break
+            read_messages = [(observation_tool(m),m.get("content", "")) for m in messages[2:]
+                             if observation_tool(m) in SOURCE_TOOLS]
+            projected_sources = [(observation_tool(m),m.get("content", "")) for m in call_messages[2:]
+                                 if observation_tool(m) in SOURCE_TOOLS]
+            projection_changed = read_messages != projected_sources
+            if read_messages and projection_changed and not context_recovery["required"]:
+                context_recovery["required"] = True
+                self._emit(trace, "context_recovery_required", turn=turn,
+                           reason="source history compacted; require active model-authored plan for further inspection")
+            request_size = self.orchestrator_client.measure_request(call_messages, **request_options)
+            self._emit(trace, "orchestrator_request_size", turn=turn,
+                       serialized_chars=request_size.serialized_chars, utf8_bytes=request_size.utf8_bytes,
+                       estimated_input_tokens=request_size.estimated_input_tokens, tokens_exact=False)
+            self._emit(trace, "orchestrator_history_projection", turn=turn,
+                       original_messages=len(messages), retained_messages=len(call_messages))
             try:
                 resp = self.orchestrator_client.chat(
                     call_messages,
-                    tools=rendered_orch["tools"] or None,
+                    **request_options,
                     deadline_monotonic=deadline,
                 )
             except ProviderError as exc:
@@ -577,17 +585,34 @@ class HybridAgentRunner:
                 if worker_binding.adapter.protocol == "grammar_json"
                 else None
             )
-            worker_call_messages = _compact_history(
-                messages,
-                max_chars=self.config.worker_max_history_chars,
-                keep_recent=4,
-            )
+            request_options = {"tools": use_tools, "response_format": use_schema, "think": False}
+            budget = self.config.worker_request_budget
+            if budget is not None:
+                request_options["request_budget"] = budget
+            try:
+                worker_call_messages = _compact_history(
+                    messages, max_chars=self.config.worker_max_history_chars,
+                    protocol=worker_binding.adapter.protocol,
+                    wire_format=self.config.worker.provider_type,
+                    tool_effects={spec.name:spec.effect for spec in worker_binding.specs},
+                    fits=(lambda ms: self.worker_client.measure_request(ms, **request_options).fits(budget))
+                    if budget is not None else None)
+            except ValueError as exc:
+                worker_status, worker_error = "history_error", str(exc)
+                self._emit(trace, "worker_history_error", turn=turn, error=worker_error,
+                           dispatch_index=dispatch_index,
+                           **_history_floor_metrics(exc,self.worker_client,request_options))
+                break
+            request_size = self.worker_client.measure_request(worker_call_messages, **request_options)
+            self._emit(trace, "worker_request_size", turn=turn, dispatch_index=dispatch_index,
+                       serialized_chars=request_size.serialized_chars, utf8_bytes=request_size.utf8_bytes,
+                       estimated_input_tokens=request_size.estimated_input_tokens, tokens_exact=False)
+            self._emit(trace, "worker_history_projection", turn=turn, dispatch_index=dispatch_index,
+                       original_messages=len(messages), retained_messages=len(worker_call_messages))
             try:
                 resp = self.worker_client.chat(
                     worker_call_messages,
-                    tools=use_tools,
-                    response_format=use_schema,
-                    think=False,  # Explicit quick win: never burn 2B tokens on hidden thinking.
+                    **request_options,
                     deadline_monotonic=deadline,
                 )
             except ProviderError as exc:

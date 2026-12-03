@@ -70,3 +70,7 @@ All provider normalization, backoff parsing, `.env` isolation, history compactio
 ```powershell
 python -m unittest tests.test_providers tests.test_hybrid_runner -v
 ```
+
+
+### Issue #11 — Frozen Run 13 implementation
+The historical Run 13 branch uses `hivo/hybrid/history.py` and `history_policy.py` for full serialized-message accounting, complete protocol grouping, semantic outcome retention, requested-prefix source views and provider-predicate refill. Optional per-role `RequestBudget` guards measure the final body including schemas; byte/character measurements are exact and tokens approximate. After lossy projection, the runner requires a model-authored active plan before further inspection. Worker fencing, failure rollback and verification authority are unchanged. [Experiment record](worklogs/tasneem/2026-12-01_issue11-history-management/REPORT.md): nine local live attempts preserved, no Worker dispatch, independent oracle0/10; Runs12–13 had no history overflow/HTTP413 but stopped at local quota safeguards. The code and test snapshot is identified by original and canonical-LF hashes; useful context continuity and generalization remain unverified.

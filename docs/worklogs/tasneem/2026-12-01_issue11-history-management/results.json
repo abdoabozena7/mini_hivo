@@ -1,0 +1,351 @@
+{
+  "meta": {
+    "date": "2026-12-01",
+    "publication_validation_date": "2026-12-03",
+    "author": "tasneem",
+    "type": "experiment",
+    "benchmark": "Neon Breakout frozen dev fixture",
+    "sample": "one task; nine sequential diagnostic attempts, Runs 5\u201313; not randomized trials",
+    "source_cutoff": "frozen Run13 source",
+    "models": {
+      "orchestrator": "Groq qwen/qwen3.8-27b",
+      "worker": "Ollama qwen3.5:2b-q4_K_M"
+    }
+  },
+  "summary": {
+    "attempts": 9,
+    "full_task_resolved": 0,
+    "worker_dispatches": 0,
+    "history_error_attempts": [
+      5,
+      6,
+      9,
+      10,
+      11
+    ],
+    "quota_guard_attempts": [
+      7,
+      8,
+      12,
+      13
+    ],
+    "run13": {
+      "run": 13,
+      "status": "provider_error",
+      "error": "Campaign quota safeguard: 40000 reported-plus-reserved cloud tokens",
+      "elapsed_sec": 196.156,
+      "completed_orchestrator_responses": 8,
+      "attempted_orchestrator_turns": 9,
+      "plan_steps": 7,
+      "worker_dispatches": 0,
+      "worker_inference_requests": 0,
+      "modified_files": [],
+      "oracle_before": 0,
+      "oracle_after": 0,
+      "oracle_total": 10,
+      "http_status_counts": {
+        "200": 8,
+        "429": 6
+      },
+      "reported_usage": {
+        "prompt_tokens": 31679,
+        "completion_tokens": 888,
+        "total_tokens": 32567,
+        "reasoning_tokens": 161,
+        "cached_tokens": 2048
+      },
+      "quota_guard_initial_reported_tokens": 0,
+      "history_error_observed": false
+    },
+    "fresh_offline_validation": {
+      "selected": {
+        "run": 85,
+        "passed": 85,
+        "failures": 0,
+        "errors": 0,
+        "skipped": 0,
+        "exit": 0
+      },
+      "full": {
+        "run": 140,
+        "passed": 137,
+        "failures": 1,
+        "errors": 0,
+        "skipped": 2,
+        "exit": 1
+      },
+      "remaining_failure": "tests.test_tools_fs_read.TestToolsFsRead.test_search_code_literal_regex_binary_skip_and_cap",
+      "cohorts_overlap": true,
+      "worklogs": {
+        "run": 11,
+        "passed": 11,
+        "exit": 0,
+        "index_current": true
+      },
+      "accounting_control": {
+        "classification": "controlled offline reproduction; real baseline/treatment projectors; no model or network",
+        "cap": 1500,
+        "baseline_message_chars": 20809,
+        "treatment_message_chars": 447,
+        "baseline_over_budget": true,
+        "treatment_within_budget": true,
+        "root_preserved": true,
+        "complete_old_exchange_evicted": true
+      }
+    },
+    "live_generalization_proven": false,
+    "leaderboard_eligible": false
+  },
+  "cases": [
+    {
+      "run": 5,
+      "status": "history_error",
+      "error": "History budget exceeded: protected root, plan and latest exchange cannot fit",
+      "elapsed_sec": 2.344,
+      "completed_orchestrator_responses": 2,
+      "attempted_orchestrator_turns": 3,
+      "plan_steps": 0,
+      "worker_dispatches": 0,
+      "worker_inference_requests": 0,
+      "modified_files": [],
+      "oracle_before": 0,
+      "oracle_after": 0,
+      "oracle_total": 10,
+      "http_status_counts": {
+        "200": 2
+      },
+      "reported_usage": {
+        "prompt_tokens": 6155,
+        "completion_tokens": 183,
+        "total_tokens": 6338,
+        "reasoning_tokens": 35,
+        "cached_tokens": null
+      },
+      "quota_guard_initial_reported_tokens": null,
+      "history_error_observed": true
+    },
+    {
+      "run": 6,
+      "status": "history_error",
+      "error": "History budget exceeded: protected root, plan and latest exchange cannot fit",
+      "elapsed_sec": 1.937,
+      "completed_orchestrator_responses": 2,
+      "attempted_orchestrator_turns": 3,
+      "plan_steps": 0,
+      "worker_dispatches": 0,
+      "worker_inference_requests": 0,
+      "modified_files": [],
+      "oracle_before": 0,
+      "oracle_after": 0,
+      "oracle_total": 10,
+      "http_status_counts": {
+        "200": 2
+      },
+      "reported_usage": {
+        "prompt_tokens": 6155,
+        "completion_tokens": 183,
+        "total_tokens": 6338,
+        "reasoning_tokens": 35,
+        "cached_tokens": 3072
+      },
+      "quota_guard_initial_reported_tokens": 0,
+      "history_error_observed": true
+    },
+    {
+      "run": 7,
+      "status": "provider_error",
+      "error": "Campaign quota safeguard: 40000 reported-plus-reserved cloud tokens",
+      "elapsed_sec": 137.766,
+      "completed_orchestrator_responses": 6,
+      "attempted_orchestrator_turns": 7,
+      "plan_steps": 0,
+      "worker_dispatches": 0,
+      "worker_inference_requests": 0,
+      "modified_files": [],
+      "oracle_before": 0,
+      "oracle_after": 0,
+      "oracle_total": 10,
+      "http_status_counts": {
+        "200": 6,
+        "429": 4
+      },
+      "reported_usage": {
+        "prompt_tokens": 24953,
+        "completion_tokens": 742,
+        "total_tokens": 25695,
+        "reasoning_tokens": 164,
+        "cached_tokens": 2048
+      },
+      "quota_guard_initial_reported_tokens": 6338,
+      "history_error_observed": false
+    },
+    {
+      "run": 8,
+      "status": "provider_error",
+      "error": "Campaign quota safeguard: 40000 reported-plus-reserved cloud tokens",
+      "elapsed_sec": 197.812,
+      "completed_orchestrator_responses": 8,
+      "attempted_orchestrator_turns": 9,
+      "plan_steps": 0,
+      "worker_dispatches": 0,
+      "worker_inference_requests": 0,
+      "modified_files": [],
+      "oracle_before": 0,
+      "oracle_after": 0,
+      "oracle_total": 10,
+      "http_status_counts": {
+        "200": 8,
+        "429": 6
+      },
+      "reported_usage": {
+        "prompt_tokens": 32891,
+        "completion_tokens": 1429,
+        "total_tokens": 34320,
+        "reasoning_tokens": 426,
+        "cached_tokens": 3072
+      },
+      "quota_guard_initial_reported_tokens": 0,
+      "history_error_observed": false
+    },
+    {
+      "run": 9,
+      "status": "history_error",
+      "error": "History budget exceeded: protected root, plan and latest exchange cannot fit",
+      "elapsed_sec": 6.062,
+      "completed_orchestrator_responses": 3,
+      "attempted_orchestrator_turns": 4,
+      "plan_steps": 0,
+      "worker_dispatches": 0,
+      "worker_inference_requests": 0,
+      "modified_files": [],
+      "oracle_before": 0,
+      "oracle_after": 0,
+      "oracle_total": 10,
+      "http_status_counts": {
+        "200": 3,
+        "429": 1
+      },
+      "reported_usage": {
+        "prompt_tokens": 10364,
+        "completion_tokens": 420,
+        "total_tokens": 10784,
+        "reasoning_tokens": 62,
+        "cached_tokens": 4096
+      },
+      "quota_guard_initial_reported_tokens": 0,
+      "history_error_observed": true
+    },
+    {
+      "run": 10,
+      "status": "history_error",
+      "error": "History budget exceeded: protected root, plan and latest exchange cannot fit",
+      "elapsed_sec": 39.938,
+      "completed_orchestrator_responses": 4,
+      "attempted_orchestrator_turns": 5,
+      "plan_steps": 7,
+      "worker_dispatches": 0,
+      "worker_inference_requests": 0,
+      "modified_files": [],
+      "oracle_before": 0,
+      "oracle_after": 0,
+      "oracle_total": 10,
+      "http_status_counts": {
+        "200": 4,
+        "429": 2
+      },
+      "reported_usage": {
+        "prompt_tokens": 14339,
+        "completion_tokens": 668,
+        "total_tokens": 15007,
+        "reasoning_tokens": 73,
+        "cached_tokens": 5120
+      },
+      "quota_guard_initial_reported_tokens": 10784,
+      "history_error_observed": true
+    },
+    {
+      "run": 11,
+      "status": "history_error",
+      "error": "History budget exceeded: protected root, plan and latest exchange cannot fit",
+      "elapsed_sec": 168.062,
+      "completed_orchestrator_responses": 7,
+      "attempted_orchestrator_turns": 8,
+      "plan_steps": 7,
+      "worker_dispatches": 0,
+      "worker_inference_requests": 0,
+      "modified_files": [],
+      "oracle_before": 0,
+      "oracle_after": 0,
+      "oracle_total": 10,
+      "http_status_counts": {
+        "200": 7,
+        "429": 5
+      },
+      "reported_usage": {
+        "prompt_tokens": 26298,
+        "completion_tokens": 961,
+        "total_tokens": 27259,
+        "reasoning_tokens": 185,
+        "cached_tokens": null
+      },
+      "quota_guard_initial_reported_tokens": 0,
+      "history_error_observed": true
+    },
+    {
+      "run": 12,
+      "status": "provider_error",
+      "error": "Campaign quota safeguard: 40000 reported-plus-reserved cloud tokens",
+      "elapsed_sec": 222.781,
+      "completed_orchestrator_responses": 9,
+      "attempted_orchestrator_turns": 10,
+      "plan_steps": 7,
+      "worker_dispatches": 0,
+      "worker_inference_requests": 0,
+      "modified_files": [],
+      "oracle_before": 0,
+      "oracle_after": 0,
+      "oracle_total": 10,
+      "http_status_counts": {
+        "200": 9,
+        "429": 7
+      },
+      "reported_usage": {
+        "prompt_tokens": 34845,
+        "completion_tokens": 1085,
+        "total_tokens": 35930,
+        "reasoning_tokens": 220,
+        "cached_tokens": 2048
+      },
+      "quota_guard_initial_reported_tokens": 0,
+      "history_error_observed": false
+    },
+    {
+      "run": 13,
+      "status": "provider_error",
+      "error": "Campaign quota safeguard: 40000 reported-plus-reserved cloud tokens",
+      "elapsed_sec": 196.156,
+      "completed_orchestrator_responses": 8,
+      "attempted_orchestrator_turns": 9,
+      "plan_steps": 7,
+      "worker_dispatches": 0,
+      "worker_inference_requests": 0,
+      "modified_files": [],
+      "oracle_before": 0,
+      "oracle_after": 0,
+      "oracle_total": 10,
+      "http_status_counts": {
+        "200": 8,
+        "429": 6
+      },
+      "reported_usage": {
+        "prompt_tokens": 31679,
+        "completion_tokens": 888,
+        "total_tokens": 32567,
+        "reasoning_tokens": 161,
+        "cached_tokens": 2048
+      },
+      "quota_guard_initial_reported_tokens": 0,
+      "history_error_observed": false
+    }
+  ]
+}

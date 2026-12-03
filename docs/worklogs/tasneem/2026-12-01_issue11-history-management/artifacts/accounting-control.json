@@ -1,0 +1,10 @@
+{
+  "classification": "controlled offline reproduction; real baseline/treatment projectors; no model or network",
+  "cap": 1500,
+  "baseline_message_chars": 20809,
+  "treatment_message_chars": 447,
+  "baseline_over_budget": true,
+  "treatment_within_budget": true,
+  "root_preserved": true,
+  "complete_old_exchange_evicted": true
+}

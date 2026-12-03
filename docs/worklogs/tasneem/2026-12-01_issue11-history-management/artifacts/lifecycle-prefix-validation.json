@@ -1,0 +1,129 @@
+{
+  "class": "offline captured-prefix + synthetic future-receipt integration; zero model calls",
+  "budgets": {
+    "history_chars": 14000,
+    "body_chars": 18000,
+    "estimated_tokens": 6000
+  },
+  "stages": [
+    {
+      "stage": "captured_run11_prefix_2",
+      "pass": true,
+      "original_messages": 2,
+      "retained_messages": 2,
+      "body_chars": 10726,
+      "estimated_input_tokens": 4112,
+      "ledger": false
+    },
+    {
+      "stage": "captured_run11_prefix_5",
+      "pass": true,
+      "original_messages": 5,
+      "retained_messages": 5,
+      "body_chars": 13132,
+      "estimated_input_tokens": 5034,
+      "ledger": false
+    },
+    {
+      "stage": "captured_run11_prefix_9",
+      "pass": true,
+      "original_messages": 9,
+      "retained_messages": 6,
+      "body_chars": 15642,
+      "estimated_input_tokens": 5997,
+      "ledger": false
+    },
+    {
+      "stage": "captured_run11_prefix_13",
+      "pass": true,
+      "original_messages": 13,
+      "retained_messages": 7,
+      "body_chars": 14053,
+      "estimated_input_tokens": 5388,
+      "ledger": false
+    },
+    {
+      "stage": "captured_run11_prefix_15",
+      "pass": true,
+      "original_messages": 15,
+      "retained_messages": 8,
+      "body_chars": 15633,
+      "estimated_input_tokens": 5994,
+      "ledger": false
+    },
+    {
+      "stage": "captured_run11_prefix_17",
+      "pass": true,
+      "original_messages": 17,
+      "retained_messages": 6,
+      "body_chars": 14541,
+      "estimated_input_tokens": 5575,
+      "ledger": false
+    },
+    {
+      "stage": "captured_run11_prefix_20",
+      "pass": true,
+      "original_messages": 20,
+      "retained_messages": 6,
+      "body_chars": 15613,
+      "estimated_input_tokens": 5985,
+      "ledger": true
+    },
+    {
+      "stage": "captured_run11_prefix_23",
+      "pass": true,
+      "original_messages": 23,
+      "retained_messages": 6,
+      "body_chars": 15641,
+      "estimated_input_tokens": 5996,
+      "ledger": true
+    },
+    {
+      "stage": "worker_done",
+      "pass": true,
+      "original_messages": 25,
+      "retained_messages": 7,
+      "body_chars": 14536,
+      "estimated_input_tokens": 5573,
+      "ledger": false
+    },
+    {
+      "stage": "verification_fail",
+      "pass": true,
+      "original_messages": 27,
+      "retained_messages": 9,
+      "body_chars": 15643,
+      "estimated_input_tokens": 5997,
+      "ledger": false
+    },
+    {
+      "stage": "other_profile_pass",
+      "pass": true,
+      "original_messages": 29,
+      "retained_messages": 10,
+      "body_chars": 15638,
+      "estimated_input_tokens": 5995,
+      "ledger": false
+    },
+    {
+      "stage": "repair_done",
+      "pass": true,
+      "original_messages": 31,
+      "retained_messages": 6,
+      "body_chars": 15426,
+      "estimated_input_tokens": 5914,
+      "ledger": true
+    },
+    {
+      "stage": "fresh_verification_pass",
+      "pass": true,
+      "original_messages": 33,
+      "retained_messages": 11,
+      "body_chars": 15500,
+      "estimated_input_tokens": 5942,
+      "ledger": false
+    }
+  ],
+  "passed": 13,
+  "total": 13
+}

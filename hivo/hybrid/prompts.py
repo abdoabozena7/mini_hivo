@@ -30,6 +30,9 @@ def build_orchestrator_system_prompt(*, include_run_command: bool = True) -> str
         "  5. Immediately inspect `unified_diff` in the `dispatch_worker` response. If the worker edited the wrong "
         "selector/lines or missed a detail, dispatch a 1-edit fix right away before moving to the next step.\n"
         f"{verify_line}"
+        "- History-budget previews are intentionally partial. Use declaration indexes and prior-read inventory "
+        "to locate one actionable step, rather than paging through every file or rereading it from the beginning. "
+        "Inventory is not source content, fresh anchors, or verification; obtain the precise missing range when needed.\n"
         "- If a worker fails or rolls back, inspect the error, narrow the task to a single smaller edit, and retry cleanly.\n"
         "- When all plan steps are verified complete, respond with a concise factual summary (no further tool calls)."
     )

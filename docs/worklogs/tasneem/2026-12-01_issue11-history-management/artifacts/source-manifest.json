@@ -1,0 +1,61 @@
+{
+  "cutoff": "frozen source at Live Run 13 start",
+  "base_commit": "6122da6d9f2a781175e866a8d165beea30f90a16",
+  "files": {
+    "hivo/hybrid/history.py": {
+      "run13_original_sha256": "cc441a34395f97a6edbf2f4675455037e61baf3413d9f13bcae5466d8c550730",
+      "canonical_lf_sha256": "e9c7cd387ee771fb9be78ad783eea00d2f4f1805d7336ec9192a98da489b5e00",
+      "normalization": "CRLF to LF only, per repository text attributes"
+    },
+    "hivo/hybrid/runner.py": {
+      "run13_original_sha256": "2d93a47957e23c97fd05cfaa4eef16122dc969ae43b866b2c317eba30ed22d2f",
+      "canonical_lf_sha256": "5add114c9b4dd178824b6386240c7984920a70adaff6a1967dd77d6357ea2bbc",
+      "normalization": "CRLF to LF only, per repository text attributes"
+    },
+    "hivo/providers/clients.py": {
+      "run13_original_sha256": "b9f4e5c6d567d6d9aaf16ecc039a8be87f644a710791ea5cff6a08924fae0057",
+      "canonical_lf_sha256": "d2ff2d457ef1758eaa12df0a3e01fcac916a40a2ba4618aff0cef3bc58fcd777",
+      "normalization": "CRLF to LF only, per repository text attributes"
+    },
+    "hivo/providers/types.py": {
+      "run13_original_sha256": "8816b95cfa4be2a11e96c2474dedb85d769d11be31f819f6f34ab2a3bc1b3270",
+      "canonical_lf_sha256": "f654857c1fa5d1b8f7a530efc3382e08e932e6c129dde6f509ff40ecf0cd01b0",
+      "normalization": "CRLF to LF only, per repository text attributes"
+    },
+    "tests/test_hybrid_history.py": {
+      "run13_original_sha256": "736a04242182bf54730cf725a112ca659074e469c8c8383772159f5078d04f57",
+      "canonical_lf_sha256": "50d36fdebb9f8ed37fff0ab4c3bab0e9a36df5386597fccab8dac3bad277a5f1",
+      "normalization": "CRLF to LF only, per repository text attributes"
+    },
+    "tests/test_hybrid_runner.py": {
+      "run13_original_sha256": "8b23562f05755793c0a41ffc1672f8e8e8c1d1ba3c006555cedd9d9ce675879d",
+      "canonical_lf_sha256": "326257cd43e1191dd0d0f5a3c4a5afd0f7929842ebdc530c6ce59581df302b7b",
+      "normalization": "CRLF to LF only, per repository text attributes"
+    },
+    "tests/test_providers_budget.py": {
+      "run13_original_sha256": "5c0f9ead40409e7e9ff590a3447c69ebd13ef42743bd8e97ddb83cce89ea3aaf",
+      "canonical_lf_sha256": "557314ea1a75b39727ee275168bd4cb8f239d50ae37d4245f8c3befa5c862fa4",
+      "normalization": "CRLF to LF only, per repository text attributes"
+    },
+    "hivo/hybrid/prompts.py": {
+      "run13_original_sha256": "211515e1157a4cfbbf981e4b5d2c46048f718da6e8ab70bb06954a33e17ee9f6",
+      "canonical_lf_sha256": "804433ba59621e0421abefdcdbd686b9173c520c0f7db5ec3589b6d5001f324e",
+      "normalization": "CRLF to LF only, per repository text attributes"
+    },
+    "hivo/hybrid/history_policy.py": {
+      "run13_original_sha256": "f0342396f784b6fc428f4c2f99deecafffc8007a7911ea045242920f95b6226f",
+      "canonical_lf_sha256": "24c3ab701923269eab6d251cbd6cb594b998d7426c4f89af9e8d30c25900bb0c",
+      "normalization": "CRLF to LF only, per repository text attributes"
+    },
+    "tests/test_hybrid_history_lifecycle.py": {
+      "run13_original_sha256": "a66cdcc73790a0ec128dd5d638c7648d2cf221478ebbfbdc11d9cb451f64846d",
+      "canonical_lf_sha256": "31d15e57c31a8b316d16d14aea24bc98ca764715a2a675d617345525575fe643",
+      "normalization": "CRLF to LF only, per repository text attributes"
+    },
+    "tests/test_hybrid_history_allocation.py": {
+      "run13_original_sha256": "6da6b9932cec01c38ae36598f66560ae1ca755d8d22ec609765ac0af2ab8e6e5",
+      "canonical_lf_sha256": "d8eb56d7c43cf3b4c456250b364c9fac79f7394e5f124944f30929ed1468febf",
+      "normalization": "CRLF to LF only, per repository text attributes"
+    }
+  }
+}
