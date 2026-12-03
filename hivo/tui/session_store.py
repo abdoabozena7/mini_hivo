@@ -6,9 +6,16 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import sqlite3
+from typing import BinaryIO
 from uuid import uuid4
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
 
 from .config import DEFAULT_MODEL, state_path
 from .safety import redact_secrets
@@ -92,14 +99,17 @@ class TurnRecord:
 
 
 class SqliteSessionStore:
-    def __init__(self, state_dir: Path) -> None:
+    def __init__(self, state_dir: Path, *, reconcile_running: bool = True) -> None:
         self.state_dir = Path(state_dir).absolute()
         self.path = state_path(self.state_dir, DATABASE_NAME)
+        self._turn_locks: dict[str, BinaryIO] = {}
         for suffix in ("", "-wal", "-shm", "-journal"):
             path = state_path(self.state_dir, DATABASE_NAME + suffix)
             if path.exists() and (not path.is_file() or path.stat().st_nlink != 1):
                 raise ValueError("TUI database files must be private, regular files in the state directory.")
         self.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self._locks_dir = state_path(self.state_dir, "locks")
+        self._locks_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         self._db = sqlite3.connect(self.path)
         self._db.row_factory = sqlite3.Row
         try:
@@ -108,14 +118,90 @@ class SqliteSessionStore:
             self._db.execute("PRAGMA synchronous=FULL")
             self._db.execute("PRAGMA foreign_keys=ON")
             self._db.executescript(_SCHEMA)
-            with self._db:
-                self._db.execute(
-                    "UPDATE turns SET status = 'interrupted', summary = ?, finished_at = ? WHERE status = 'running'",
-                    (_INTERRUPTED_SUMMARY, _timestamp()),
-                )
+            if reconcile_running:
+                self._reconcile_orphaned_turns()
         except BaseException:
-            self._db.close()
+            self.close()
             raise
+
+    def _acquire_turn_lock(self, turn_id: str) -> None:
+        lock_file = (self._locks_dir / f"{turn_id}.lock").open("a+b")
+        try:
+            lock_file.seek(0)
+            if lock_file.tell() == 0:
+                lock_file.write(b"1")
+                lock_file.flush()
+            lock_file.seek(0)
+            if os.name == "nt":
+                msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BaseException:
+            lock_file.close()
+            raise
+        self._turn_locks[turn_id] = lock_file
+
+    def _release_turn_lock(self, turn_id: str) -> None:
+        lock_file = self._turn_locks.pop(turn_id, None)
+        if lock_file is None:
+            return
+        try:
+            lock_file.seek(0)
+            if os.name == "nt":
+                msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        finally:
+            lock_file.close()
+        try:
+            (self._locks_dir / f"{turn_id}.lock").unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    def _is_turn_locked_live(self, turn_id: str) -> bool:
+        if turn_id in self._turn_locks:
+            return True
+        lock_path = self._locks_dir / f"{turn_id}.lock"
+        if not lock_path.is_file():
+            return False
+        try:
+            probe = lock_path.open("r+b")
+        except OSError:
+            return True
+        try:
+            probe.seek(0)
+            if os.name == "nt":
+                msvcrt.locking(probe.fileno(), msvcrt.LK_NBLCK, 1)
+                msvcrt.locking(probe.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(probe.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(probe.fileno(), fcntl.LOCK_UN)
+            return False
+        except OSError:
+            return True
+        finally:
+            probe.close()
+
+    def _reconcile_orphaned_turns(self) -> None:
+        running = [
+            row[0] for row in self._db.execute("SELECT turn_id FROM turns WHERE status = 'running'").fetchall()
+        ]
+        orphaned = [turn_id for turn_id in running if not self._is_turn_locked_live(turn_id)]
+        if not orphaned:
+            return
+        now = _timestamp()
+        with self._db:
+            self._db.executemany(
+                "UPDATE turns SET status = 'interrupted', summary = ?, finished_at = ? WHERE turn_id = ? AND status = 'running'",
+                [(_INTERRUPTED_SUMMARY, now, turn_id) for turn_id in orphaned],
+            )
+        for turn_id in orphaned:
+            try:
+                (self._locks_dir / f"{turn_id}.lock").unlink(missing_ok=True)
+            except OSError:
+                pass
 
     def __enter__(self) -> SqliteSessionStore:
         return self
@@ -124,6 +210,8 @@ class SqliteSessionStore:
         self.close()
 
     def close(self) -> None:
+        for turn_id in tuple(self._turn_locks):
+            self._release_turn_lock(turn_id)
         self._db.close()
 
     def create_session(
@@ -201,6 +289,7 @@ class SqliteSessionStore:
                  redact_secrets(model or session.model), str(log), now),
             )
             self._db.execute("UPDATE sessions SET updated_at = ? WHERE session_id = ?", (now, session_id))
+        self._acquire_turn_lock(turn_id)
         return self.get_turn(turn_id)
 
     def get_turn(self, turn_id: str) -> TurnRecord:
@@ -237,6 +326,7 @@ class SqliteSessionStore:
                 "UPDATE sessions SET updated_at = ? WHERE session_id = (SELECT session_id FROM turns WHERE turn_id = ?)",
                 (now, turn_id),
             )
+        self._release_turn_lock(turn_id)
         return self.get_turn(turn_id)
 
     def history(self, session_id: str, *, limit: int = 20) -> list[TurnRecord]:

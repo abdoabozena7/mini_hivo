@@ -541,6 +541,41 @@ class ControllerAndCliTests(TuiFixture):
             self.assertEqual(store.history(session.session_id)[0].status, "failed")
         route.assert_not_called()
 
+    def test_concurrent_sessions_list_and_second_store_never_interrupt_live_running_turn(self):
+        with SqliteSessionStore(self.state) as active_store:
+            session = active_store.create_session(self.workspace, name="Live Session")
+            turn = active_store.start_turn(session.session_id, "Long swarm task")
+            code, out, err = self.run_cli("--sessions", "--json-report", "-")
+            self.assertEqual(code, 0, err)
+            self.assertEqual(len(json.loads(out)["sessions"]), 1)
+            with SqliteSessionStore(self.state) as second_store:
+                self.assertEqual(second_store.get_turn(turn.turn_id).status, "running")
+            finished = active_store.finish_turn(turn.turn_id, status="completed", summary="Done")
+            self.assertEqual(finished.status, "completed")
+
+    def test_swarm_route_skips_unreadable_unrelated_files_and_heavy_dirs(self):
+        unreadable = self.workspace / "README.md"
+        unreadable.write_bytes(b"locked\n")
+        nm = self.workspace / "node_modules"
+        nm.mkdir()
+        (nm / "pkg.js").write_bytes(b"module.exports = {};\n")
+        orig_read = Path.read_bytes
+
+        def selective_read(path):
+            if path == unreadable:
+                raise PermissionError("locked")
+            self.assertNotEqual(path.parent.name, "node_modules")
+            return orig_read(path)
+
+        def engine(root, prompt, *, model, base_url, event_callback):
+            (root / "gen.py").write_bytes(b"x = 1\n")
+            return SimpleNamespace(status="verified", installed_files=["gen.py"], error=None)
+
+        with patch("hivo.tui.routes.run_local_swarm", engine), patch.object(Path, "read_bytes", selective_read):
+            result = SwarmRoute(self.config(mode="swarm")).run("build gen.py")
+        self.assertEqual((result.status, result.changed_files), ("completed", ["gen.py"]))
+        self.assertIn("+x = 1\n", result.unified_diff)
+
 
 class ImportBoundaryTests(unittest.TestCase):
     def test_all_tui_imports_exclude_retired_runtime(self):

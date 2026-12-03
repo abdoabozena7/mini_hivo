@@ -26,7 +26,12 @@ EventCallback = Callable[[str, dict[str, Any]], None]
 TextCallback = Callable[[str], None]
 _MISSING_TARGET = "Set a target file first: /mode single_file <relative/path.py> or pass --target-file."
 _HYBRID_SETUP = "Choose --cloud-provider and set its API key, or pass --local-orchestrator."
-_SNAPSHOT_SKIP_DIRS = {".git", ".env", ".ssh", ".aws"}
+_SNAPSHOT_SKIP_DIRS = {
+    ".git", ".env", ".ssh", ".aws", "node_modules", ".venv", "venv",
+    "__pycache__", "target", "dist", "output", ".mypy_cache", ".pytest_cache",
+}
+_SNAPSHOT_MAX_FILE_BYTES = 256 * 1024
+_SNAPSHOT_MAX_FILES = 250
 
 
 @dataclass
@@ -237,7 +242,7 @@ class HybridRoute(Route):
 
 
 def _snapshot_workspace(root: Path, cancel: Event) -> dict[str, bytes]:
-    snapshot = {}
+    snapshot: dict[str, bytes] = {}
     for directory, dirs, files in os.walk(root):
         parent = Path(directory)
         dirs[:] = [
@@ -247,18 +252,20 @@ def _snapshot_workspace(root: Path, cancel: Event) -> dict[str, bytes]:
         for name in files:
             if cancel.is_set():
                 raise KeyboardInterrupt
+            if len(snapshot) >= _SNAPSHOT_MAX_FILES:
+                return snapshot
             item = parent / name
-            if item.is_symlink():
-                continue
-            relative = item.relative_to(root).as_posix()
             try:
+                if item.is_symlink() or not item.is_file() or item.stat().st_size > _SNAPSHOT_MAX_FILE_BYTES:
+                    continue
+                relative = item.relative_to(root).as_posix()
                 target = resolve_target_path(root, relative)
-            except ValueError:
-                continue  # Never read Git internals, secrets, or paths that escaped the workspace.
-            if target == item and target.is_file():
-                content = _file_bytes(target)
-                if content is not None:
-                    snapshot[relative] = content
+                if target == item:
+                    content = _file_bytes(target)
+                    if content is not None:
+                        snapshot[relative] = content
+            except (OSError, ValueError):
+                continue  # Skip unreadable files, secrets, or paths outside the workspace.
     return snapshot
 
 
