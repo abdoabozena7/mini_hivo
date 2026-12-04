@@ -1,8 +1,8 @@
 # Orchestration Architecture & Guardrails (`dev_rules/orchestration_rules.md`)
 
-> - **Status:** Living architectural guardrails (`v0.5` — v2-only active scope, asymmetric orchestration, Decomposition-Capability Scaling & `benchmarking_rules.md`)
-> - **Scope:** Orchestration layer — how Mini Hivo coordinates an **Orchestrator tier** and **Worker tier(s)** across capability floors, contract-complete decomposition, delegation, context budgets, rollback safety, verification handoffs, and provider-agnostic endpoints.
-> - **Related Specs:** [Rule-Authoring Methodology (`how_to_make_rules.md`)](how_to_make_rules.md), [Tool Architecture & Design Rules (`tool_rules.md`)](tool_rules.md), [Benchmarking & Evaluation Rules (`benchmarking_rules.md`)](benchmarking_rules.md), [Orchestration Implementation Architecture (`../docs/ORCHESTRATION_ARCHITECTURE.md`)](../docs/ORCHESTRATION_ARCHITECTURE.md), [Hybrid Model & Provider Reference (`../docs/HYBRID_MODEL_STRATEGY.md`)](../docs/HYBRID_MODEL_STRATEGY.md), [Repository Workflow (`../AGENTS.md`)](../AGENTS.md)
+> - **Status:** Living architectural guardrails (`v0.6` — v2-only active scope, asymmetric orchestration, Decomposition-Capability Scaling, `benchmarking_rules.md` & Shared Application Core)
+> - **Scope:** Orchestration & shared application policy layer — how Mini Hivo coordinates an **Orchestrator tier** and **Worker tier(s)** across capability floors, contract-complete decomposition, delegation, context budgets, rollback safety, verification handoffs, provider-agnostic endpoints, and cross-surface (`hivo/app_core/`) consistency across interactive shells (`hivo/tui/`, `hivo/desktop/`).
+> - **Related Specs:** [Rule-Authoring Methodology (`how_to_make_rules.md`)](how_to_make_rules.md), [Tool Architecture & Design Rules (`tool_rules.md`)](tool_rules.md), [Benchmarking & Evaluation Rules (`benchmarking_rules.md`)](benchmarking_rules.md), [Orchestration Implementation Architecture (`../docs/ORCHESTRATION_ARCHITECTURE.md`)](../docs/ORCHESTRATION_ARCHITECTURE.md), [Shared Application Core Architecture (`../docs/APP_CORE_ARCHITECTURE.md`)](../docs/APP_CORE_ARCHITECTURE.md), [Hybrid Model & Provider Reference (`../docs/HYBRID_MODEL_STRATEGY.md`)](../docs/HYBRID_MODEL_STRATEGY.md), [Repository Workflow (`../AGENTS.md`)](../AGENTS.md)
 > - **Rule Standard:** Guardrails below are **model-, vendor-, and hardware-agnostic invariants**. Any named models or providers are **illustrative examples / reference targets**, never mandatory locks. Live provider pricing, quotas, and hardware tuning live in `docs/`; dated empirical runs live in `docs/worklogs/` (with historical baseline records preserved in `reports/` and `updates/`).
 > - **Tag Legend:** `[ENFORCED]` = verified in current orchestration code; `[TARGET]` = empirically validated invariant to enforce in upcoming orchestration work; `[PROCESS]` = operational or verification gate.
 
@@ -122,7 +122,23 @@ Empirical scaling studies show that **more splitting without complete interface 
 
 ---
 
-## 7. Revision Log
+## 7. Shared Application Core & Cross-Surface Consistency
+
+When multiple interactive surfaces (e.g., terminal `hivo/tui/` and desktop/GUI `hivo/desktop/`) drive the same v2 engine, duplicating application policies per surface causes silent behavioral and security drift whenever one surface is patched without the other:
+
+1. **Unidirectional Dependency Inversion (`hivo/app_core/`) `[ENFORCED]`:**
+   - Centralize surface-agnostic application policies — credential/header redaction and split-chunk stream filtering, loopback/endpoint/credential-scope validation, disjoint state-vs-workspace and relative-path safety fences, session auto-titling and bounded read-only chat history formatting, and structured stage/worker telemetry normalization — once inside stdlib-only `hivo/app_core/`.
+   - Enforce strict inward dependency direction: interactive surfaces (`hivo/tui/`, `hivo/desktop/`) import `hivo/app_core/` and engine packages (`hivo/providers/`, `hivo/hybrid/`, `hivo/tools/`); `hivo/app_core/` never imports any surface or engine runtime, and interactive surfaces never import one another.
+2. **Zero Surface Policy Forking `[ENFORCED]`:**
+   - Interactive surfaces may adapt `hivo/app_core/` outputs to their transport/UI schema or expose thin argument-forwarding aliases, **never** copy or diverge regexes, path/endpoint validators, stream filters, session-title rules, or telemetry normalizers locally.
+   - Any bugfix or behavioral update to a shared policy **must** be made in `hivo/app_core/` so every present surface inherits the fix automatically without parallel manual edits.
+3. **Automated Cross-Surface Parity Gate `[ENFORCED]`:**
+   - Offline static-AST and behavioral parity tests (`tests/test_app_core_parity.py`, run automatically by `python scripts/check.py`) verify `hivo/app_core/` stdlib purity, zero cross-surface imports, thin-delegate-only surface wrappers, and identical behavior across every present surface.
+   - Adding a new shared policy module/function in `hivo/app_core/` or adding a new interactive surface requires registering its consumer delegation and negative/boundary assertions in `tests/test_app_core_parity.py`.
+
+---
+
+## 8. Revision Log
 
 | Version | Date | Summary |
 | :--- | :--- | :--- |
@@ -131,3 +147,4 @@ Empirical scaling studies show that **more splitting without complete interface 
 | `v0.3` | 2026-11-26 | Updated `tool_rules.md` link after `dev_rules/` move and split mixed `[ENFORCED]` / `[TARGET]` / `[PROCESS]` status tags per sub-bullet for strict 1:1 accuracy against current code. |
 | `v0.4` | 2026-11-26 | Linked `benchmarking_rules.md`, deduplicated §6.4 benchmark guardrails into a single pointer, and updated empirical-run path to `docs/worklogs/`. |
 | `v0.5` | 2026-11-27 | Formalized v2-only active scope and retired v1 historical archive boundary in §1 (explicit maintainer approval; see `docs/worklogs/kareem/2026-11-27_v2-only-docs-and-live-model-readiness/REPORT.md`). |
+| `v0.6` | 2026-12-04 | Added §7 Shared Application Core & Cross-Surface Consistency (`hivo/app_core/` inward dependency inversion, zero surface policy forking, and automated AST/behavioral parity gate in `tests/test_app_core_parity.py`; explicit maintainer instruction; see [abozena worklog](../docs/worklogs/abozena/LOG.md) and `docs/worklogs/abozena/2026-12-04_shared-app-core-and-ux-truth-audit/REPORT.md`). |
