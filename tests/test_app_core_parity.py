@@ -59,8 +59,8 @@ from scripts.check import discover_v2_test_modules
 _ROOT = Path(__file__).resolve().parents[1]
 _MASK = "[REDACTED]"
 _DESKTOP = _ROOT / "hivo" / "desktop"
-# The desktop surface only exists on some bases; its gates run exactly when the package is present.
-_HAS_DESKTOP = _DESKTOP.is_dir()
+# The desktop surface only exists on some bases; its gates run exactly when the package is present (ignoring __pycache__).
+_HAS_DESKTOP = (_DESKTOP / "__init__.py").is_file()
 _STUDIO_SPEC = _ROOT / "apps" / "studio" / "e2e" / "live_ollama.spec.ts"
 
 
@@ -813,7 +813,7 @@ class SurfaceDelegationMatrixTests(unittest.TestCase):
 
     @staticmethod
     def _surfaces() -> dict[str, Path]:
-        return {name: path for name, path in _SURFACES.items() if path.is_dir()}
+        return {name: path for name, path in _SURFACES.items() if (path / "__init__.py").is_file()}
 
     def test_each_surface_uses_the_shared_policies_it_consumes(self) -> None:
         functions, classes = _core_policies()

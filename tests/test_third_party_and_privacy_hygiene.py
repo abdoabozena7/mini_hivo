@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-RULE_LOCK_BASE = "8325b67d062f7e0405111598dbef6a09e3644ec7"
+RULE_LOCK_BASE = "b0200d0aa3e4d8647c25535546b3cc7c2dcf10ac"
 RULE_LOCK_PATHS = ("AGENTS.md", "CLAUDE.md", "dev_rules")
 TRACKER_HOSTS = (
     "fonts.googleapis.com",
