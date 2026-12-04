@@ -60,6 +60,8 @@ def _timestamp() -> str:
 
 
 def _session_name(name: str) -> str:
+    if any(ord(char) < 32 or ord(char) == 127 for char in name):
+        raise ValueError("Session name must not contain control characters.")
     if not name.strip():
         raise ValueError("Session name must not be empty.")
     return redact_secrets(name.strip())
@@ -110,9 +112,10 @@ class SqliteSessionStore:
         self.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         self._locks_dir = state_path(self.state_dir, "locks")
         self._locks_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        self._db = sqlite3.connect(self.path)
+        self._db = sqlite3.connect(self.path, timeout=5.0)
         self._db.row_factory = sqlite3.Row
         try:
+            self._db.execute("PRAGMA busy_timeout = 5000")
             if self._db.execute("PRAGMA journal_mode=WAL").fetchone()[0] != "wal":
                 raise sqlite3.OperationalError("TUI session database does not support WAL.")
             self._db.execute("PRAGMA synchronous=FULL")
@@ -311,22 +314,24 @@ class SqliteSessionStore:
     ) -> TurnRecord:
         if status not in _TERMINAL_STATUSES:
             raise ValueError("Turn must finish with a terminal route status.")
-        now = _timestamp()
-        with self._db:
-            updated = self._db.execute(
-                """UPDATE turns SET status = ?, summary = ?, response_text = ?, changed_files_json = ?,
-                   unified_diff = ?, elapsed_ms = ?, finished_at = ? WHERE turn_id = ? AND status = 'running'""",
-                (status, redact_secrets(summary), redact_secrets(response_text),
-                 json.dumps([redact_secrets(path) for path in changed_files]),
-                 redact_secrets(unified_diff), elapsed_ms, now, turn_id),
-            )
-            if updated.rowcount != 1:
-                raise ValueError("Only a running turn can be finished.")
-            self._db.execute(
-                "UPDATE sessions SET updated_at = ? WHERE session_id = (SELECT session_id FROM turns WHERE turn_id = ?)",
-                (now, turn_id),
-            )
-        self._release_turn_lock(turn_id)
+        try:
+            now = _timestamp()
+            with self._db:
+                updated = self._db.execute(
+                    """UPDATE turns SET status = ?, summary = ?, response_text = ?, changed_files_json = ?,
+                       unified_diff = ?, elapsed_ms = ?, finished_at = ? WHERE turn_id = ? AND status = 'running'""",
+                    (status, redact_secrets(summary), redact_secrets(response_text),
+                     json.dumps([redact_secrets(path) for path in changed_files]),
+                     redact_secrets(unified_diff), elapsed_ms, now, turn_id),
+                )
+                if updated.rowcount != 1:
+                    raise ValueError("Only a running turn can be finished.")
+                self._db.execute(
+                    "UPDATE sessions SET updated_at = ? WHERE session_id = (SELECT session_id FROM turns WHERE turn_id = ?)",
+                    (now, turn_id),
+                )
+        finally:
+            self._release_turn_lock(turn_id)
         return self.get_turn(turn_id)
 
     def history(self, session_id: str, *, limit: int = 20) -> list[TurnRecord]:

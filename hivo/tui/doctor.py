@@ -21,11 +21,12 @@ class DoctorReport:
     model_present: bool
     cloud_key_present: bool | None
     messages: tuple[str, ...]
+    mode_configured: bool = True
 
     @property
     def ok(self) -> bool:
         return (
-            self.workspace_ok and self.state_dir_writable and self.ollama_reachable
+            self.mode_configured and self.workspace_ok and self.state_dir_writable and self.ollama_reachable
             and self.model_present and self.cloud_key_present is not False
         )
 
@@ -76,4 +77,14 @@ def run_doctor(
             f"Cloud key: {endpoint.api_key_env} is set" if has_key
             else f"Cloud key: set {endpoint.api_key_env} for {config.cloud_provider}, or omit --cloud-provider."
         )
-    return DoctorReport(workspace_ok, state_dir_writable, reachable, model_present, has_key, tuple(messages))
+    mode_configured = True
+    if config.mode == "hybrid" and not config.local_orchestrator and not config.cloud_provider:
+        mode_configured = False
+        messages.append("Hybrid mode requires --cloud-provider or --local-orchestrator.")
+    elif config.mode == "single_file" and not config.target_file:
+        mode_configured = False
+        messages.append("Single-file mode requires --target-file.")
+    return DoctorReport(
+        workspace_ok, state_dir_writable, reachable, model_present, has_key, tuple(messages),
+        mode_configured=mode_configured,
+    )

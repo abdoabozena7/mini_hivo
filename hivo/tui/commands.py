@@ -46,8 +46,10 @@ def help_lines() -> tuple[str, ...]:
 
 def dispatch_command(controller: TuiController, text: str) -> bool:
     """Return true only for a valid /quit; other input never exits the loop."""
-    name, *args = text.strip().split(maxsplit=1)
-    argument = args[0].strip() if args else ""
+    text = text.lstrip()
+    name = text.split(maxsplit=1)[0]
+    # Model and session names must reach validation with control whitespace intact.
+    argument = text[len(name):].strip(" " if name in {"/model", "/rename"} else None)
     command = _COMMANDS.get(name)
     if command is None:
         controller.view.line(f"Unknown command: {compact_line(name)}. Use /help.", style="red")

@@ -120,6 +120,8 @@ class TuiConfig:
         if self.mode not in MODES:
             raise ValueError(f"Unknown mode. Choose from {', '.join(MODES)}.")
         _validate_local_model_tag(self.model)
+        if not self.model.strip("'\"") or any(ord(char) < 32 or ord(char) == 127 for char in self.model):
+            raise ValueError("Model tag must not be quote-only or contain control characters.")
         base_url = _validate_local_url(self.base_url)
         if self.target_file is not None:
             relative = _safe_relative_path(self.target_file).as_posix()

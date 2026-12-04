@@ -1,4 +1,4 @@
-"""Coordinate user input and persistence without granting history authority."""
+"""Coordinate user input, persistence and read-only chat history."""
 
 from __future__ import annotations
 
@@ -18,6 +18,18 @@ from .safety import compact_line, redact_secrets
 from .session_store import SessionRecord, SqliteSessionStore, TurnRecord
 from .trace_sink import JsonlTraceSink, trace_path
 from .view import TuiView, short_session_ref
+
+
+_CHAT_HISTORY_LOOKBACK = 12
+_CHAT_HISTORY_TURNS = 6
+_CHAT_MESSAGE_CHARS = 1_500
+_CHAT_HISTORY_CHARS = 6_000
+
+
+def _unquote(argument: str) -> str:
+    if len(argument) >= 2 and argument[0] == argument[-1] and argument[0] in "'\"":
+        return argument[1:-1]
+    return argument
 
 
 def display_doctor(view: TuiView, report: DoctorReport) -> None:
@@ -118,9 +130,9 @@ class TuiController:
             mode, *args = argument.split(maxsplit=1)
             if args and mode != "single_file":
                 raise ValueError("Only single_file mode accepts a target file.")
-            target = args[0] if args else self.config.target_file
-            if args and len(target) >= 2 and target[0] == target[-1] and target[0] in "'\"":
-                target = target[1:-1]
+            target = None
+            if mode == "single_file":
+                target = _unquote(args[0]) if args else self.config.target_file
             self._change_settings(replace(self.config, mode=cast(TuiMode, mode), target_file=target))
         label = f"Mode: {self.config.mode}"
         if self.config.mode == "single_file":
@@ -129,7 +141,7 @@ class TuiController:
 
     def set_model(self, argument: str) -> None:
         if argument:
-            self._change_settings(replace(self.config, model=argument))
+            self._change_settings(replace(self.config, model=_unquote(argument)))
         self.view.line(f"Model: {self.config.model}")
 
     def show_doctor(self) -> None:
@@ -209,11 +221,34 @@ class TuiController:
         finally:
             self._cancel_event = None
 
+    def _chat_history(self, session_id: str) -> list[dict[str, str]]:
+        pairs = []
+        remaining = _CHAT_HISTORY_CHARS
+        for turn in self.store.history(session_id, limit=_CHAT_HISTORY_LOOKBACK):
+            if turn.status != "completed" or turn.mode != "chat" or not turn.response_text.strip():
+                continue
+            user = turn.prompt[:_CHAT_MESSAGE_CHARS]
+            assistant = turn.response_text[:_CHAT_MESSAGE_CHARS]
+            size = len(user) + len(assistant)
+            if size > remaining:
+                break  # Keep a suffix of complete pairs, newest first while budgeting.
+            pairs.append((user, assistant))
+            remaining -= size
+            if len(pairs) == _CHAT_HISTORY_TURNS:
+                break
+        return [
+            message for user, assistant in reversed(pairs) for message in (
+                {"role": "user", "content": user}, {"role": "assistant", "content": assistant},
+            )
+        ]
+
     def _execute_prompt(self, prompt: str, cancel: Event) -> RouteResult:
         started = time.monotonic()
         config = self.config
         try:
-            turn = self.store.start_turn(self._current().session_id, prompt, mode=config.mode, model=config.model)
+            session_id = self._current().session_id
+            history_kwargs = {"prior_messages": self._chat_history(session_id)} if config.mode == "chat" else {}
+            turn = self.store.start_turn(session_id, prompt, mode=config.mode, model=config.model)
             self.last_turn = turn
         except (ValueError, OSError, RuntimeError, sqlite3.Error) as exc:
             result = RouteResult("failed", "Request not run: turn could not be recorded.", error=redact_secrets(exc))
@@ -241,7 +276,7 @@ class TuiController:
                     try:
                         result = self._route_factory(config).run(
                             prompt, turn_id=turn.turn_id, cancel_event=cancel,
-                            event_callback=progress, on_text_delta=self.view.stream,
+                            event_callback=progress, on_text_delta=self.view.stream, **history_kwargs,
                         )
                     except KeyboardInterrupt:
                         cancel.set()
