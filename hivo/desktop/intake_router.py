@@ -300,7 +300,7 @@ _CREATE_VERBS = (
 )
 _UPDATE_VERBS = (
     r"add|update|edit|modify|fix|change|refactor|improve|replace|extend|"
-    r"اضف|اضافه|ضيف|تضيف|زود|عدل|تعدل|حدث|تحدث|اصلح|تصلح|غير|تغير|حسن|استبدل"
+    r"اضف|اضافه|ضيف|تضيف|زود|عدل|تعدل|تعديل(?:ات)?|اكمل|كمل|حدث|تحدث|اصلح|تصلح|غير|تغير|حسن|استبدل"
 )
 _DELETE_VERBS = r"delete|remove|احذف|تحذف|امسح|شيل|تشيل"
 _PREFIX = re.compile(rf"^(?:{_POLITE})\b[\s,،:]*")
@@ -330,7 +330,7 @@ _INSPECT = re.compile(r"\b(?:files|directory|folder|repository|repo|project|work
 _HTML = re.compile(r"\b(?:html5?|web\s*page|web\s*site|landing page|صفحه|موقع)\b")
 _HELLO_WORLD = re.compile(r"\b(?:hello[\s,–-]+world|(?:اهلا|مرحبا|هلا|سلام)\s+(?:ب?العالم))\b")
 _TODO = re.compile(r"\b(?:todo|to-do|task list|(?:ل|ال)?قائمه (?:ال)?مهام|تودو(?:ويب)?)\b")
-_WEB_APP = re.compile(r"\b(?:web\s+(?:app|application|project)|تطبيق\s+(?:ويب|الويب)|تطبيق\s+تودو)\b")
+_WEB_APP = re.compile(r"\b(?:web\s+(?:app|application|project)|(?:تطبيق|مشروع)\s+(?:ويب|الويب)|تطبيق\s+تودو)\b")
 _ONE_FILE = re.compile(r"\b(?:(?:one|single)[ -](?:html )?file|self-contained|ملف(?:ا)?(?: html)? واحد)\b")
 _PYTHON = re.compile(r"\b(?:python|بايثون|بيثون)\b")
 _PACKAGE = re.compile(r"\b(?:package|حزمه)\b")

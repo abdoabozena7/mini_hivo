@@ -7,7 +7,7 @@ calls or legacy live-provider tests). Studio toolchain checks are opt-in.
 Usage:
     python scripts/check.py                  # All offline suites (including Desktop) + worklog check
     python scripts/check.py --tools          # hivo/tools offline tests only
-    python scripts/check.py --orchestration  # hivo/providers + hivo/hybrid + hivo/tui tests
+    python scripts/check.py --orchestration  # providers, hybrid, TUI, and app-core offline tests
     python scripts/check.py --tui            # hivo/tui offline tests only
     python scripts/check.py --benchmarks     # Stage 0 benchmark self-tests only
     python scripts/check.py --worklogs       # worklog/check tests + INDEX.md --check
@@ -120,7 +120,7 @@ def discover_v2_test_modules(
     if run_all or tools:
         patterns.append("test_tools_*.py")
     if run_all or orchestration:
-        patterns.extend(["test_providers*.py", "test_hybrid_*.py", "test_tui_*.py"])
+        patterns.extend(["test_providers*.py", "test_hybrid_*.py", "test_tui_*.py", "test_app_core_*.py"])
     if tui:
         patterns.append("test_tui_*.py")
     if run_all or benchmarks:
@@ -182,7 +182,7 @@ def _git_changed_files(repo_root: Path, base_ref: str) -> list[str]:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run Mini Hivo offline verification suites and PR gates.")
     parser.add_argument("--tools", action="store_true", help="Run hivo/tools offline tests.")
-    parser.add_argument("--orchestration", action="store_true", help="Run hivo/providers, hivo/hybrid & hivo/tui offline tests.")
+    parser.add_argument("--orchestration", action="store_true", help="Run provider, hybrid, TUI, and app-core offline tests.")
     parser.add_argument("--tui", action="store_true", help="Run hivo/tui offline tests.")
     parser.add_argument("--benchmarks", action="store_true", help="Run Stage 0 benchmark self-tests.")
     parser.add_argument("--worklogs", action="store_true", help="Run worklog/check tests and INDEX.md --check.")

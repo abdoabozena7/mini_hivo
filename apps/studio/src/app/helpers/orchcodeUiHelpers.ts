@@ -946,29 +946,29 @@ export function humanSessionStatus(
   return "Session active";
 }
 export function describeVerificationState(session: AgentRuntimeSession) {
-  if (!session.verificationResult) return "No verification record yet.";
-  if (session.verificationResult.truthStatus && session.verificationResult.truthStatus !== "verified_passed") {
-    const labels = {
-      verified_failed: "Verification failed after an executed command.",
-      unverified: "Unverified: no completed validation command proves success.",
-      not_run_blocked_by_policy: "Unverified: validation was blocked by command policy.",
-      not_run_needs_approval: "Unverified: validation needs approval and did not run.",
-      not_run_runtime_error: "Unverified: validation did not run because of a runtime error.",
-      not_run_missing_command: "Unverified: no validation command was selected."
-    } as const;
-    return labels[session.verificationResult.truthStatus];
+  const result = session.verificationResult;
+  if (!result) return "No verification record yet.";
+  switch (result.truthStatus) {
+    case "verified_passed": return "Independent verification checks passed.";
+    case "verified_failed": return "Independent verification checks failed.";
+    case "not_run_blocked_by_policy": return "Unverified: validation was blocked by command policy.";
+    case "not_run_needs_approval": return "Unverified: validation needs approval and did not run.";
+    case "not_run_runtime_error": return "Unverified: validation did not run because of a runtime error.";
+    case "not_run_missing_command": return "Unverified: no validation command was selected.";
   }
-  if (session.verificationResult.truthStatus === "verified_passed") return "Verification passed after an executed validation command.";
-  if (session.runToGreen?.status === "blocked" && (session.verificationResult.status === "unavailable" || session.verificationResult.status === "skipped")) {
+  if (session.runToGreen?.status === "blocked" && (result.status === "unavailable" || result.status === "skipped")) {
     return session.runToGreen.blockerReason
       ? `Verification was not started yet: ${session.runToGreen.blockerReason}`
       : "Verification was not started because the run could not continue automatically.";
   }
-  if (session.verificationResult.status === "pending" || session.verificationResult.status === "running") return "Verification is still pending.";
-  if (session.verificationResult.status === "failed") return "Verification failed; inspect the checks before trusting the output.";
-  if (session.verificationResult.status === "unavailable") return "Verification evidence is unavailable; manual inspection is still required.";
-  if (session.verificationResult.status === "skipped") return "Verification was skipped; review the reconciliation and diff before trusting the output.";
-  return "Verification passed for the recorded checks.";
+  switch (result.status) {
+    case "not_run": case "pending": return "Verification has not run yet.";
+    case "running": return "Verification is still running.";
+    case "failed": return "Independent verification checks failed.";
+    case "unavailable": return "Verification evidence is unavailable; manual inspection is still required.";
+    case "skipped": return "Verification was skipped; review the reconciliation and diff before trusting the output.";
+    case "passed": return result.truthStatus === "unverified" ? "Unverified: no completed check proves success." : "Independent verification checks passed.";
+  }
 }
 export function describeProviderFailure(failure: ProviderFailureDetails) {
   const stage = failure.stage ? ` at ${failure.stage}` : "";

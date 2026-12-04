@@ -200,7 +200,8 @@ export function buildReasoningTimeline(
 
   const outcome = session.latestDecisionPipeline?.outcome;
   const resultSummary = outcome?.reason ?? (session.status === "completed" ? session.runSummary?.summary : undefined);
-  if (resultSummary) {
+  // Once the assistant has replied, its message is the final response; a second row here would only repeat it.
+  if (resultSummary && !(session.status === "completed" && isAnswered(session))) {
     items.push(makeItem({
       id: "reasoning:result",
       kind: "result",
@@ -357,7 +358,7 @@ function swarmNodeItem(
   ]);
   const commandCount = root
     ? session.commandRequests.length + session.commandExecutions.length
-    : sessionCommandCountFromNode(node);
+    : commandCountOfNode(node, session);
   return makeItem({
     id: `swarm:${node.id}`,
     kind: "swarm",
@@ -436,7 +437,8 @@ function nextStepFor(session: AgentRuntimeSession, title: string, labels: Timeli
     ? ["فهم الطلب", "قراءة المشروع", "تحديد المسار", "جمع الأدلة", "مراجعة الأدلة", "تجهيز الرد", "التحقق", "النتيجة النهائية"]
     : ["Understanding request", "Reading the workspace", "Choosing a route", "Collecting evidence", "Reviewing evidence", "Drafting the answer", "Verification", "Final response"];
   const index = steps.findIndex((step) => title.toLowerCase().includes(step.toLowerCase()));
-  return index >= 0 ? steps[index + 1] : session.nextAction?.message ? session.nextAction.message : undefined;
+  // A finished session has no step left to announce, only whatever the runtime recommends doing next.
+  return index >= 0 && !isSessionFinished(session) ? steps[index + 1] : session.nextAction?.message ? session.nextAction.message : undefined;
 }
 
 function labelsForSession(session: AgentRuntimeSession): TimelineLabels {
@@ -501,8 +503,9 @@ function getRunActivityProjection(session: AgentRuntimeSession) {
   return session.swarmState?.activityProjection ?? session.recursiveSwarmRunState?.activityProjection;
 }
 
-function sessionCommandCountFromNode(node: AgentRuntimeSwarmNode) {
-  return node.workItemRefs.length || node.currentAction && /command|run/i.test(node.currentAction) ? 1 : 0;
+/** Commands the runtime attributed to this agent; having work items or a "Running ..." action does not make one a command. */
+function commandCountOfNode(node: AgentRuntimeSwarmNode, session: AgentRuntimeSession) {
+  return [...session.commandRequests, ...session.commandExecutions].filter((record) => record.provenance?.agentId === node.id).length;
 }
 
 function swarmStatusRank(status: AgentRuntimeSwarmNode["status"]) {
@@ -569,6 +572,20 @@ function mapSessionStatus(status: AgentRuntimeSession["status"]): ReasoningTimel
 
 function isSessionActive(session: AgentRuntimeSession) {
   return ["created", "restored", "running", "pausing", "resuming"].includes(session.status);
+}
+
+function isSessionFinished(session: AgentRuntimeSession) {
+  return ["completed", "failed", "failed_provider", "expired"].includes(session.status);
+}
+
+/** The latest user message has been answered once an assistant message follows it. */
+function isAnswered(session: AgentRuntimeSession) {
+  for (let index = session.messages.length - 1; index >= 0; index -= 1) {
+    const role = session.messages[index]?.role;
+    if (role === "assistant") return true;
+    if (role === "user") return false;
+  }
+  return false;
 }
 
 function latestUserMessageCreatedAt(session: AgentRuntimeSession) {

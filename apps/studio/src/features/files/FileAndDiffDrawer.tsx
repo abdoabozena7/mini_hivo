@@ -1,4 +1,5 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { X } from "lucide-react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ReactElement } from "react";
 import type {
   DiffFileState,
@@ -47,6 +48,8 @@ export interface FileAndDiffDrawerProps {
   buildPreviewUrl?: (workspaceId: string, path: string) => string;
   /** Resolves a (for example tokenized) preview URL from the runtime; takes precedence over `buildPreviewUrl`. */
   resolvePreviewUrl?: (workspaceId: string, path: string) => Promise<string>;
+  /** Changes whenever the runtime reports a write or restore affecting the workspace. */
+  fileRevision?: string;
   /** Optional external opener (e.g. Tauri shell); falls back to window.open. */
   onOpenExternal?: (url: string) => void;
   diffs: readonly FileDiffRecord[];
@@ -121,6 +124,30 @@ export function isAllowedPreviewUrl(url: string): boolean {
   } catch {
     return false;
   }
+}
+
+export function usePreviewDocument(workspaceId: string | null, path: string | null, revision: string | undefined,
+  resolveUrl: (workspaceId: string, path: string) => Promise<string>) {
+  const request = useMemo(() => workspaceId && path ? { workspaceId, path, revision, resolveUrl } : null,
+    [workspaceId, path, revision, resolveUrl]);
+  const [settled, setSettled] = useState<{ request: NonNullable<typeof request>; result: { url: string } | { error: string } } | null>(null);
+
+  useEffect(() => {
+    if (!request) return;
+    let current = true;
+    void (async () => {
+      try {
+        const url = await request.resolveUrl(request.workspaceId, request.path);
+        if (!isAllowedPreviewUrl(url)) throw new Error("The preview address is not a local preview.");
+        if (current) setSettled({ request, result: { url } });
+      } catch (error) {
+        if (current) setSettled({ request, result: { error: error instanceof Error ? error.message : String(error) } });
+      }
+    })();
+    return () => { current = false; };
+  }, [request]);
+
+  return settled?.request === request ? settled.result : null;
 }
 
 interface TreeNode {
@@ -201,13 +228,19 @@ function ancestorsOf(path: string): string[] {
 }
 
 function FilePane(props: FileAndDiffDrawerProps): ReactElement {
-  const { files, selectedPath, onSelectPath, fileContent, workspaceId, buildPreviewUrl, resolvePreviewUrl, onOpenExternal } = props;
+  const { files, selectedPath, onSelectPath, fileContent, workspaceId, buildPreviewUrl, resolvePreviewUrl, onOpenExternal, fileRevision } = props;
   const tree = useMemo(() => buildTree(files), [files]);
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => new Set());
   const [previewPath, setPreviewPath] = useState<string | null>(null);
-  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
-  const [previewError, setPreviewError] = useState<string | null>(null);
-  const previewScope = useRef({ sequence: 0 });
+  const [externalError, setExternalError] = useState<string | null>(null);
+  const previewScope = useRef(0);
+  const selectedIsPreviewable = selectedPath !== null && PREVIEWABLE.test(selectedPath) && isSafeRelativePath(selectedPath);
+  const previewOpen = selectedIsPreviewable && previewPath === selectedPath;
+  const resolveUrl = useCallback(async (id: string, path: string) =>
+    resolvePreviewUrl ? resolvePreviewUrl(id, path) : (buildPreviewUrl ?? defaultPreviewUrl)(id, path), [resolvePreviewUrl, buildPreviewUrl]);
+  const preview = usePreviewDocument(workspaceId, previewOpen ? previewPath : null, fileRevision, resolveUrl);
+  const previewUrl = preview && "url" in preview ? preview.url : null;
+  const previewError = preview && "error" in preview ? preview.error : externalError;
 
   useEffect(() => {
     if (selectedPath) setExpanded((prev) => new Set([...prev, ...ancestorsOf(selectedPath)]));
@@ -215,9 +248,8 @@ function FilePane(props: FileAndDiffDrawerProps): ReactElement {
 
   useLayoutEffect(() => {
     setPreviewPath(null);
-    setPreviewUrl(null);
-    setPreviewError(null);
-    return () => { previewScope.current = { sequence: 0 }; };
+    setExternalError(null);
+    return () => { previewScope.current += 1; };
   }, [workspaceId, selectedPath]);
 
   const toggle = (path: string) =>
@@ -228,47 +260,23 @@ function FilePane(props: FileAndDiffDrawerProps): ReactElement {
       return next;
     });
 
-  const selectedIsPreviewable = selectedPath !== null && PREVIEWABLE.test(selectedPath) && isSafeRelativePath(selectedPath);
-  const makeUrl = buildPreviewUrl ?? defaultPreviewUrl;
-
-  const resolveUrl = async (path: string): Promise<string> => {
-    if (!workspaceId) throw new Error("No workspace selected.");
-    const url = resolvePreviewUrl ? await resolvePreviewUrl(workspaceId, path) : makeUrl(workspaceId, path);
-    if (!isAllowedPreviewUrl(url)) throw new Error("The preview address is not a local preview.");
-    return url;
-  };
-
-  const openPreview = async (path: string) => {
-    const scope = previewScope.current;
-    const sequence = ++scope.sequence;
-    const isCurrent = () => previewScope.current === scope && scope.sequence === sequence;
-    setPreviewPath(path);
-    setPreviewUrl(null);
-    setPreviewError(null);
-    try {
-      const url = await resolveUrl(path);
-      if (isCurrent()) setPreviewUrl(url);
-    } catch (err) {
-      if (isCurrent()) setPreviewError(err instanceof Error ? err.message : String(err));
-    }
-  };
-
-  const closePreview = () => {
-    previewScope.current.sequence += 1;
-    setPreviewPath(null);
-    setPreviewUrl(null);
-    setPreviewError(null);
+  const togglePreview = () => {
+    setExternalError(null);
+    setPreviewPath(previewOpen ? null : selectedPath);
   };
 
   const openExternal = async (path: string) => {
-    const scope = previewScope.current;
+    if (!workspaceId) return;
+    const scope = ++previewScope.current;
+    setExternalError(null);
     try {
-      const url = await resolveUrl(path);
+      const url = await resolveUrl(workspaceId, path);
       if (previewScope.current !== scope) return;
+      if (!isAllowedPreviewUrl(url)) throw new Error("The preview address is not a local preview.");
       if (onOpenExternal && !url.startsWith("blob:")) onOpenExternal(url);
       else window.open(url, "_blank", "noopener,noreferrer");
-    } catch (err) {
-      if (previewScope.current === scope) setPreviewError(err instanceof Error ? err.message : String(err));
+    } catch (error) {
+      if (previewScope.current === scope) setExternalError(error instanceof Error ? error.message : String(error));
     }
   };
 
@@ -290,8 +298,8 @@ function FilePane(props: FileAndDiffDrawerProps): ReactElement {
               <code dir="ltr" className="fdd-path">{selectedPath}</code>
               {selectedIsPreviewable && workspaceId ? (
                 <span className="fdd-actions">
-                  <button type="button" className="fdd-btn" onClick={() => (previewPath === selectedPath ? closePreview() : void openPreview(selectedPath))}>
-                    {previewPath === selectedPath ? "Close Preview" : "Open Preview"}
+                  <button type="button" className={`fdd-btn${previewOpen ? "" : " primary-button"}`} onClick={togglePreview}>
+                    {previewOpen ? "Close Preview" : "Open Preview"}
                   </button>
                   <button type="button" className="fdd-btn" onClick={() => void openExternal(selectedPath)}>
                     Open externally
@@ -300,9 +308,9 @@ function FilePane(props: FileAndDiffDrawerProps): ReactElement {
               ) : null}
             </div>
             {previewError ? <p className="fdd-error" role="alert">Preview unavailable: {previewError}</p> : null}
-            {previewPath === selectedPath && !previewUrl && !previewError ? (
+            {previewOpen && !previewUrl && !previewError ? (
               <p className="fdd-empty" role="status">Starting preview…</p>
-            ) : previewUrl && previewPath === selectedPath ? (
+            ) : previewUrl && previewOpen ? (
               <iframe
                 key={previewUrl}
                 className="fdd-preview"
@@ -468,7 +476,7 @@ function RollbackPicker(props: {
       <h3 className="fdd-h3">Checkpoint rollback</h3>
       <label className="fdd-field">
         <span>Checkpoint</span>
-        <select value={selected} onChange={(event) => changeSelection(event.target.value)}>
+        <select className="orch-input" value={selected} onChange={(event) => changeSelection(event.target.value)}>
           {checkpoints.map((c) => (
             <option key={c.checkpoint_id} value={c.checkpoint_id}>
               {c.label} — {formatTime(c.created_at)}
@@ -506,7 +514,7 @@ function RollbackPicker(props: {
           <span className="fdd-actions">
             <button
               type="button"
-              className="fdd-btn fdd-btn-danger"
+              className="fdd-btn danger-button"
               disabled={!checkpoint || !canConfirm}
               onClick={() => {
                 if (checkpoint) onRollback(checkpoint.checkpoint_id);
@@ -574,65 +582,56 @@ function DiffPane(props: FileAndDiffDrawerProps): ReactElement {
 }
 
 const STYLES = `
-.fdd-root{display:flex;flex-direction:column;block-size:min(46vh,30rem);min-block-size:12rem;inline-size:100%;box-sizing:border-box;background:var(--surface,Canvas);color:var(--text,CanvasText);border-block-start:1px solid var(--border,#8884);font-size:13px}
-.fdd-head{display:flex;align-items:center;gap:8px;padding:8px 12px;border-block-end:1px solid var(--border,#8884)}
-.fdd-tabs{display:flex;gap:4px;flex:1}
-.fdd-tab{padding:4px 12px;border:1px solid transparent;border-radius:6px;background:none;color:inherit;cursor:pointer}
-.fdd-tab[aria-selected=true]{border-color:var(--accent,#3b82f6);background:#3b82f622}
-.fdd-body{flex:1;overflow:auto;min-height:0}
-.fdd-btn{padding:4px 10px;border:1px solid var(--border,#8886);border-radius:6px;background:none;color:inherit;cursor:pointer}
-.fdd-btn:hover:not(:disabled){background:#8882}
-.fdd-btn:disabled{opacity:.5;cursor:not-allowed}
-.fdd-btn-danger{border-color:#dc2626;color:#dc2626}
-.fdd-btn:focus-visible,.fdd-tab:focus-visible,.fdd-tree-row:focus-visible,.fdd-diff-head:focus-visible{outline:2px solid var(--accent,#3b82f6);outline-offset:1px}
-.fdd-files{display:grid;grid-template-columns:minmax(150px,35%) 1fr;height:100%}
-.fdd-tree-pane{overflow:auto;border-inline-end:1px solid var(--border,#8884);padding:4px 0}
+.fdd-root{display:flex;flex-direction:column;block-size:min(46vh,30rem);min-block-size:12rem;inline-size:100%;background:var(--bg-panel);color:var(--text);border:1px solid var(--line);border-radius:var(--radius-field);font:13px var(--font-primary);overflow:hidden}
+.fdd-head{display:flex;align-items:center;gap:8px;padding:6px 10px;border-block-end:1px solid var(--line);background:var(--bg-soft)}
+.fdd-tabs{display:flex;gap:4px;flex:1;flex-wrap:wrap}
+.fdd-body{flex:1;overflow:auto;min-height:0;overscroll-behavior:contain}
+.fdd-files{display:grid;grid-template-columns:minmax(0,35%) minmax(0,1fr);height:100%}
+.fdd-tree-pane{overflow:auto;border-inline-end:1px solid var(--line);background:var(--bg-soft);padding:4px}
 .fdd-tree{list-style:none;margin:0;padding:0}
-.fdd-tree-row{display:flex;gap:6px;width:100%;align-items:center;padding-block:3px;border:0;background:none;color:inherit;text-align:start;cursor:pointer}
-.fdd-tree-row:hover{background:#8882}
-.fdd-tree-row.is-selected{background:#3b82f633}
-.fdd-tree-icon{width:10px;opacity:.7}
+.fdd-tree-row{display:flex;gap:6px;width:100%;align-items:center;padding-block:4px;border:1px solid transparent;text-align:start}
+.fdd-tree-row:hover:not(:disabled){background:var(--bg-panel-2)}
+.fdd-tree-row.is-selected{background:var(--primary-soft);border-color:var(--line-strong)}
+.fdd-tree-icon{width:10px;color:var(--muted)}
 .fdd-tree-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .fdd-viewer-pane{display:flex;flex-direction:column;min-width:0;min-height:0;padding:8px;gap:8px}
 .fdd-viewer-head{display:flex;gap:8px;align-items:center;justify-content:space-between;flex-wrap:wrap}
-.fdd-path{overflow-wrap:anywhere}
+.fdd-path{overflow-wrap:anywhere;font-family:var(--font-mono)}
 .fdd-actions{display:inline-flex;gap:6px;flex-wrap:wrap}
-.fdd-preview{flex:1;min-height:320px;width:100%;border:1px solid var(--border,#8886);background:#fff}
-.fdd-code,.fdd-diff{margin:0;padding:8px;overflow:auto;background:#8881;border-radius:6px;font-size:12px;line-height:1.5;white-space:pre;tab-size:2}
+.fdd-preview{flex:1;min-height:240px;width:100%;border:1px solid var(--line);border-radius:var(--radius-field);background:var(--bg)}
+.fdd-code,.fdd-diff{margin:0;padding:8px;overflow:auto;background:var(--bg);border-radius:var(--radius-field);font:12px/1.5 var(--font-mono);white-space:pre;tab-size:2}
 .fdd-code{flex:1}
-.fdd-line{display:block}
-.fdd-line-add{background:#16a34a2e;color:#15803d}
-.fdd-line-del{background:#dc26262e;color:#b91c1c}
-.fdd-line-hunk{background:#3b82f622;color:#2563eb}
-.fdd-line-meta{opacity:.7;font-weight:600}
-@media (prefers-color-scheme:dark){.fdd-line-add{color:#4ade80}.fdd-line-del{color:#f87171}.fdd-line-hunk{color:#93c5fd}}
+.fdd-line{display:block;min-inline-size:max-content}
+.fdd-line-add{background:color-mix(in srgb,var(--success) 16%,transparent);color:var(--success-text)}
+.fdd-line-del{background:color-mix(in srgb,var(--danger) 16%,transparent);color:var(--danger-text)}
+.fdd-line-hunk{background:var(--primary-soft);color:var(--primary)}
+.fdd-line-meta{color:var(--muted);font-weight:600}
 .fdd-sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}
 .fdd-diffs{padding:10px;display:flex;flex-direction:column;gap:12px}
 .fdd-diff-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:6px}
-.fdd-diff-item{border:1px solid var(--border,#8884);border-radius:6px;overflow:hidden}
-.fdd-diff-head{display:flex;gap:8px;align-items:center;width:100%;padding:6px 8px;border:0;background:#8881;color:inherit;text-align:start;cursor:pointer}
-.fdd-diff-head .fdd-path{flex:1}
+.fdd-diff-item{border:1px solid var(--line);border-radius:var(--radius-field);overflow:hidden;background:var(--bg-soft)}
+.fdd-diff-head{display:flex;gap:8px;align-items:center;width:100%;padding:6px 8px;text-align:start}
+.fdd-diff-head:hover:not(:disabled){background:var(--bg-panel-2)}
+.fdd-diff-head:focus-visible{outline-offset:-2px}
+.fdd-diff-head .fdd-path{flex:1;min-width:0}
 .fdd-badge{display:inline-block;padding:1px 8px;border-radius:999px;font-size:11px;border:1px solid currentColor;white-space:nowrap}
-.fdd-state-proposed{color:#2563eb}
-.fdd-state-written{color:#b45309}
-.fdd-state-verified{color:#15803d}
-.fdd-state-user_modified{color:#7c3aed}
-.fdd-state-conflict{color:#dc2626}
-.fdd-banner{margin:0;padding:8px 10px;border-radius:6px;background:#16a34a22;border:1px solid #16a34a}
-.fdd-warning{margin:6px 8px;padding:6px 10px;border-radius:6px;background:#f59e0b22;border:1px solid #f59e0b}
+.fdd-state-proposed,.fdd-tone-info{color:var(--primary)}
+.fdd-state-written,.fdd-state-user_modified,.fdd-tone-warn{color:var(--warning-text)}
+.fdd-state-verified,.fdd-tone-good{color:var(--success-text)}
+.fdd-state-conflict,.fdd-tone-bad,.fdd-error{color:var(--danger-text)}
+.fdd-banner{margin:0;padding:8px 10px;border-radius:var(--radius-field);background:color-mix(in srgb,var(--success) 12%,transparent);border:1px solid color-mix(in srgb,var(--success) 50%,transparent);color:var(--success-text)}
+.fdd-warning{margin:6px 8px;padding:6px 10px;border-radius:var(--radius-field);background:color-mix(in srgb,var(--warning) 12%,transparent);border:1px solid color-mix(in srgb,var(--warning) 50%,transparent);color:var(--warning-text)}
 .fdd-warning ul{margin:4px 0 0;padding-inline-start:18px}
-.fdd-error{color:#dc2626;margin:0}
-.fdd-note,.fdd-empty{margin:4px 0;opacity:.8}
+.fdd-error{margin:0}
+.fdd-note,.fdd-empty{margin:4px 0;color:var(--muted)}
 .fdd-h3{margin:0 0 6px;font-size:13px}
 .fdd-checks{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:4px}
 .fdd-check{display:flex;gap:8px;align-items:baseline;flex-wrap:wrap}
-.fdd-check-kind{opacity:.65;font-size:11px}
-.fdd-check-summary{opacity:.85}
+.fdd-check-kind{color:var(--muted);font-size:11px}
+.fdd-check-summary{color:var(--text)}
 .fdd-overall{margin:0 0 6px;font-weight:600}
-.fdd-tone-good{color:#15803d}.fdd-tone-bad{color:#dc2626}.fdd-tone-warn{color:#b45309}.fdd-tone-info{color:#2563eb}.fdd-tone-neutral{color:inherit}
-.fdd-rollback{border-block-start:1px solid var(--border,#8884);padding-block-start:10px}
+.fdd-rollback{border-block-start:1px solid var(--line);padding-block-start:10px}
 .fdd-field{display:flex;flex-direction:column;gap:4px;margin-block-end:8px}
-.fdd-field select{padding:4px;background:var(--surface,Canvas);color:inherit;border:1px solid var(--border,#8886);border-radius:6px}
 .fdd-check-row{display:flex;gap:6px;align-items:flex-start;margin-block-end:8px}
 `;
 
@@ -663,7 +662,7 @@ export function FileAndDiffDrawer(props: FileAndDiffDrawerProps): ReactElement |
             Changes{changed > 0 ? ` (${changed})` : ""}
           </button>
         </div>
-        <button type="button" className="fdd-btn" onClick={onClose} aria-label="Close files and changes">✕</button>
+        <button type="button" className="frame-icon-button" onClick={onClose} aria-label="Close files and changes"><X size={16} aria-hidden="true" /></button>
       </div>
       <div className="fdd-body" id="fdd-panel" role="tabpanel" aria-labelledby={tab === "files" ? "fdd-tab-files" : "fdd-tab-diff"}>
         {tab === "files" ? <FilePane {...props} /> : <DiffPane {...props} />}

@@ -1,0 +1,42 @@
+# Experiment Protocol — Shared App Core and UX Truth Audit of the TUI, Desktop Service and OrchCode Studio
+
+> **Provenance note:** this protocol was written down after the runs, from the fixed case lists, oracles and settings in [`scripts/run_tui_live_smoke.py`](../../../../scripts/run_tui_live_smoke.py), [`scripts/run_desktop_live_smoke.py`](../../../../scripts/run_desktop_live_smoke.py), [`scripts/run_gui_live_playwright.py`](../../../../scripts/run_gui_live_playwright.py), [`apps/studio/e2e/live_ollama.spec.ts`](../../../../apps/studio/e2e/live_ollama.spec.ts) and the retained raw result files. It is not a pre-registration. The runner SHA-256 values are pinned in [`provenance.json`](provenance.json) and the per-run spec hashes in `results.json` (`meta.runs`).
+
+- **Date:** 2026-12-04
+- **Author:** abozena
+- **Branch & Base Commit:** `feat/unified-core-and-ux-polish` (`55dcfeac16715c1ca8cb248c08a80ced48451a52`, uncommitted working tree applied)
+
+## 1. Research / Engineering Question
+
+After the policies shared by the TUI and the Desktop service were moved into the standard-library-only `hivo/app_core/` and the UX was made truthful (auto-titled sessions, multi-turn diff continuity, a swarm dock that draws only real agents, 1-click Retry, mid-run clarification answered in the main composer, one OrchCode theme, TUI `/retry` and interactive `ask_user`), do (a) the `4` TUI journeys, (b) the `7` Desktop API journeys and (c) a `4`-case Chromium GUI spec that adds a mid-run-clarification / cancel-and-Retry / brownfield-approval case all end verified against a real local Ollama worker, judged by independent host-owned oracles, and does the `4`-case GUI spec stay green on a second full run after UI polish?
+
+## 2. Fixed Inputs & Controlled Variables
+
+- **Benchmark Stage, Suite & Exact Version:** Not a Stage 1+ benchmark. Fixed case lists of the runners above (TUI runner SHA-256 `19895964f85a00ed87c570f7c6a810fd1162c1212dd74d6d974c451237b93f26`; Desktop runner `c901ff5bfcee9ef5f3b785368da6193d58d3cb3ddf00a3116bb49f9d0cd69d46`; GUI runner `a28868707a238a0fd194322bb71d40a542898437fe5ce5179a8cf775585188c8`). The GUI spec was edited between the first and second GUI runs (`120b8cebacafae3deb7a43cd366b8119493dd1e2d6d95b76ccc82bd748064a66` then `532e810e23fdec7e7e81c1c7825a969768954d1e9110ac4c60eb041c8cf07ccd`); the second hash is also the final spec and was used by the last two full runs.
+- **Dataset / Task Set:** No sampling seed and no Dev/Held-Out split; fixed case lists.
+  - TUI: `T1` `--doctor` and `--sessions`, `T2` streaming chat persisted to SQLite and JSONL, `T3` `single_file` synthesis of `cube()` checked by a host subprocess, `T4` `swarm` two-file CLI build with progress events, an independent CLI oracle and `--session` resume (unchanged from the [previous audit](../2026-12-04_full-component-and-workflow-edge-audit/PROTOCOL.md)).
+  - Desktop API: `0A` English hello-world HTML, `0B` Arabic hello-world HTML, `1` Arabic three-file to-do app, `2` brownfield `select` filter edit, `3` Python CLI item counter, `4` brownfield `--json` flag, `5` `mode="swarm"` two-file Python project (the same prompts as the previous audit).
+  - GUI: `case1_english_hello` (`5` screenshots), `case2_arabic_hello` (`1`), `case3_full_orchcode_component_and_swarm_showcase` (`11`; the swarm dock must show exactly the `7` real agents: Orchestrator, Layer 1 · Decomposer, Layer 2 · Worker (`calc_core.py`), Layer 2 · Worker (`cli.py`), Layer 3 · Falsifier, Layer 4.5 · Integration, Layer 5 · Verifier) and the new `case4_midrun_clarification_retry_and_brownfield` (`6`): an unscoped prompt makes the agent ask which file to create (inline card with the options `helper.py` and `notes.txt`, composer invites a reply), the answer `triple_mod.py` is typed in the main composer and the same run continues to a verified file and an auto-titled session; a running `swarm` build is cancelled, the workspace is checked unchanged and `Retry last request` starts a new verified run with a new client message id; a brownfield edit under `plan_approval` is rejected, retried and approved. `23` screenshots when complete.
+- **Model(s) & Endpoint Config:** Loopback Ollama (`http://127.0.0.1:11434`) `qwen2.5-coder:3b`, `think=False`, local-only route; no cloud planner, no cloud key, no fallback model.
+- **Hardware & Runtime:** Windows 11 Pro x64, Python 3.13.7, Node v22.18.0, Cargo 1.95.0, Ollama 0.40.16, Docker 29.2.1 (Desktop runner image `hivo-offline-rg-audit:6122da6`; GUI runner image `python:3.12-slim`), Playwright Chromium 151.0.7922.34, NVIDIA GeForce RTX 3060 Laptop GPU (`6144 MiB`). GPU residency was **not** sampled during these runs; latencies are reported but are not a product KPI.
+- **Run Budgets & Pre-Run Cost Estimate:** Local-only, `0` USD. Desktop runner `--timeout-seconds 360` per case; GUI turn timeout `900 s`. No cloud calls.
+- **Decontamination, Isolation & Zero-Leakage Controls:** Disposable workspaces and fresh state/AppData directories under a new `output/` directory per run; Python behavior is verified in the networkless Docker sandbox, web behavior in headless Chromium; checkers and expected outputs are host-owned and never enter prompts. No hidden-test or `.git` surface exists in these cases.
+
+## 3. Hypothesis
+
+Delegating shared policies to one core and tightening the UX to what the service actually reports does not change engine behavior, so the TUI and Desktop journeys that passed before the change should still end verified. The new case `4` and the `7`-node swarm dock are new surface; the expected risk boundaries are the overlay/Escape and dock sequencing in the GUI spec (the same area that failed in an earlier audit run) and the swarm case's generation time.
+
+## 4. Procedure
+
+1. Pre-flight: offline checks (`python scripts/check.py`, `python scripts/check.py --tui`, `npx vitest run` in `apps/studio`, `cargo test`) and each runner's own preflight (Ollama model present, Docker image present, Chromium launchable).
+2. Run the GUI spec first while it was being extended: a full `4`-case run into `output/gui-live-4cases-it3-c1-v1`; a case-`4`-only debug run into `output/gui-live-case4-debug-1`; a second full `4`-case run into `output/gui-live-4cases-it3-c1-v2`.
+3. Run the TUI journeys once into `output/tui-live-appcore-verified` and the Desktop API journeys once into `output/desktop-live-appcore-7cases`.
+4. After the UX polish, run the full `4`-case GUI spec again into `output/gui-live-4cases-polished`.
+5. Preservation rule: every run, including the failed first run and the case-`4` debug run, stays in the reported denominators; each run used a new output directory; raw outputs and screenshots stay in gitignored `output/` and `results.json` is a sanitized derivative.
+
+## 5. Acceptance Criteria
+
+- **TUI per-case oracle:** as in the previous audit — CLI exit `0`; `T1` doctor `ok=True` and an empty workspace; `T2` streamed chunks `>= 2`, no `<think>` leak, SQLite and JSONL persistence, empty workspace; `T3` host subprocess confirms `cube(3)==27`, `cube(-2)==-8`, `cube(0)==0` and only `math_tool.py` changed; `T4` live progress events, valid and invalid CLI subprocess checks and `--sessions`/`--session` resume against SQLite.
+- **Desktop per-case oracle:** terminal `verified` with `runtime_verification_status = verified_passed`, the independent host verifier passed, protected files byte-identical for brownfield cases, and the post-restart check reports the same run status.
+- **GUI per-case oracle:** toolbar status `verified`, preview text rendered, reload restores the run without new writes, the terminal guard blocks `rm -rf README.md` with the README intact, the swarm dock lists the `7` real agents, and `0` console and page errors. Case `4`: the question card and composer placeholder/aria-label appear mid-run, the composer answer continues the same run and writes the answered file, the session title leaves `New chat`, the cancelled run leaves the workspace unchanged with `Retry last request` visible, the retry run is a new run id with a changed client message id and ends `verified`, and the brownfield edit ends `verified` with a `modified` diff for `triple_mod.py` after one rejected and one approved plan.
+- **Reporting honesty:** keep every run and failure in the denominators (TUI `4`, Desktop `7`, GUI `12` executed case runs plus `1` case never run); separate offline from live evidence; state `N`; classify a failure as product or spec only where evidence supports it; claim no repeatability rate.

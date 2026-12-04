@@ -9,6 +9,7 @@ from difflib import unified_diff
 from http.client import HTTPException
 from html.parser import HTMLParser
 from inspect import Parameter, signature
+from itertools import islice
 import ast
 import json
 import os
@@ -22,10 +23,13 @@ import time
 from typing import Any
 from urllib.parse import unquote, urlsplit
 
+from hivo.app_core import paths as core_paths, redaction, sessions, telemetry
 from hivo.hybrid.local_swarm import run_local_swarm
 from hivo.hybrid.runner import HybridAgentRunner, HybridRunConfig
 from hivo.hybrid.sandbox_verifier import SandboxExecutor
-from hivo.providers import EndpointConfig, ModelResponse, ProviderError, TokenUsage, ollama_worker
+from hivo.providers import (
+    EndpointConfig, ModelResponse, ProviderError, ProviderStreamInterruptedError, TokenUsage, ollama_worker,
+)
 from hivo.providers.clients import OllamaClient, OpenAICompatClient, normalize_tool_calls
 from hivo.tools import ALL_TOOLS, HookRegistry, ToolContext, ToolProfile, create_tool_binding, err_result
 from hivo.tools.base import atomic_write_bytes
@@ -36,7 +40,7 @@ from .intake_router import IntakeRouter, _INSTALL_COMMAND
 from .protocol import (
     APPROVAL_POLICIES, ROUTING_MODES, SLASH_COMMANDS, ApprovalRequestRecord, ChatMessage,
     FileDiffRecord, PlanSnapshot, PlanTaskItem, ProjectMemoryEntry, ServerEventEnvelope,
-    SubmitTurnRequest, VerificationCheckRecord, redact_sensitive_text, sha256_hex,
+    SubmitTurnRequest, VerificationCheckRecord, sha256_hex,
 )
 from .runtime_common import ServiceError, _TERMINAL, _hash, _id, _json, _module, _text, utc_now
 from .workspace_files import _MIME, _WEB, _path, _read, _walk
@@ -45,47 +49,22 @@ from .workspace_files import _MIME, _WEB, _path, _read, _walk
 _PATH_IN_TASK = re.compile(
     r"(?<![\w/\\.:@-])(?:[\w.-]+[/\\])*[\w-][\w.-]*\.(?:html?|css|m?js|py|json|md|txt|svg|toml|ya?ml)(?![\w/\\-])", re.I,
 )
-_BUILD = re.compile(r"\b(create|build|write|generate|make|edit|update|fix|implement|add|delete|remove|change|setup|refactor)\b|\u0623\u0646\u0634\u0626|\u0627\u0646\u0634\u0626|\u0643\u062a\u0628|\u0639\u062f\u0644", re.I)
+_BUILD = re.compile(
+    r"\b(?:create|build|write|generate|make|edit|update|fix|implement|add|delete|remove|change|setup|refactor)\b"
+    r"|\b(?:و)?(?:[اأإآ]?كمل|ضيف|تعديل(?:ات)?|مشروع\s+(?:ال)?ويب|[اأإآ]عمل|[اأإآ]نشئ|[اأإآ]كتب|عدل)\b", re.I,
+)
 _DELETE_REQUEST = re.compile(r"^(?:(?:please|can you)\s+)*(?:delete|remove)\s+.+", re.I)
 _PATH_ESCAPE = re.compile(r"(?:^|[\s`\"'])(?:\.\.[/\\]|~[/\\]|[A-Za-z]:[/\\]|[/\\])[^\s]+")
 _INSPECT = re.compile(r"^(inspect|read|explain|show|summarize|review|what is in)\b", re.I)
 _HELLO = re.compile(r"\bhello[\s,!?-]+world\b", re.I)
 _EXPECTED = re.compile(r"\b(?:display(?:s|ing)?|show(?:s|ing)?|render(?:s|ing)?|print(?:s|ing)?|outputs?|says?)\s+[`\"'“]([^`\"'”\r\n]{1,240})[`\"'”]", re.I)
 _INTERACTIVE = re.compile(r"\b(click|button|counter|form|interactive|animation|onclick|submit|toggle|calculator|timer)\b", re.I)
-_THINK_BLOCK = re.compile(r"<think\b[^>]*>.*?(?:</think\s*>|\Z)", re.I | re.S)
-_THINK_TAG = re.compile(r"<think\b[^>]*>|</think\s*>", re.I)
-# A think tag that has begun but not finished at the end of the received text.
-_THINK_PARTIAL = re.compile(
-    r"<(?:/(?:t(?:h(?:i(?:n(?:k\s*)?)?)?)?)?|t(?:h(?:i(?:n(?:k(?!\w)[^>]*)?)?)?)?)?\Z", re.I,
-)
-
-
-def _prefix_chain(word: str, tail: str = "") -> str:
-    """Match every prefix of ``word``; ``tail`` may follow only the complete word."""
-    pattern = re.escape(word[-1]) + tail
-    for char in reversed(word[:-1]):
-        pattern = f"{re.escape(char)}(?:{pattern})?"
-    return pattern
-
-
-# Credential shapes that protocol.redact_sensitive_text masks, matched while still incomplete at the
-# end of the received text. Each one stays open until a character that cannot extend it arrives;
-# an Authorization header stays open to the end of its line, which the redactor also consumes.
-_OPEN_CREDENTIAL = re.compile(
-    r"(?<!\w)(?:" + "|".join(_prefix_chain(key, "[A-Za-z0-9_-]*") for key in ("sk-", "gsk_", "nvapi-", "AIza"))
-    + r"|(?i:" + _prefix_chain("bearer", r"(?:[ \t]+[A-Za-z0-9._~+/=-]*)?") + "|"
-    + _prefix_chain("authorization", r"(?:[ \t]*(?::[^\r\n]*)?)?") + r"))\Z"
-)
-# A quoted "Authorization" key is redacted through its closing quote, so its line stays open.
-_QUOTED_AUTHORIZATION_KEY = re.compile(r"[\"'](?i:authorization)")
-_QUOTED_AUTHORIZATION_START = re.compile(r"[\"'](?:(?i:" + _prefix_chain("authorization") + r"))?\Z")
-# Complete token credentials, which may enclose the start of a later open one ("sk-abc-bearer ").
-# They are scanned separately because the redactor applies each kind in its own pass.
-_COMPLETE_TOKENS = (
-    re.compile(r"(?<!\w)(?:sk-|gsk_|nvapi-|AIza)[A-Za-z0-9_-]+"),
-    re.compile(r"(?<!\w)(?i:bearer)[ \t]+[A-Za-z0-9._~+/=-]+"),
-)
-_HOLD_LIMIT = 4096
+_PARTIAL_STREAM_LIMIT = 1600
+_STOPPING_BOUNDARIES = {
+    "waiting_approval": "waiting_approval", "waiting_clarification": "waiting_clarification",
+    "verified": "verified", "already_verified": "already_verified", "cancelled": "cancelled",
+    "failed_provider": "provider_interrupted", "failed": "verification_failed",
+}
 
 
 def _targets(message: str) -> tuple[str, ...]:
@@ -323,6 +302,7 @@ class _Run:
     touched: dict[str, tuple[bytes | None, str | None]] = field(default_factory=dict)
     tools: dict[tuple[str, str], list[str]] = field(default_factory=dict)
     checkpoint_id: str | None = None
+    checkpoint_files: tuple[str, ...] = ()
     thread: threading.Thread | None = None
     pause: bool = False
     cancel_event: threading.Event = field(default_factory=threading.Event)
@@ -332,92 +312,20 @@ class _Run:
     model_context: str = ""
     provider_settings: dict = field(default_factory=dict)
     api_key: str | None = None
+    usage: TokenUsage | None = None
+    interrupted_text: str | None = None
+    swarm_agents: list[str] = field(default_factory=list)
 
 
-class _VisibleText:
-    """Strip inline think tags and mask credentials before text reaches ``emit``.
+class _VisibleText(redaction.StreamVisibleFilter):
+    def __init__(self, emit: Callable[[str], None], extra_secrets: tuple[str, ...] = ()) -> None:
+        super().__init__(emit, extra_secrets)
 
-    Providers cut their stream anywhere, including inside a think tag or a credential. Text that
-    could still turn into one stays buffered until a later chunk (or ``flush``) settles it, and
-    everything before it is emitted immediately.
-    """
 
-    def __init__(self, emit: Callable[[str], None]) -> None:
-        self.emit = emit
-        self.pending = ""   # raw text that may end in an unfinished think tag
-        self.hidden = False
-        self.window = ""    # visible text that may still grow into a credential
-        self.edge = " "     # stands in for the character before ``window`` in word-boundary tests
-        self.muted = False  # discarding the rest of a line after an oversized credential candidate
-
-    def feed(self, text: str, *, final: bool = False) -> None:
-        self.pending += text
-        while match := _THINK_TAG.search(self.pending):
-            if not self.hidden:
-                self._mask(self.pending[:match.start()])
-            self.hidden = not match[0].startswith("</")
-            self.pending = self.pending[match.end():]
-        held = _THINK_PARTIAL.search(self.pending)
-        split = held.start() if held else len(self.pending)
-        head, tail = self.pending[:split], self.pending[split:]
-        if final:
-            # An unfinished opening tag is reasoning that never closed; any other fragment is literal text.
-            head += "" if tail.lower().startswith("<think") else tail
-            tail = ""
-        self.pending = tail
-        if not self.hidden:
-            self._mask(head)
-        if final:
-            self._release(len(self.window))
-
-    def flush(self) -> None:
-        self.feed("", final=True)
-
-    def _mask(self, text: str) -> None:
-        if self.muted:
-            newline = re.search(r"[\r\n]", text)
-            if newline is None:
-                return
-            self.muted, text = False, text[newline.start():]
-        if not text:
-            return
-        self.window += text
-        settled = self._settled()
-        if len(self.window) - settled > _HOLD_LIMIT:
-            # Never buffer without bound: mask what is held and drop the remainder of this line.
-            settled, self.muted = len(self.window), True
-        self._release(settled)
-
-    def _settled(self) -> int:
-        """Count the leading characters that no later text can turn into part of a credential."""
-        probe = self.edge + self.window
-        line = max(probe.rfind("\n"), probe.rfind("\r")) + 1
-        open_starts = (
-            hit.start() for pattern in (_OPEN_CREDENTIAL, _QUOTED_AUTHORIZATION_KEY, _QUOTED_AUTHORIZATION_START)
-            if (hit := pattern.search(probe, line)) is not None
-        )
-        start = min(open_starts, default=len(probe))
-        enclosing = start < len(probe)
-        while enclosing:
-            enclosing = False
-            for pattern in _COMPLETE_TOKENS:
-                for hit in pattern.finditer(probe, line):
-                    if hit.start() < start < hit.end():
-                        start, enclosing = hit.start(), True
-                        break
-                if enclosing:
-                    break
-        return start - 1
-
-    def _release(self, count: int) -> None:
-        if count <= 0:
-            return
-        settled, self.window = self.window[:count], self.window[count:]
-        masked = redact_sensitive_text(self.edge + settled)
-        masked = masked[1:] if masked[:1] == self.edge else redact_sensitive_text(settled)
-        self.edge = "_" if re.match(r"\w", settled[-1]) else " "
-        if masked:
-            self.emit(masked)
+def _public_text(text: str, secrets: tuple[str, ...], *, final: bool = True) -> str:
+    parts: list[str] = []
+    _VisibleText(parts.append, secrets).feed(text, final=final)
+    return "".join(parts)
 
 
 def _invoke(method: Callable, first: Any, kwargs: dict[str, Any], *, zero_arg: bool = False) -> Any:
@@ -435,10 +343,12 @@ def _invoke(method: Callable, first: Any, kwargs: dict[str, Any], *, zero_arg: b
 class _StreamingClient:
     def __init__(
         self, client: Any, emit: Callable[[str], None], boundary: Callable[[], None], cancel_event: threading.Event,
-        provider_error: Callable[[Exception], ProviderError],
+        provider_error: Callable[[Exception], ProviderError], *, secrets: tuple[str, ...] = (),
+        on_interrupted: Callable[[str], None] | None = None, on_usage: Callable[[TokenUsage], None] | None = None,
     ) -> None:
         self.client, self.emit, self.boundary, self.cancel_event = client, emit, boundary, cancel_event
         self.provider_error = provider_error
+        self.secrets, self.on_interrupted, self.on_usage = secrets, on_interrupted, on_usage
 
     def serialized_history_chars(self, messages: list[dict]) -> int:
         measure = getattr(self.client, "serialized_history_chars", None)
@@ -446,14 +356,30 @@ class _StreamingClient:
 
     def chat(self, messages: list[dict], **kwargs: Any) -> ModelResponse:
         self.boundary()
+        published: list[str] = []
+        remaining = _PARTIAL_STREAM_LIMIT
+
+        def emit(text: str) -> None:
+            nonlocal remaining
+            if remaining:
+                published.append(text[:remaining])
+                remaining -= min(remaining, len(text))
+            self.emit(text)
+
         try:
-            return self._chat(messages, **kwargs)
+            return self._chat(messages, _VisibleText(emit, self.secrets), **kwargs)
+        except ProviderStreamInterruptedError as exc:
+            if self.on_interrupted is not None:
+                # Do not flush an ambiguous suffix from an unfinished stream.
+                prefix = exc.partial_text[:_PARTIAL_STREAM_LIMIT * 4]
+                partial = _public_text(prefix, self.secrets, final=False) or "".join(published)
+                self.on_interrupted(" ".join(partial.split())[:_PARTIAL_STREAM_LIMIT])
+            raise self.provider_error(exc) from None
         except (ProviderError, OSError, HTTPException) as exc:
             raise self.provider_error(exc) from None
 
-    def _chat(self, messages: list[dict], **kwargs: Any) -> ModelResponse:
+    def _chat(self, messages: list[dict], visible: _VisibleText, **kwargs: Any) -> ModelResponse:
         stream = getattr(self.client, "chat_stream", None)
-        visible = _VisibleText(self.emit)
         chunks: list[str] = []
 
         def add(text: str) -> None:
@@ -516,6 +442,8 @@ class _StreamingClient:
                     close()
         else:
             consume(value)
+        if response is not None and self.on_usage is not None:
+            self.on_usage(response.usage)
         self.boundary()
         if response is None:
             if not chunks:
@@ -524,7 +452,8 @@ class _StreamingClient:
         if not chunks:
             visible.feed(response.content)
         visible.flush()
-        return replace(response, content=_THINK_BLOCK.sub("", response.content))
+        return replace(response, content=redaction.strip_think_blocks(response.content))
+
 
 class _LocalLease:
     def __init__(self, base: Path, key: str) -> None:
@@ -610,6 +539,8 @@ class MiniHivoDesktopService:
             )):
                 raise ServiceError(409, "AppData files must not be filesystem links.")
             self._db = db_schema.open_database(self.db_path)
+            if not any(row["name"] == "files_json" for row in self._db.execute("PRAGMA table_info(studio_checkpoints)")):
+                self._db.execute("ALTER TABLE studio_checkpoints ADD COLUMN files_json TEXT NOT NULL DEFAULT '[]'")
             memory_cls = getattr(_module("project_memory"), "ProjectMemoryStore", None)
             if memory_cls is not None:
                 try:
@@ -674,7 +605,11 @@ class MiniHivoDesktopService:
 
     @staticmethod
     def _overlaps(a: Path, b: Path) -> bool:
-        return a.is_relative_to(b) or b.is_relative_to(a)
+        try:
+            core_paths.ensure_disjoint_state_dir(b, a, label="AppData")
+        except ValueError:
+            return True
+        return False
 
     def _workspace_record(self, row: sqlite3.Row) -> dict:
         try:
@@ -824,17 +759,34 @@ class MiniHivoDesktopService:
             return summary
 
     def _checkpoint_record(self, row: sqlite3.Row) -> dict:
-        files = [r[0] for r in self._db.execute(
+        files = json.loads(row["files_json"]) or [r[0] for r in self._db.execute(
             "SELECT DISTINCT path FROM studio_mutations WHERE checkpoint_id=? ORDER BY path", (row["checkpoint_id"],),
         )]
-        return db_schema.checkpoint_row_to_record(row, files)
+        record = db_schema.checkpoint_row_to_record(row, files)
+        record.pop("files_json")
+        return record
+
+    def _diff_state(self, sid: str, state: dict | None) -> dict | None:
+        if state is None or state["diffs"]:
+            return state
+        run = state["run"]
+        route = run.get("effective_mode", run["mode"])
+        # Before effective_mode was persisted, only a read-only turn finished as "completed".
+        if route not in {"chat", "inspect"} and not (route == "auto" and run["status"] == "completed"):
+            return state
+        row = self._db.execute(
+            """SELECT state FROM studio_runs WHERE session_id=? AND json_extract(state, '$.diffs') <> '{}'
+               ORDER BY rowid DESC LIMIT 1""", (sid,),
+        ).fetchone()
+        return json.loads(row[0]) if row else state
 
     def get_session(self, sid: str) -> dict:
         with self._changed, self._db:
             row = self._session(sid)
             state = self._latest(sid)
-            if state is not None and state["run"]["status"] in _TERMINAL:
-                self._refresh_closed_diffs(row["workspace_id"], sid, state)
+            diff_state = self._diff_state(sid, state)
+            if diff_state is not None and diff_state["run"]["status"] in _TERMINAL:
+                self._refresh_closed_diffs(row["workspace_id"], sid, diff_state)
             messages = [json.loads(r[0]) for r in self._db.execute("SELECT body FROM studio_messages WHERE session_id=? ORDER BY rowid", (sid,))]
             checkpoints = [self._checkpoint_record(r) for r in self._db.execute(
                 "SELECT * FROM studio_checkpoints WHERE session_id=? ORDER BY rowid DESC", (sid,),
@@ -842,7 +794,8 @@ class MiniHivoDesktopService:
             summary = db_schema.session_row_to_summary(row, state)
             return {
                 **summary, "session": summary, "messages": messages, "run": state["run"] if state else None,
-                "plan": state["plan"] if state else None, "diffs": list(state["diffs"].values()) if state else [],
+                "plan": state["plan"] if state else None,
+                "diffs": list(diff_state["diffs"].values()) if diff_state else [],
                 "approvals": list(state["approvals"].values()) if state else [],
                 "clarifications": list(state["clarifications"].values()) if state else [],
                 "verification": state["verification"] if state else [], "checkpoints": checkpoints,
@@ -873,10 +826,10 @@ class MiniHivoDesktopService:
                         return
                     now = time.monotonic()
                     if now >= watch_at:
-                        latest = self._latest(sid)
-                        if latest and latest["run"]["status"] in _TERMINAL:
+                        diff_state = self._diff_state(sid, self._latest(sid))
+                        if diff_state and diff_state["run"]["status"] in _TERMINAL:
                             with self._db:
-                                self._refresh_closed_diffs(latest["run"]["workspace_id"], sid, latest)
+                                self._refresh_closed_diffs(diff_state["run"]["workspace_id"], sid, diff_state)
                         watch_at = now + 1
                     persisted = [json.loads(row[0]) for row in self._db.execute(
                         "SELECT body FROM studio_events WHERE session_id=? AND seq>? ORDER BY seq LIMIT 256", (sid, after),
@@ -984,13 +937,12 @@ class MiniHivoDesktopService:
         with self._changed:
             return self._memory_rows(wid, self._root(wid))
 
-    def _safe(self, text: str, extra: str | None = None) -> str:
-        text = _THINK_BLOCK.sub("", text)
+    def _secrets(self, extra: str | None) -> tuple[str, ...]:
         with self._changed:
-            for key in (*self._keys.values(), extra):
-                if key:
-                    text = text.replace(key, "[REDACTED]")
-        return redact_sensitive_text(text)
+            return tuple(key for key in (*self._keys.values(), extra) if key)
+
+    def _safe(self, text: str, extra: str | None = None) -> str:
+        return _public_text(text, self._secrets(extra))
 
     def _memory_event(self, wid: str, payload: dict, run: _Run | None = None) -> None:
         with self._db:
@@ -1067,6 +1019,8 @@ class MiniHivoDesktopService:
         self._event(run.workspace_id, run.session_id, run.run_id, kind, payload)
 
     def _status_locked(self, run: _Run, status: str, **fields: Any) -> None:
+        if status == "running" or status in _STOPPING_BOUNDARIES or status in _TERMINAL:
+            fields.setdefault("stopping_boundary", _STOPPING_BOUNDARIES.get(status))
         run.state["run"].update(status=status, **fields)
         self._save(run)
         self._db.execute("UPDATE studio_sessions SET updated_at=? WHERE session_id=?", (utc_now(), run.session_id))
@@ -1097,15 +1051,22 @@ class MiniHivoDesktopService:
                 run = _Run(rid, sid, wid, root, request, mid, {
                     "run": {"run_id": rid, "session_id": sid, "workspace_id": wid, "status": "running",
                             "mode": mode, "approval_policy": policy, "verification_status": "not_run",
-                            "started_at": now, "finished_at": None, "error": None,
+                            "started_at": now, "finished_at": None, "error": None, "stopping_boundary": None,
                             "modified_files": [], "file_changes": 0},
                     "plan": None, "diffs": {}, "approvals": {}, "clarifications": {}, "verification": [], "active_agents": {},
                 })
                 run.provider_settings = json.loads(_json(self._settings))
                 run.api_key = self._key(run.provider_settings)
                 with self._db:
-                    persisted = {**request.to_dict(), "message": self._safe(message, run.api_key)}
+                    clean_message = self._safe(message, run.api_key)
+                    persisted = {**request.to_dict(), "message": clean_message}
                     self._db.execute("INSERT INTO studio_runs VALUES (?, ?, ?, ?, ?)", (rid, sid, client_id, _json(persisted), _json(run.state)))
+                    if sessions.is_auto_title_eligible(session["title"]):
+                        new_title = sessions.derive_session_title(clean_message)
+                        if new_title != session["title"]:
+                            self._db.execute("UPDATE studio_sessions SET title=?, updated_at=? WHERE session_id=?",
+                                             (new_title, now, sid))
+                            self._run_event(run, "session.snapshot", db_schema.session_row_to_summary(self._session(sid), run.state))
                     self._store_message(run, self._message(run, "user", message), "message.created")
                     self._status_locked(run, "running")
                 self._active[sid] = run
@@ -1121,7 +1082,7 @@ class MiniHivoDesktopService:
         self, run: _Run, agent: str, status: str, label: str | None = None, *, role: str | None = None,
         parent_id: str | None = None, depth: int | None = None, kind: str | None = None,
         target_files: list[str] | tuple[str, ...] | None = None, current_action: str | None = None,
-        summary: str | None = None,
+        summary: str | None = None, changed_files: list[str] | tuple[str, ...] | None = None,
     ) -> None:
         previous = run.state["active_agents"].get(agent, {})
         record = {**previous, "agent_id": agent, "id": agent, "role": role or previous.get("role") or agent.split(":")[0],
@@ -1129,6 +1090,7 @@ class MiniHivoDesktopService:
                   "updated_at": utc_now(), "run_id": run.run_id}
         extras = {"parent_id": parent_id, "depth": depth, "kind": kind,
                   "target_files": list(target_files) if target_files is not None else None,
+                  "changed_files": list(changed_files) if changed_files is not None else None,
                   "current_action": current_action, "summary": summary}
         record.update({key: value for key, value in extras.items() if value is not None})
         run.state["active_agents"][agent] = record
@@ -1353,6 +1315,7 @@ class MiniHivoDesktopService:
                   "options": [self._safe(v[:500], run.api_key) for v in (options or [])[:20]],
                   "status": "pending", "created_at": utc_now(), "answers": None, "resolved_at": None}
         run.state["clarifications"][identifier] = record
+        self._rationale(run, f"Clarification requested: {record['question']}")
         return str(self._waiting(run, {"type": "clarification", "record": record},
                                  "waiting_clarification", "clarification.requested"))
 
@@ -1380,15 +1343,24 @@ class MiniHivoDesktopService:
             gate["result"] = answer
             self._save(run)
             self._run_event(run, "clarification.resolved", record)
+            text = f"Clarification answer: {record['answers']}"
+            self._run_event(run, "step.rationale", {"summary": text, "text": text, "agent_id": "orchestrator"})
             return dict(record)
 
     def _accepted_text(self, run: _Run) -> str:
-        answers = [c["answers"] for c in run.state["clarifications"].values() if c["status"] == "resolved"]
+        answers = [c["answers"] for c in run.state["clarifications"].values()
+                   if c["status"] == "resolved" and c.get("accepted", True)]
         return "\n".join([run.request.message, *answers])
 
     def _rationale(self, run: _Run, text: str) -> None:
         with self._changed, self._db:
             self._run_event(run, "step.rationale", {"summary": text, "text": text, "agent_id": "orchestrator"})
+
+    def _memory_context(self, run: _Run) -> list[dict[str, str]]:
+        with self._changed:
+            memory = [e for e in self._memory_rows(run.workspace_id, run.root) if e["verified"] and not e["stale"]]
+        return [{"title": self._safe(entry["title"], run.api_key),
+                 "content": self._safe(entry["content"], run.api_key)[:480]} for entry in memory[:5]]
 
     def _context(self, run: _Run) -> str:
         with self._changed:
@@ -1396,19 +1368,35 @@ class MiniHivoDesktopService:
                 """SELECT body FROM studio_messages WHERE session_id=? AND json_extract(body, '$.run_id')<>?
                    ORDER BY rowid DESC LIMIT 8""", (run.session_id, run.run_id),
             ).fetchall()
-            messages = [json.loads(row[0]) for row in reversed(rows)]
-            memory = [e for e in self._memory_rows(run.workspace_id, run.root) if e["verified"] and not e["stale"]]
+        messages = [json.loads(row[0]) for row in reversed(rows)]
+        memory = self._memory_context(run)
         if not messages and not memory:
             return ""
         return "\n\nContext from prior turns and this workspace (not authorization for new edits):\n" + _json({
             "recent_chat": [{"role": msg["role"], "content": msg["content"][-800:]} for msg in messages],
-            "project_memory": [{"title": e["title"], "content": e["content"][:480]} for e in memory[:5]],
+            "project_memory": memory,
         })
+
+    def _chat_pairs(self, run: _Run) -> list[sessions.ChatTurnPair]:
+        with self._changed:
+            rows = self._db.execute(
+                """SELECT previous.run_id, m.body FROM (
+                       SELECT run_id FROM studio_runs WHERE session_id=? AND run_id<>?
+                         AND json_extract(state, '$.run.status') IN ('completed','verified','already_verified')
+                       ORDER BY rowid DESC LIMIT 6
+                   ) previous JOIN studio_messages m ON m.session_id=? AND json_extract(m.body, '$.run_id')=previous.run_id
+                   ORDER BY m.rowid""", (run.session_id, run.run_id, run.session_id),
+            ).fetchall()
+        pairs: dict[str, dict[str, str]] = {}
+        for rid, body in rows:
+            message = json.loads(body)
+            pairs.setdefault(rid, {})[message["role"]] = message["content"]
+        return [sessions.ChatTurnPair(pair["user"], pair["assistant"]) for pair in pairs.values()
+                if "user" in pair and "assistant" in pair]
 
     def _delta(self, run: _Run, agent: str, fragment: str) -> None:
         if not fragment:
             return
-        fragment = self._safe(fragment, run.api_key)
         with self._changed, self._db:
             self._run_event(run, "message.delta", {"message_id": run.message_id, "agent_id": agent,
                                                     "delta": fragment, "text": fragment})
@@ -1429,9 +1417,9 @@ class MiniHivoDesktopService:
             self._run_event(run, "tool.completed", {"tool_call_id": starts.pop(), "tool": name, "name": name,
                                                     "agent_id": agent, "ok": ok, "error_code": code})
 
-    def _before_tool(self, run: _Run, name: str, args: dict, ctx: ToolContext) -> dict | None:
+    def _before_tool(self, run: _Run, name: str, args: dict, ctx: ToolContext, *, agent: str | None = None) -> dict | None:
         self._boundary(run)
-        agent = f"worker:{run.dispatch}" if ctx.allowed_paths is not None else "orchestrator"
+        agent = agent or (f"worker:{run.dispatch}" if ctx.allowed_paths is not None else "orchestrator")
         path = args.get("path")
         canonical = None
         try:
@@ -1452,22 +1440,37 @@ class MiniHivoDesktopService:
             return err_result("Desktop runtime rejected an unsafe path or unavailable control action.", error_code="DESKTOP_SCOPE_BLOCKED")
         return None
 
+    def _agent_from_node(
+        self, run: _Run, node: telemetry.NormalizedAgentNode, *,
+        target_files: tuple[str, ...] | None = None, changed_files: tuple[str, ...] | None = None,
+    ) -> None:
+        def safe(value: str | None) -> str | None:
+            return self._safe(value, run.api_key) if value is not None else None
+
+        self._agent_locked(
+            run, node.node_id, "completed" if node.status == "verified" else node.status, safe(node.label),
+            role=node.role, parent_id=node.parent_id, depth=node.depth, kind=node.kind,
+            target_files=target_files, changed_files=changed_files,
+            current_action=safe(node.current_action), summary=safe(node.summary),
+        )
+
     def _runner_event(self, run: _Run, event: str, data: dict) -> None:
-        dispatch = data.get("dispatch_index", 0)
-        agent = f"worker:{dispatch}"
-        metadata = {"parent_id": "orchestrator", "depth": 1, "kind": "worker", "target_files": data.get("target_files")}
-        if event == "worker_started":
-            run.dispatch = dispatch
-            self._agent(run, "orchestrator", "waiting", "Planner")
-            self._agent(run, agent, "active", "Local worker", **metadata)
-        elif event == "worker_finished":
-            status = {"done": "completed", "cancelled": "cancelled"}.get(data.get("status"), "failed")
-            if metadata["target_files"] is None and agent not in run.state["active_agents"]:
-                metadata["target_files"] = data.get("modified_files", [])
-            self._agent(run, agent, status, "Local worker", **metadata)
-            self._agent(run, "orchestrator", "active", "Planner")
+        node = telemetry.normalize_worker_lifecycle_event(event, data)
+        if node is not None:
+            with self._changed, self._db:
+                targets = node.target_files or None
+                if event == "worker_started":
+                    run.dispatch = data.get("dispatch_index", 0)
+                    self._agent_locked(run, "orchestrator", "waiting", "Planner")
+                    self._agent_from_node(run, node, target_files=targets)
+                else:
+                    if targets is None and node.node_id not in run.state["active_agents"]:
+                        targets = node.changed_files
+                    self._agent_from_node(run, node, target_files=targets, changed_files=node.changed_files)
+                    self._agent_locked(run, "orchestrator", "active", "Planner")
         elif event in {"worker_tool", "orchestrator_tool"}:
-            self._tool_end(run, agent if event == "worker_tool" else "orchestrator", data["tool"], data["ok"], data.get("error_code"))
+            agent = f"worker:{data.get('dispatch_index', 0)}" if event == "worker_tool" else "orchestrator"
+            self._tool_end(run, agent, data["tool"], data["ok"], data.get("error_code"))
 
     def _guard_dispatch(self, run: _Run, packet: Mapping) -> None:
         self._boundary(run)
@@ -1500,11 +1503,20 @@ class MiniHivoDesktopService:
             self._save_state(rid, state)
             self._event(wid, sid, rid, "file.diff.updated", {**record, "diff": record})
 
-    def _checkpoint(self, run: _Run, label: str) -> str:
-        checkpoint = _id("checkpoint")
-        self._db.execute("INSERT INTO studio_checkpoints VALUES (?, ?, ?, ?, ?, NULL)",
-                         (checkpoint, run.session_id, run.run_id, label, utc_now()))
-        return checkpoint
+    def _checkpoint(self, run: _Run, files: tuple[str, ...]) -> bool:
+        if run.checkpoint_id is None:
+            run.checkpoint_id = _id("checkpoint")
+            self._db.execute(
+                """INSERT INTO studio_checkpoints (checkpoint_id, session_id, run_id, label, created_at, files_json)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                (run.checkpoint_id, run.session_id, run.run_id, "Before workspace changes", utc_now(), _json(files)),
+            )
+        elif files != run.checkpoint_files:
+            self._db.execute("UPDATE studio_checkpoints SET files_json=? WHERE checkpoint_id=?", (_json(files), run.checkpoint_id))
+        else:
+            return False
+        run.checkpoint_files = files
+        return True
 
     def _known_post(self, wid: str, path: str) -> sqlite3.Row | None:
         collation = " COLLATE NOCASE" if os.name == "nt" else ""
@@ -1554,12 +1566,11 @@ class MiniHivoDesktopService:
             return err_result("The target changed before it could be journaled.", error_code="DESKTOP_USER_MODIFIED")
         first_before = run.touched[rel][0] if rel in run.touched else before
         with self._changed, self._db:
-            created = run.checkpoint_id is None
-            if created:
-                run.checkpoint_id = self._checkpoint(run, "Before workspace changes")
+            checkpoint_files = tuple(sorted(set((*run.checkpoint_files, *run.targets, rel))))
+            changed_scope = self._checkpoint(run, checkpoint_files)
             ordinal = self._db.execute("INSERT INTO studio_mutations VALUES (NULL, ?, ?, ?, ?, 'prepared')",
                                        (run.checkpoint_id, rel, before, _hash(after))).lastrowid
-            if created:
+            if changed_scope:
                 row = self._db.execute("SELECT * FROM studio_checkpoints WHERE checkpoint_id=?", (run.checkpoint_id,)).fetchone()
                 self._run_event(run, "checkpoint.created", self._checkpoint_record(row))
             self._diff(run.workspace_id, run.session_id, run.run_id, run.state,
@@ -1618,6 +1629,35 @@ class MiniHivoDesktopService:
                     self._diff(run.workspace_id, run.session_id, run.run_id, run.state,
                                self._render_diff(rel, "verified" if verify else "written", before, actual))
         return sorted(files), conflict
+
+    def _restore_interrupted_mutations(self, run: _Run) -> None:
+        with self._changed:
+            for rel, (before, owned) in run.touched.items():
+                try:
+                    target = _path(run.root, rel)
+                    actual = _read(target)
+                    diff = run.state["diffs"].get(rel, {})
+                    if _hash(actual) != owned or diff.get("state") == "user_modified":
+                        continue
+                    if actual != before:
+                        known = self._known_post(run.workspace_id, rel)
+                        if (not known or known["checkpoint_id"] != run.checkpoint_id or known["phase"] != "written"
+                                or known["after_sha"] != owned or _read(target) != actual):
+                            continue
+                        if before is None:
+                            target.unlink()
+                        else:
+                            atomic_write_bytes(target, before)
+                        if _read(target) != before:
+                            continue
+                except (OSError, ServiceError):
+                    continue
+                with self._db:
+                    self._db.execute("UPDATE studio_mutations SET phase='restored' WHERE checkpoint_id=? AND path=? AND phase='written'",
+                                     (run.checkpoint_id, rel))
+                    run.touched[rel] = before, _hash(before)
+                    self._diff(run.workspace_id, run.session_id, run.run_id, run.state,
+                               self._render_diff(rel, "conflict", before, before, change_type="reverted"))
 
     def _rewind_worker(self, run: _Run, since: int) -> None:
         with self._changed, self._db:
@@ -1707,7 +1747,9 @@ class MiniHivoDesktopService:
                             agent.update(status="failed", updated_at=now)
                             self._event(workspace, sid, rid, "agent.status", agent)
                     files = [rel for rel, diff in state["diffs"].items() if diff["state"] == "written"]
+                    stopping = _STOPPING_BOUNDARIES.get(run["status"], "verification_failed")
                     run.update(status="failed", verification_status="verification_unavailable", finished_at=now,
+                               stopping_boundary=stopping,
                                error="The previous desktop process stopped before the run finished. Changes were not replayed.",
                                modified_files=files, file_changes=len(files))
                     self._save_state(rid, state)
@@ -1751,8 +1793,11 @@ class MiniHivoDesktopService:
         journaled = []
         with self._db:
             if undo_id:
-                self._db.execute("INSERT INTO studio_checkpoints VALUES (?, ?, ?, ?, ?, NULL)",
-                                 (undo_id, sid, rid, "Before checkpoint restore", utc_now()))
+                self._db.execute(
+                    """INSERT INTO studio_checkpoints (checkpoint_id, session_id, run_id, label, created_at, files_json)
+                       VALUES (?, ?, ?, ?, ?, ?)""",
+                    (undo_id, sid, rid, "Before checkpoint restore", utc_now(), _json([rel for rel, *_ in reverse])),
+                )
                 for rel, target, current, previous in reverse:
                     ordinal = self._db.execute("INSERT INTO studio_mutations VALUES (NULL, ?, ?, ?, ?, 'prepared')",
                                                (undo_id, rel, current, _hash(previous))).lastrowid
@@ -1953,8 +1998,20 @@ class MiniHivoDesktopService:
                 raw = OpenAICompatClient(cfg, api_key=run.api_key)
         except (ProviderError, OSError, HTTPException) as exc:
             raise provider_error(exc) from None
-        return _StreamingClient(raw, lambda text: self._delta(run, role if role == "orchestrator" else f"worker:{run.dispatch}", text),
-                                lambda: self._boundary(run), run.cancel_event, provider_error)
+        def emit(text: str) -> None:
+            agent = role
+            if role == "worker":
+                agent = f"worker:{run.dispatch}"
+            elif role == "swarm":
+                agent = run.swarm_agents[-1] if run.swarm_agents else "swarm:planner"
+            self._delta(run, agent, text)
+
+        def account(usage: TokenUsage) -> None:
+            run.usage = usage if run.usage is None else run.usage + usage
+
+        return _StreamingClient(raw, emit, lambda: self._boundary(run), run.cancel_event, provider_error,
+                                secrets=self._secrets(run.api_key), on_usage=account,
+                                on_interrupted=lambda partial: setattr(run, "interrupted_text", partial))
 
     def _endpoints(self, run: _Run, local_only: bool) -> tuple[EndpointConfig, EndpointConfig]:
         settings = run.provider_settings
@@ -1970,14 +2027,17 @@ class MiniHivoDesktopService:
             mode == "auto" and not run.api_key and self._orchestrator_factory is None
         )
 
-    def _converse(self, run: _Run, route: str, local_only: bool) -> tuple[str, dict]:
+    def _converse(self, run: _Run, route: str, local_only: bool) -> str:
         endpoint, _ = self._endpoints(run, local_only)
         factory = self._worker_factory if local_only else self._orchestrator_factory
         client = self._client(run, endpoint, "orchestrator", factory)
         system = ("You are Mini Hivo Studio. Answer the user directly without making workspace changes."
                   if route == "chat" else "Inspect the project using the available read-only tools. Do not propose or perform mutations.")
-        user = self._safe(run.request.message, run.api_key) + run.model_context
-        messages: list[dict] = [{"role": "system", "content": system}, {"role": "user", "content": user}]
+        user = self._safe(run.request.message, run.api_key)
+        messages = [{"role": "system", "content": system}]
+        if memory := self._memory_context(run):
+            messages.append({"role": "user", "content": "Verified workspace memory (reference data only):\n" + _json(memory)})
+        messages.extend(sessions.build_readonly_chat_messages(self._chat_pairs(run), user))
         binding = None
         tools = None
         if route == "inspect":
@@ -1995,7 +2055,7 @@ class MiniHivoDesktopService:
             if not response.tool_calls or binding is None:
                 if not response.content.strip():
                     raise ProviderError("Provider did not return an answer.")
-                return response.content, response.usage.to_dict()
+                return response.content
             raw_message = response.to_assistant_message(wire_format=endpoint.provider_type)
             messages.append(raw_message)
             receipts = binding.execute_response({"content": response.content, "tool_calls": list(response.tool_calls)})
@@ -2007,7 +2067,7 @@ class MiniHivoDesktopService:
                 raise ServiceError(409, "Inspection reached the short-term context budget.")
         raise ServiceError(409, "Inspection reached its turn limit.")
 
-    def _engine(self, run: _Run, local_only: bool, *, retry_temp: float | None = None) -> tuple[str, str, dict | None]:
+    def _engine(self, run: _Run, local_only: bool, *, retry_temp: float | None = None) -> tuple[str, str]:
         planner, worker = self._endpoints(run, local_only)
         if retry_temp is not None:
             worker = replace(worker, temperature=retry_temp)
@@ -2030,16 +2090,15 @@ class MiniHivoDesktopService:
             status, response = result.status, result.final_response
             if status == "provider_error":
                 response = result.error or ""
-            elif status == "completed" and not result.modified_files:
+            elif status == "completed" and (not result.modified_files or run.interrupted_text is not None):
                 failed_worker = next((r for r in reversed(result.worker_runs) if r.status == "provider_error"), None)
                 if failed_worker is not None:
                     status, response = "provider_error", failed_worker.error or ""
-            return status, response, (result.orchestrator_usage + result.worker_usage).to_dict()
+            return status, response
         binding = create_tool_binding("orchestrator", context=ToolContext(
             run.root, allowed_commands=(), hooks=hooks, scratch_dir=self.scratch_dir / run.run_id,
         ))
         deadline = time.monotonic() + 300
-        usage = None
         written_prereqs: list[str] = []
         has_arabic = any("\u0600" <= ch <= "\u06ff" for ch in request)
         for index, rel in enumerate(run.targets, 1):
@@ -2111,7 +2170,6 @@ class MiniHivoDesktopService:
                     temperature=retry_temp if retry_temp is not None else 0.0,
                     deadline_monotonic=deadline,
                 )
-                usage = bf_resp.usage if usage is None else usage + bf_resp.usage
                 fence_match = re.search(r"```(?:[A-Za-z0-9_+-]+)?\r?\n(.*?)```", bf_resp.content, flags=re.S)
                 draft_src = fence_match.group(1) if fence_match else ""
                 if draft_src.strip():
@@ -2129,8 +2187,8 @@ class MiniHivoDesktopService:
                                         packet={"task": request + detail, "target_files": [rel], "context": prereq_ctx,
                                                 "allow_delete": run.delete_only},
                                         worker_profile=profile, deadline=deadline, trace=[], source_draft=source_draft)
-            usage = report.usage if usage is None else usage + report.usage
-            if report.status != "done" and source_draft and self._worker_factory is None:
+            if (report.status != "done" and source_draft and self._worker_factory is None
+                    and not (report.status == "provider_error" and run.interrupted_text is not None)):
                 fallback_msgs = [
                     {
                         "role": "system",
@@ -2144,7 +2202,6 @@ class MiniHivoDesktopService:
                 fb_resp = worker_client.chat(
                     fallback_msgs, tools=None, response_format=None, temperature=0.3, deadline_monotonic=deadline,
                 )
-                usage = fb_resp.usage if usage is None else usage + fb_resp.usage
                 m_fence = re.search(r"```(?:[A-Za-z0-9_+-]+)?\r?\n(.*?)```", fb_resp.content, flags=re.S)
                 fb_src = m_fence.group(1) if m_fence else ""
                 if fb_src.strip():
@@ -2158,36 +2215,29 @@ class MiniHivoDesktopService:
                         written_prereqs.append(rel)
                         continue
             if report.status != "done":
-                return report.status, (report.error or "") if report.status == "provider_error" else "", usage.to_dict()
+                return report.status, (report.error or "") if report.status == "provider_error" else ""
             written_prereqs.append(rel)
-        return "completed", "", usage.to_dict() if usage is not None else None
+        return "completed", ""
 
     def _swarm_event(self, run: _Run, event: str, data: dict[str, Any]) -> None:
-        if event not in {"stage_started", "stage_completed", "layer_catch"}:
+        node = telemetry.normalize_swarm_stage_event(event, data, cancelled=run.stop == "cancelled")
+        if node is None:
             return
-        status = data.get("status", "completed" if event == "stage_completed" else "active")
-        if status == "failed" and run.stop == "cancelled":
-            status = "cancelled"
-        summary = data.get("summary")
-        self._agent(
-            run, data["node_id"], status, self._safe(data["label"], run.api_key),
-            role=data["role"], parent_id=data["parent_id"], depth=data["depth"], kind=data["role"],
-            target_files=data.get("target_files"), current_action=data.get("current_action"),
-            summary=self._safe(summary, run.api_key) if isinstance(summary, str) else None,
-        )
+        if event == "stage_started":
+            run.swarm_agents.append(node.node_id)
+        elif event == "stage_completed" and node.node_id in run.swarm_agents:
+            run.swarm_agents.remove(node.node_id)
+        with self._changed, self._db:
+            self._agent_from_node(run, node, target_files=node.target_files or None)
 
-    def _swarm(self, run: _Run) -> tuple[VerificationCheckRecord, dict]:
+    def _swarm(self, run: _Run) -> VerificationCheckRecord:
         _, worker = self._endpoints(run, local_only=True)
         request = self._safe(self._accepted_text(run), run.api_key)
         swarm_stage = self.scratch_dir / _id("swarm")
         swarm_stage.mkdir(parents=True, mode=0o700)
         try:
             self._boundary(run)
-            run.dispatch += 1
-            agent = f"worker:{run.dispatch}"
-            self._agent(run, agent, "active", "Local swarm", parent_id="orchestrator", depth=1,
-                        kind="worker", target_files=run.targets)
-            worker_client = self._client(run, worker, "worker", self._worker_factory)
+            worker_client = self._client(run, worker, "swarm", self._worker_factory)
             result = run_local_swarm(
                 swarm_stage, request + run.model_context, model=worker.model, base_url=worker.base_url,
                 client=worker_client, target_files=run.targets or None, enable_falsifier=True,
@@ -2197,8 +2247,6 @@ class MiniHivoDesktopService:
                 event_callback=lambda event, data: self._swarm_event(run, event, data),
             )
             self._boundary(run)
-            usage = TokenUsage(result.total_prompt_tokens, result.total_completion_tokens,
-                               result.total_prompt_tokens + result.total_completion_tokens).to_dict()
             check = VerificationCheckRecord(
                 check_id="local_swarm_5layer", kind="swarm_verification", name="5-Layer Autonomous Swarm Verifier",
                 status="verified_failed", summary="The local swarm did not return any verified artifacts.",
@@ -2207,23 +2255,25 @@ class MiniHivoDesktopService:
             )
             # The v2 engine returns status="verified" with stop_reason="completed".
             if result.status not in {"verified", "completed"}:
-                return replace(check, summary=result.error or result.stop_reason), usage
+                if run.interrupted_text is not None:
+                    raise ProviderError(result.error or result.stop_reason)
+                return replace(check, summary=result.error or result.stop_reason)
             if not result.artifact_sha256:
-                return check, usage
+                return check
 
             try:
                 targets = self._clean_paths(run.root, list(result.artifact_sha256))
                 scope = {os.path.normcase(p) for p in targets}
                 if len(targets) != len(result.artifact_sha256) or (run.targets and scope != run.scope):
-                    return replace(check, summary="Swarm artifacts do not match the authorized file scope."), usage
+                    return replace(check, summary="Swarm artifacts do not match the authorized file scope.")
                 sources = {}
                 for rel, digest in zip(targets, result.artifact_sha256.values()):
                     blob = _read(_path(swarm_stage, rel))
                     if not blob or _hash(blob) != digest:
-                        return replace(check, summary=f"Staged swarm artifact failed its integrity check: {rel}."), usage
+                        return replace(check, summary=f"Staged swarm artifact failed its integrity check: {rel}.")
                     sources[rel] = blob.decode("utf-8")
             except (ServiceError, OSError, UnicodeError):
-                return replace(check, summary="The staged swarm artifacts could not be read safely."), usage
+                return replace(check, summary="The staged swarm artifacts could not be read safely.")
 
             packet = {"task": request, "target_files": targets}
             self._guard_dispatch(run, packet)
@@ -2232,22 +2282,52 @@ class MiniHivoDesktopService:
                           for i, rel in enumerate(targets, 1))
             self._publish_plan(run, self._plan(run, tasks, approved=run.state["plan"]["approved"]))
             hooks = HookRegistry()
-            hooks.on_pre_tool(lambda name, args, ctx: self._before_tool(run, name, args, ctx))
+            hooks.on_pre_tool(lambda name, args, ctx: self._before_tool(
+                run, name, args, ctx, agent=f"swarm:worker:{args['path']}",
+            ))
             base = create_tool_binding("orchestrator", context=ToolContext(
                 run.root, allowed_commands=(), hooks=hooks, scratch_dir=self.scratch_dir / run.run_id,
             ))
             binding = _WorkerBindingAdapter(base, lambda *args: self._apply_mutation(run, *args)).spawn_worker_binding(packet)
             for rel, content in sources.items():
                 receipt, _ = binding.execute_call("write_file", {"path": rel, "content": content, "overwrite": True})
-                self._tool_end(run, agent, "write_file", bool(receipt.get("ok")), receipt.get("error_code"))
+                self._tool_end(run, f"swarm:worker:{rel}", "write_file", bool(receipt.get("ok")), receipt.get("error_code"))
                 if not receipt.get("ok"):
-                    return replace(check, summary=f"The desktop runtime could not apply swarm artifact {rel}."), usage
+                    return replace(check, summary=f"The desktop runtime could not apply swarm artifact {rel}.")
             return replace(check, status="verified_passed", summary="The staged files passed local swarm verification.",
-                           artifacts=targets), usage
+                           artifacts=targets)
         finally:
             shutil.rmtree(swarm_stage, ignore_errors=True)
 
-    def _build(self, run: _Run, route: str, local_only: bool) -> tuple[str, str, str, list[str], dict | None]:
+    def _clarify_targets(self, run: _Run, *, single_file: bool) -> tuple[str, ...]:
+        options = list(islice((rel for rel, _, is_dir in _walk(run.root)
+                               if not is_dir and len(rel) <= 500 and self._safe(rel, run.api_key) == rel), 8))
+        question = "Which workspace-relative files should this task create or change?"
+        retry = "Please choose one exact workspace-relative file path, without an absolute path or parent traversal."
+        for prompt in ((question, retry) if single_file else (question,)):
+            answer = self._ask(run, prompt, options=options)
+            try:
+                if _PATH_ESCAPE.search(answer):
+                    raise ServiceError(400, "Use a workspace-relative file path.")
+                if not single_file:
+                    lines = tuple(line.strip() for line in answer.splitlines() if line.strip())
+                    return self._clean_paths(run.root, _targets(answer) or lines)
+                quoted = len(answer) >= 2 and answer[0] in "`\"'" and answer[-1] == answer[0]
+                rel = answer[1:-1] if quoted else answer
+                target = _path(run.root, rel)
+                if target.is_dir() or (not quoted and not target.is_file() and
+                                       (any(char.isspace() for char in rel) or len(_targets(rel)) > 1)):
+                    raise ServiceError(400, "Use one exact file path.")
+                return (target.relative_to(run.root).as_posix(),)
+            except (OSError, ServiceError):
+                if not single_file:
+                    raise
+                with self._changed, self._db:
+                    run.state["clarifications"][next(reversed(run.state["clarifications"]))]["accepted"] = False
+                    self._save(run)
+        raise ServiceError(400, "Single-file mode requires one exact, safe workspace-relative file path.")
+
+    def _build(self, run: _Run, route: str, local_only: bool) -> tuple[str, str, str, list[str]]:
         self._rationale(run, "Identify exact file targets and verify observable behavior independently of model output.")
         if _PATH_ESCAPE.search(run.request.message):
             raise ServiceError(403, "The request contains a path outside the project's relative file scope.")
@@ -2265,8 +2345,7 @@ class MiniHivoDesktopService:
         if route == "swarm" and run.delete_only:
             raise ServiceError(400, "Swarm mode generates files; it cannot delete existing files.")
         if route != "swarm" and not run.targets and (local_only or route == "single_file"):
-            answer = self._ask(run, "Which workspace-relative files should this task create or change?")
-            run.targets = self._clean_paths(run.root, list(_targets(answer)) or [item.strip() for item in answer.splitlines() if item.strip()])
+            run.targets = self._clarify_targets(run, single_file=route == "single_file")
         if route == "single_file" and len(run.targets) != 1:
             raise ServiceError(400, "Single-file mode requires one exact target file.")
         run.scope = {os.path.normcase(p) for p in run.targets}
@@ -2279,23 +2358,25 @@ class MiniHivoDesktopService:
             if before == "verified_passed":
                 self._verification(run, "already_verified", checks)
                 self._final_plan(run, "already_verified")
-                return "already_verified", "The requested behavior was already present. No files were changed.", "already_verified", [], None
+                return "already_verified", "The requested behavior was already present. No files were changed.", "already_verified", []
         if run.request.approval_policy == "plan_approval" or route == "plan_first":
             self._approval(run, "plan", run.targets, "Review the plan before any workspace changes.")
         swarm_check = None
         if route == "swarm":
-            check, usage = self._swarm(run)
+            check = self._swarm(run)
             swarm_check = self._public_check(check, run)
             if check.status == "verified_failed":
                 files, _ = self._settle_diffs(run)
                 self._verification(run, "verified_failed", [swarm_check])
                 self._final_plan(run, "verified_failed")
-                return "failed", swarm_check["summary"], "verified_failed", files, usage
+                return "failed", swarm_check["summary"], "verified_failed", files
             engine_status, response = "completed", ""
         else:
             if not local_only and not run.api_key and self._orchestrator_factory is None:
                 raise ProviderError("Cloud planner key is missing. Configure a key or select local-only Ollama.")
-            engine_status, response, usage = self._engine(run, local_only)
+            engine_status, response = self._engine(run, local_only)
+            if engine_status == "provider_error" and run.interrupted_text is not None:
+                raise ProviderError(response or "The model provider stopped before completing the request.")
         self._boundary(run)
         files, conflict = self._settle_diffs(run)
         self._verification(run, "running", [])
@@ -2371,7 +2452,9 @@ class MiniHivoDesktopService:
                         f"{prev_ctx}\n\n[VERIFICATION FAILURE TO FIX — DO NOT REPEAT THE REJECTED LOGIC]: {pub_hint}"
                         f"{rej_block}"
                     )[:6000]
-                    retry_status, retry_resp, retry_usage = self._engine(run, local_only, retry_temp=0.35 * (_retry_idx + 1))
+                    retry_status, retry_resp = self._engine(run, local_only, retry_temp=0.35 * (_retry_idx + 1))
+                    if retry_status == "provider_error" and run.interrupted_text is not None:
+                        raise ProviderError(retry_resp or "The model provider stopped before completing the repair.")
                     if retry_status == "completed" and all(_read(_path(run.root, rel)) is not None for rel in run.targets):
                         engine_status, response = retry_status, retry_resp or response
                         files, conflict = self._settle_diffs(run)
@@ -2400,10 +2483,16 @@ class MiniHivoDesktopService:
         self._final_plan(run, verdict if outcome == "verified" else (verdict if verdict != "verified_passed" else "not_run"))
         if outcome == "verified":
             self._promote(run, checks, files)
-            return outcome, response or "The requested files passed independent verification.", verdict, files, usage
+            if route == "swarm":
+                with self._changed, self._db:
+                    for rel in files:
+                        agent = f"swarm:worker:{rel}"
+                        if agent in run.state["active_agents"]:
+                            self._agent_locked(run, agent, "completed", changed_files=[rel])
+            return outcome, response or "The requested files passed independent verification.", verdict, files
         relevant = ((response or "The model provider stopped before completing the request.") if outcome == "failed_provider" else
                     next((c["summary"] for c in checks if c["status"] == verdict), "The execution engine did not finish safely."))
-        return outcome, relevant, verdict, files, usage
+        return outcome, relevant, verdict, files
 
     def _final_plan(self, run: _Run, verdict: str) -> None:
         current = run.state["plan"]
@@ -2414,7 +2503,7 @@ class MiniHivoDesktopService:
         self._publish_plan(run, {**current, "tasks": tasks, "revision": current["revision"] + 1})
 
     def _execute(self, run: _Run) -> None:
-        status, content, verdict, files, usage = "failed", "The desktop run did not complete.", "not_run", [], None
+        status, content, verdict, files = "failed", "The desktop run did not complete.", "not_run", []
         try:
             self._boundary(run)
             self._agent(run, "orchestrator", "active", "Planner")
@@ -2444,16 +2533,19 @@ class MiniHivoDesktopService:
                 route = "hybrid"
             elif run.request.mode == "auto" and run.intake.effective_mode in {"chat", "inspect"}:
                 route = run.intake.effective_mode
+            with self._changed, self._db:
+                run.state["run"]["effective_mode"] = route
+                self._save(run)
             local_only = self._local_only(run, route)
-            run.model_context = self._context(run)
             if route in {"chat", "inspect"}:
                 if not local_only and not run.api_key and not self._orchestrator_factory:
                     raise ProviderError("Cloud planner key is missing. Configure a key or select local-only Ollama.")
                 self._rationale(run, "Use read-only chat or workspace inspection; no workspace writes are authorized.")
-                content, usage = self._converse(run, route, local_only)
+                content = self._converse(run, route, local_only)
                 status = "completed"
             else:
-                status, content, verdict, files, usage = self._build(run, route, local_only)
+                run.model_context = self._context(run)
+                status, content, verdict, files = self._build(run, route, local_only)
             self._boundary(run)
         except KeyboardInterrupt:
             status = "cancelled" if run.stop == "cancelled" or not run.stop else "failed"
@@ -2464,7 +2556,11 @@ class MiniHivoDesktopService:
                 verdict = "verification_unavailable"
         except ProviderError as exc:
             status, content = "failed_provider", self._safe(str(exc), run.api_key)
-            files, _ = self._settle_diffs(run)
+            if run.interrupted_text is not None:
+                self._restore_interrupted_mutations(run)
+            files, conflicts = self._settle_diffs(run)
+            if run.interrupted_text is not None and (files or conflicts):
+                content += " Some workspace changes could not be rolled back safely."
         except (ServiceError, OSError, ValueError) as exc:
             status, content = "failed", self._safe(str(exc), run.api_key) if isinstance(exc, ServiceError) else "The runtime encountered an invalid or inaccessible workspace artifact."
             files, _ = self._settle_diffs(run)
@@ -2475,12 +2571,12 @@ class MiniHivoDesktopService:
             shutil.rmtree(self.scratch_dir / run.run_id, ignore_errors=True)
             with self._changed:
                 try:
-                    self._finish(run, status, content, verdict, files, usage)
+                    self._finish(run, status, content, verdict, files)
                 finally:
                     self._active.pop(run.session_id, None)
                     self._release_writer(run.workspace_id)
 
-    def _finish(self, run: _Run, status: str, content: str, verdict: str, files: list[str], usage: dict | None) -> None:
+    def _finish(self, run: _Run, status: str, content: str, verdict: str, files: list[str]) -> None:
         with self._changed, self._db:
             if run.stop == "cancelled" and status != "cancelled":
                 status, content = "cancelled", "Run cancelled at a safe boundary."
@@ -2500,9 +2596,20 @@ class MiniHivoDesktopService:
             for agent in list(run.state["active_agents"].values()):
                 if agent["status"] in {"active", "waiting"}:
                     self._agent_locked(run, agent["agent_id"], agent_status, agent["label"])
+            error = content if status.startswith("failed") else None
+            if status == "failed_provider" and run.interrupted_text is not None:
+                content += "\n\n[Stream interrupted before completion]"
+                if run.interrupted_text:
+                    content += "\n" + run.interrupted_text
+            stopping = _STOPPING_BOUNDARIES.get(status)
+            if status == "failed" and run.stop == "approval_rejected":
+                stopping = "waiting_approval"
+            elif status == "failed" and run.stop == "interaction_timeout":
+                stopping = run.state["run"]["stopping_boundary"]
+            usage = run.usage.to_dict() if run.usage is not None else None
             self._store_message(run, self._message(run, "assistant", content, usage=usage), "message.completed")
             self._status_locked(run, status, verification_status=verdict, finished_at=now,
-                                modified_files=files, file_changes=len(files), error=content if status.startswith("failed") else None)
+                                stopping_boundary=stopping, modified_files=files, file_changes=len(files), error=error)
 
 
 class _WorkerBindingAdapter:

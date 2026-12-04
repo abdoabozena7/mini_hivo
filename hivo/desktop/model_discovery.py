@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from http.client import HTTPException
 import json
 import os
@@ -13,7 +13,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
-from hivo.hybrid.local import _validate_local_model_tag, _validate_local_url
+from hivo.app_core import endpoints
 from hivo.providers import EndpointConfig, ProviderError, ollama_worker
 
 from .runtime_common import ServiceError, _json, _text
@@ -68,7 +68,7 @@ def _cloud_url(value: object) -> str:
 
 
 def _discovery_base_url(value: object, *, ollama: bool) -> str:
-    message = ("Ollama discovery requires a loopback HTTP URL without credentials, a query, or a fragment." if ollama
+    message = ("Ollama discovery requires a loopback HTTP URL with an explicit port, without credentials, a query, or a fragment." if ollama
                else "Model discovery requires HTTPS or loopback HTTP without credentials, a query, or a fragment.")
     url = _text(value, "Provider base URL", limit=512)
     try:
@@ -79,12 +79,16 @@ def _discovery_base_url(value: object, *, ollama: bool) -> str:
         host = f"[{hostname}]" if ":" in hostname else hostname
         if not hostname.isascii() or not re.fullmatch(re.escape(host) + r"(?::[0-9]+)?", parsed.netloc, re.I):
             raise ValueError
+        if ollama:
+            # Discovery may address a path prefix; only the origin is a worker URL.
+            origin = endpoints.normalize_ollama_loopback_url(parsed._replace(path="").geturl())
+            return origin + parsed.path.rstrip("/")
         if parsed.scheme == "http":
             if hostname not in {"localhost", "127.0.0.1", "::1"}:
                 raise ValueError
             if hostname == "localhost":
                 host = "127.0.0.1"
-        elif parsed.scheme != "https" or ollama:
+        elif parsed.scheme != "https":
             raise ValueError
     except ValueError:
         raise ServiceError(400, message) from None
@@ -93,19 +97,12 @@ def _discovery_base_url(value: object, *, ollama: bool) -> str:
     return parsed._replace(netloc=host).geturl().rstrip("/")
 
 
-_LOCALHOST_URL = re.compile(r"http://localhost(:[0-9]+)/?", re.I)
-
-
 def _local_worker_url(value: object) -> str:
-    """Validate the Ollama worker URL, saving ``localhost`` as the literal loopback it resolves to."""
-    if isinstance(value, str) and (match := _LOCALHOST_URL.fullmatch(value)):
-        value = f"http://127.0.0.1{match[1]}"
-    return _validate_local_url(value)
+    return endpoints.normalize_ollama_loopback_url(value)
 
 
 def _openai_model_list_url(base_url: str) -> str:
-    path = urlsplit(base_url).path.rstrip("/")
-    return base_url.rstrip("/") + ("/v1/models" if path in {"", "/api"} else "/models")
+    return endpoints.build_models_endpoint_url(base_url)
 
 
 def _cloud_presets() -> dict[str, EndpointConfig]:
@@ -113,15 +110,18 @@ def _cloud_presets() -> dict[str, EndpointConfig]:
         cerebras_orchestrator, gemini_orchestrator, groq_orchestrator, nvidia_nim_orchestrator, openrouter_orchestrator,
     )
 
-    return {
-        "openai": EndpointConfig(
-            "openai_compat", os.environ.get("HIVO_CLOUD_BASE_URL") or os.environ.get("OPENAI_BASE_URL") or "https://api.openai.com/v1",
-            os.environ.get("HIVO_CLOUD_MODEL") or "gpt-4o-mini", api_key_env="OPENAI_API_KEY",
-        ),
-        "groq": groq_orchestrator(), "nvidia": nvidia_nim_orchestrator(), "openrouter": openrouter_orchestrator(),
-        "cerebras": cerebras_orchestrator(), "gemini": gemini_orchestrator(),
-        "deepseek": EndpointConfig("openai_compat", "https://api.deepseek.com/v1", "deepseek-chat", api_key_env="DEEPSEEK_API_KEY"),
-    }
+    factories = {"groq": groq_orchestrator, "nvidia": nvidia_nim_orchestrator, "openrouter": openrouter_orchestrator,
+                 "cerebras": cerebras_orchestrator, "gemini": gemini_orchestrator}
+    presets = {}
+    for name, spec in endpoints.CLOUD_PRESETS.items():
+        url, model, key_env = spec.default_base_url, spec.default_model, spec.env_keys[-1]
+        if name == "openai":
+            url = os.environ.get("HIVO_CLOUD_BASE_URL") or os.environ.get("OPENAI_BASE_URL") or url
+            model = os.environ.get("HIVO_CLOUD_MODEL") or model
+        factory = factories.get(name)
+        presets[name] = (replace(factory(model, api_key_env=key_env), base_url=url) if factory else
+                         EndpointConfig("openai_compat", url, model, api_key_env=key_env))
+    return presets
 
 
 def initial_provider_settings(saved: str | None, presets: _ProviderPresets) -> dict:
@@ -137,32 +137,33 @@ def initial_provider_settings(saved: str | None, presets: _ProviderPresets) -> d
             "model": os.environ.get("HIVO_WORKER_MODEL") or os.environ.get("OLLAMA_MODEL") or local.model,
         },
     }
-    _validate_local_model_tag(settings["ollama"]["model"])
+    settings["ollama"]["model"] = endpoints.validate_local_model_tag(settings["ollama"]["model"])
     return settings
 
 
 def endpoint_key(preset: str, url: str, *, presets: _ProviderPresets, keys: _ProviderKeys) -> str | None:
     """Return the key for this exact endpoint, using environment keys only for preset URLs."""
+    if preset not in presets:
+        return None
     registered = keys.get((preset, url))
-    cfg = presets.get(preset)
-    if registered is not None or cfg is None or url != cfg.base_url:
-        return registered
-    return (os.environ.get("HIVO_CLOUD_API_KEY") if preset == "openai" else None) or os.environ.get(cfg.api_key_env or "")
+    return endpoints.resolve_preset_api_key(
+        preset, base_url=url, in_memory_secrets={preset: registered} if registered is not None else None,
+    )
 
 
 def _discovery_key(preset: str, model_url: str, *, presets: _ProviderPresets, keys: _ProviderKeys) -> str | None:
-    cfg = presets.get(preset)
-    if cfg is None:
+    spec = endpoints.CLOUD_PRESETS.get(preset)
+    if spec is None or preset not in presets:
         return None
-    # Preserve equivalent discovery URLs (e.g. a root URL and its /v1 form) without sharing keys across endpoints.
-    candidates = [base for saved_preset, base in keys if preset == saved_preset] + [cfg.base_url]
+    # Compare complete model URLs so equivalent discovery paths share only their own endpoint's key.
+    candidates = [base for saved_preset, base in keys if preset == saved_preset] + [spec.default_base_url]
     for base in candidates:
         try:
             candidate = _openai_model_list_url(_discovery_base_url(base, ollama=False))
         except ServiceError:
             continue
-        if candidate == model_url:
-            return endpoint_key(preset, base, presets=presets, keys=keys)
+        if candidate == model_url and (key := endpoint_key(preset, base, presets=presets, keys=keys)):
+            return key
     return None
 
 
@@ -214,8 +215,12 @@ def normalize_provider_settings(
     url = _cloud_url(cloud.get("base_url", data.get("cloud_base_url", old_cloud["base_url"])))
     model = _text(cloud.get("model", data.get("cloud_model", old_cloud["model"])), "Cloud model", limit=240)
     worker_url = _local_worker_url(worker.get("base_url", data.get("ollama_base_url", old_worker["base_url"])))
-    worker_model = worker.get("model", data.get("worker_model", data.get("ollama_model", old_worker["model"])))
-    _validate_local_model_tag(worker_model)
+    try:
+        worker_model = endpoints.validate_local_model_tag(
+            worker.get("model", data.get("worker_model", data.get("ollama_model", old_worker["model"])))
+        )
+    except ValueError as exc:
+        raise ServiceError(400, str(exc)) from exc
     if len(worker_model) > 240:
         raise ServiceError(400, "Worker model tag is too long.")
     if any(secret and any(secret in value for value in (url, model, worker_url, worker_model))
@@ -325,7 +330,7 @@ def check_provider_health(settings: Mapping, key: str | None, *, probe_fn: _Prob
         cloud_status = {"status": "unconfigured", "detail": "No cloud key is needed for local-only Ollama runs."}
     else:
         try:
-            probe_fn(cloud["base_url"] + "/models", {"Authorization": f"Bearer {key}"})
+            probe_fn(_openai_model_list_url(cloud["base_url"]), {"Authorization": f"Bearer {key}"})
             cloud_status = {"status": "ok", "detail": "Cloud planner endpoint accepted the configured key."}
         except (OSError, ValueError):
             cloud_status = {"status": "error", "detail": "Cloud planner endpoint could not be authenticated or reached."}

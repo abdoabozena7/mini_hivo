@@ -23,17 +23,19 @@ import unittest
 from unittest.mock import ANY, MagicMock, call, patch
 from uuid import uuid4
 
-from hivo.desktop import web_verifier
+from hivo.app_core import endpoints, paths, redaction
+from hivo.desktop import model_discovery, web_verifier
 from hivo.desktop.http_server import _Handler, create_server
 from hivo.desktop.intake_router import IntakeRouter
 from hivo.desktop.process_supervisor import ManagedServiceProcess
-from hivo.desktop.protocol import VerificationCheckRecord
+from hivo.desktop.protocol import VerificationCheckRecord, redact_sensitive_text
 from hivo.desktop.python_verifier import CliCase, PythonBehavioralVerifier, PythonBehaviorSpec
 from hivo.desktop.runtime_service import MiniHivoDesktopService, ServiceError, _VisibleText
 from hivo.desktop.web_verifier import WebBehavioralVerifier
+from hivo.desktop.workspace_files import _path
 from hivo.hybrid.local_swarm import run_local_swarm
 from hivo.hybrid.sandbox_verifier import LocalSubprocessSandboxExecutor
-from hivo.providers import ModelResponse
+from hivo.providers import ModelResponse, ProviderStreamInterruptedError, TokenUsage
 
 
 @contextmanager
@@ -46,6 +48,12 @@ def _serve(server):
         finally:
             server.shutdown()
             thread.join(3)
+
+
+def _tool_call(name, **arguments):
+    return ModelResponse(tool_calls=({"id": uuid4().hex, "type": "function", "function": {
+        "name": name, "arguments": arguments,
+    }},), finish_reason="tool_calls")
 
 
 def _remove_fixture(root):
@@ -108,6 +116,249 @@ class OrchCodeBridgeTests(unittest.TestCase):
         self._git("add", "--", "tracked.txt")
         self._git("commit", "-m", "Fixture")
         return tracked
+
+    def _turn(self, service, sid, message, *, mode="auto", client_id=None):
+        return service.submit_turn(sid, {"message": message, "mode": mode,
+                                         "client_message_id": client_id or uuid4().hex})
+
+    def _wait(self, service, sid, *statuses):
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            state = service.get_session(sid)
+            if state["run"]["status"] in statuses:
+                return state
+            time.sleep(0.01)
+        self.fail(f"Run did not reach {statuses}: {state['run']}")
+
+    def test_submit_auto_titles_and_broadcasts_before_completion(self):
+        entered, release = threading.Event(), threading.Event()
+
+        class Chat:
+            def chat(self, messages):
+                entered.set()
+                if not release.wait(5):
+                    raise TimeoutError("Test did not release chat")
+                return ModelResponse(content="Answered.", finish_reason="stop")
+
+        with self._studio(worker_client_factory=Chat) as (service, wid):
+            sid = service.create_session(wid)["session_id"]
+            initial = service.require_session(sid)
+            self.assertEqual(initial["title"], "New chat")
+            rid = self._turn(service, sid, "What does this project actually do?", client_id="first")["run_id"]
+            try:
+                self.assertTrue(entered.wait(5))
+                expected_title = "What does this project actually do?"
+                title_events = [e for e in next(service.event_batches(sid, 0, ephemeral_after=0, stop=lambda: False))
+                                if e["type"] == "session.snapshot" and e["run_id"] == rid]
+                event, = title_events
+                self.assertEqual(event["payload"]["title"], expected_title)
+                self.assertEqual(event["payload"]["active_run_id"], rid)
+                self.assertEqual(service.require_session(sid)["title"], expected_title)
+                self.assertGreaterEqual(service.require_session(sid)["updated_at"], initial["updated_at"])
+                duplicate = self._turn(service, sid, "Must not replace the first title", client_id="first")
+                self.assertEqual((duplicate["run_id"], duplicate["deduplicated"]), (rid, True))
+            finally:
+                release.set()
+            self._wait(service, sid, "completed")
+            custom = service.create_session(wid, "My chosen title")["session_id"]
+            self._turn(service, custom, "A different question?")
+            self.assertEqual(self._wait(service, custom, "completed")["title"], "My chosen title")
+            long = service.create_session(wid)["session_id"]
+            self._turn(service, long, "x" * 220 + "?")
+            self.assertLessEqual(len(self._wait(service, long, "completed")["title"]), 200)
+
+    def test_readonly_followup_keeps_verified_diff_and_structured_chat_history(self):
+        artifact = self.workspace / "story.txt"
+        prompt = 'Create story.txt that displays "First edit".'
+        question = "Why this wording?"
+        observed = []
+
+        class Worker:
+            def chat(self, messages, *, tools=None):
+                if tools:
+                    if messages[-1]["role"] == "tool":
+                        return ModelResponse(content="File written.", finish_reason="stop")
+                    return _tool_call("write_file", path="story.txt", content="First edit\n")
+                observed.extend(messages)
+                return ModelResponse(content="It is concise.", finish_reason="stop")
+
+        with self._studio(worker_client_factory=Worker) as (service, wid):
+            sid = service.create_session(wid)["session_id"]
+            self._turn(service, sid, prompt)
+            first = self._wait(service, sid, "verified", "failed")
+            self.assertEqual(first["run"]["stopping_boundary"], "verified")
+            self.assertEqual(artifact.read_bytes(), b"First edit\n")
+            mtime = artifact.stat().st_mtime_ns
+            self.assertEqual([(d["path"], d["state"]) for d in first["diffs"]], [("story.txt", "verified")])
+            second_run = self._turn(service, sid, question)["run_id"]
+            second = self._wait(service, sid, "completed", "failed")
+            self.assertEqual(second["diffs"], first["diffs"])
+            self.assertEqual((second["run"]["run_id"], second["run"]["file_changes"]), (second_run, 0))
+            self.assertEqual(second["verification"], [])
+            self.assertEqual(artifact.stat().st_mtime_ns, mtime)
+            self.assertIn("Verified: story.txt", observed[1]["content"])
+            self.assertEqual(observed[2:], [
+                {"role": "user", "content": prompt},
+                {"role": "assistant", "content": first["messages"][-1]["content"]},
+                {"role": "user", "content": question},
+            ])
+        with MiniHivoDesktopService(self.base / "appdata") as reopened:
+            self.assertEqual(reopened.get_session(sid)["diffs"], first["diffs"])
+            artifact.write_bytes(b"Externally edited\r\n")
+            changed, = reopened.get_session(sid)["diffs"]
+            self.assertEqual((changed["state"], changed["verified"]), ("user_modified", False))
+            self.assertEqual(artifact.read_bytes(), b"Externally edited\r\n")
+
+    def test_interrupted_stream_preserves_safe_partial_and_releases_writer_after_rollback(self):
+        artifact = self.workspace / "draft.txt"
+        original = b"Original user bytes\r\n"
+        artifact.write_bytes(original)
+        secret = "fixture-provider-secret"
+        saw_write = []
+        dispatches = iter(("draft.txt", "extra.txt"))
+
+        class Planner:
+            def chat(self, messages):
+                if messages[-1]["content"] == "Ready for a new turn?":
+                    return ModelResponse(content="Ready.", finish_reason="stop")
+                if (rel := next(dispatches, None)) is not None:
+                    return _tool_call("dispatch_worker", target_files=[rel], task=f"Write {rel}")
+                return ModelResponse(content="Completed.", finish_reason="stop")
+
+        class Worker:
+            def chat_stream(self, messages, *, on_text_delta):
+                if messages[-1]["role"] == "tool":
+                    return ModelResponse(content="File written.", finish_reason="stop")
+                if "Write draft.txt" in messages[-1]["content"]:
+                    return _tool_call("write_file", path="draft.txt", content="Draft\n", overwrite=True)
+                saw_write.append(artifact.read_bytes())
+                on_text_delta("Visible progress. " + secret[:10])
+                raise ProviderStreamInterruptedError("scripted disconnect", partial_text=(
+                    f"Visible progress. {secret} <think>private reasoning</think> before disconnect."
+                ))
+
+        with self._studio(orchestrator_client_factory=Planner, worker_client_factory=Worker) as (service, wid):
+            service.set_provider_settings({"api_key": secret})
+            sid = service.create_session(wid)["session_id"]
+            self._turn(service, sid, "Update draft.txt and create extra.txt with fresh drafts.")
+            pending = self._wait(service, sid, "waiting_approval", "failed")
+            approval, = pending["approvals"]
+            self.assertEqual(approval["target_type"], "overwrite")
+            self.assertEqual(pending["run"]["stopping_boundary"], "waiting_approval")
+            self.assertEqual(artifact.read_bytes(), original)
+            service.resolve_approval(sid, approval["approval_id"], {"decision": "approve"})
+            failed = self._wait(service, sid, "failed_provider", "failed")
+            self.assertEqual(saw_write, [b"Draft\r\n"])
+            self.assertEqual(artifact.read_bytes(), original)
+            self.assertFalse((self.workspace / "extra.txt").exists())
+            self.assertEqual((failed["run"]["status"], failed["run"]["stopping_boundary"], failed["run"]["file_changes"]),
+                             ("failed_provider", "provider_interrupted", 0))
+            final = failed["messages"][-1]["content"]
+            self.assertIn("[Stream interrupted before completion]", final)
+            self.assertIn("Visible progress. [REDACTED] before disconnect.", final)
+            self.assertNotIn("private reasoning", final)
+            events = next(service.event_batches(sid, 0, ephemeral_after=0, stop=lambda: False))
+            self.assertNotIn(secret[:10], repr(events))
+            self.assertTrue(all(not d["verified"] for d in failed["diffs"]))
+            self._turn(service, sid, "Ready for a new turn?", mode="chat")
+            self.assertEqual(self._wait(service, sid, "completed", "failed")["messages"][-1]["content"], "Ready.")
+
+    def test_arabic_followup_offers_safe_paths_and_reasks_invalid_single_file_answer(self):
+        original = b"def add(a, b): return a + b\n"
+        updated = original + b"def subtract(a, b): return a - b\n"
+        artifact = self.workspace / "app.py"
+        artifact.write_bytes(original)
+        (self.workspace / ".env").write_bytes(b"protected fixture\n")
+        for number in range(10):
+            (self.workspace / f"extra{number}.txt").touch()
+        router = IntakeRouter()
+        followup = router.classify_and_compile_request("كمل تعديل app.py وضيف دالة", self.workspace)
+        self.assertEqual((followup.blocked_reason, followup.plan.tasks[0].title), (None, "Update app.py"))
+        self.assertEqual(router.classify_and_compile_request("اعمل مشروع ويب", self.workspace).allowed_mutation_files,
+                         ("index.html", "styles.css", "app.js"))
+        self.assertEqual(router.classify_and_compile_request("ما وظيفة الدالة في app.py؟", self.workspace).effective_mode,
+                         "chat")
+
+        class Worker:
+            def chat(self, messages, **kwargs):
+                self_prompt = repr(messages)
+                if "../outside.py" in self_prompt:
+                    raise AssertionError("Rejected clarification was passed to the worker")
+                if messages[-1]["role"] == "tool":
+                    return ModelResponse(content="File written.", finish_reason="stop")
+                return _tool_call("write_file", path="app.py", content=updated.decode(), overwrite=True)
+
+        def verify(root, paths, _message):
+            scope = {}
+            exec(compile((root / "app.py").read_bytes(), "app.py", "exec"), scope)
+            subtract = scope.get("subtract")
+            passed = subtract is not None and subtract(-2, 5) == -7
+            return VerificationCheckRecord("subtract", "python_behavior", "Check subtract", "verified_passed" if passed
+                                           else "verified_failed", "Checked subtract(-2, 5).", None, paths)
+
+        with self._studio(worker_client_factory=Worker, python_verifier=verify) as (service, wid):
+            sid = service.create_session(wid)["session_id"]
+            self._turn(service, sid, "كمل تعديل الملف وضيف دالة subtract", mode="single_file")
+            waiting = self._wait(service, sid, "waiting_clarification", "failed")
+            self.assertEqual(waiting["run"]["stopping_boundary"], "waiting_clarification")
+            first, = waiting["clarifications"]
+            self.assertEqual(first["options"], ["app.py", *(f"extra{i}.txt" for i in range(7))])
+            service.resolve_clarification(sid, {"clarification_id": first["clarification_id"], "answer": "../outside.py"})
+            until = time.monotonic() + 10
+            while time.monotonic() < until:
+                waiting = service.get_session(sid)
+                if len(waiting["clarifications"]) == 2 or waiting["run"]["finished_at"] is not None:
+                    break
+                time.sleep(0.01)
+            next_request, = [c for c in waiting["clarifications"] if c["status"] == "pending"]
+            self.assertEqual(next_request["options"], first["options"])
+            self.assertIn("one", next_request["question"])
+            service.resolve_clarification(sid, {"clarification_id": next_request["clarification_id"], "answer": "app.py"})
+            waiting = self._wait(service, sid, "waiting_approval", "failed")
+            approval, = waiting["approvals"]
+            self.assertEqual((approval["target_type"], approval["target_files"]), ("overwrite", ["app.py"]))
+            self.assertEqual(artifact.read_bytes(), original)
+            service.resolve_approval(sid, approval["approval_id"], {"decision": "approve"})
+            finished = self._wait(service, sid, "verified", "failed")
+            self.assertEqual(finished["run"]["status"], "verified", finished["run"])
+            self.assertEqual(artifact.read_bytes(), updated)
+            self.assertFalse((self.base / "outside.py").exists())
+            self.assertEqual((self.workspace / ".env").read_bytes(), b"protected fixture\n")
+            events = next(service.event_batches(sid, 0, ephemeral_after=0, stop=lambda: False))
+            rationales = [event["payload"]["text"] for event in events if event["type"] == "step.rationale"]
+            self.assertTrue(any(first["question"] in text for text in rationales))
+            self.assertIn("Clarification answer: app.py", rationales)
+            self._turn(service, sid, "كمل تعديل app.py وضيف دالة")
+            preexisting = self._wait(service, sid, "already_verified", "completed", "failed")
+            self.assertEqual(preexisting["run"]["stopping_boundary"], "already_verified")
+            self.assertEqual(preexisting["approvals"], [])
+
+    def test_local_repair_includes_all_reported_tokens_without_promoting_rejected_bytes(self):
+        candidate = "<!doctype html><h1>Incorrect</h1>\n"
+        repaired = "<!doctype html><h1>Correct</h1>\n"
+        replies = deque([(candidate, TokenUsage(7, 3, 10, cached_tokens=2)),
+                         (repaired, TokenUsage(9, 4, 13, cached_tokens=3))])
+        checks = []
+
+        class Local:
+            def chat(self, messages, **kwargs):
+                content, usage = replies.popleft()
+                return ModelResponse(content=f"```html\n{content}```", finish_reason="stop", usage=usage)
+
+        def verify(root, paths, _message):
+            text = (root / "page.html").read_bytes().decode()
+            checks.append(text)
+            return VerificationCheckRecord("page", "web_behavior", "Check heading",
+                                           "verified_passed" if text == repaired else "verified_failed",
+                                           "The heading must be Correct.", None, paths)
+
+        with self._studio(web_verifier=verify) as (service, wid), patch("hivo.desktop.runtime_service.OllamaClient", return_value=Local()):
+            sid = service.create_session(wid)["session_id"]
+            self._turn(service, sid, "Create page.html with the requested heading.")
+            state = self._wait(service, sid, "verified", "failed")
+            self.assertEqual((state["run"]["status"], checks), ("verified", [candidate, repaired]))
+            self.assertEqual(state["messages"][-1]["token_usage"], TokenUsage(16, 7, 23, cached_tokens=5).to_dict())
+            self.assertEqual((self.workspace / "page.html").read_bytes(), repaired.encode())
 
     def _workspace_bytes(self):
         return {p.relative_to(self.workspace): p.read_bytes() for p in self.workspace.rglob("*") if p.is_file()}
@@ -474,7 +725,7 @@ class OrchCodeBridgeTests(unittest.TestCase):
             probe.assert_called_once_with(base + "/models", None, timeout=6)
 
     def test_hybrid_worker_keeps_its_scope_when_finishing_without_target_metadata(self):
-        run = SimpleNamespace(run_id="run_fixture", state={"active_agents": {}}, dispatch=0)
+        run = SimpleNamespace(run_id="run_fixture", state={"active_agents": {}}, dispatch=0, api_key=None)
         with (
             self._studio() as (service, _),
             patch.object(service, "_save"),
@@ -486,21 +737,69 @@ class OrchCodeBridgeTests(unittest.TestCase):
                       if kind == "agent.status" and payload["agent_id"] == "worker:1"]
             self.assertEqual([row["status"] for row in events], ["active", "cancelled"])
             self.assertEqual(events[-1], run.state["active_agents"]["worker:1"])
+            self.assertEqual(events[-1]["changed_files"], [])
             for row in events:
                 self.assertEqual((row["parent_id"], row["depth"], row["kind"], row["target_files"]),
                                  ("orchestrator", 1, "worker", ["calc.py", "test_calc.py"]))
 
+    def test_checkpoint_retains_later_approved_targets_on_the_same_run(self):
+        paths_to_content = {"first.txt": "First output", "second.txt": "Second output"}
+        dispatches = iter(paths_to_content)
+
+        class Planner:
+            def chat(self, messages, **kwargs):
+                if (rel := next(dispatches, None)) is None:
+                    return ModelResponse(content="Files written.", finish_reason="stop")
+                return _tool_call("dispatch_worker", target_files=[rel], task=f"Write {rel}")
+
+        class Worker:
+            def chat(self, messages, **kwargs):
+                if messages[-1]["role"] == "tool":
+                    return ModelResponse(content="File written.", finish_reason="stop")
+                rel = next(rel for rel in paths_to_content if f"Write {rel}" in messages[-1]["content"])
+                return _tool_call("write_file", path=rel, content=paths_to_content[rel])
+
+        with self._studio(orchestrator_client_factory=Planner, worker_client_factory=Worker) as (service, wid):
+            sid = service.create_session(wid)["session_id"]
+            self._turn(service, sid, "Create first.txt.")
+            waiting = self._wait(service, sid, "waiting_approval", "failed")
+            first, = waiting["checkpoints"]
+            self.assertEqual(first["files"], ["first.txt"])
+            approval, = waiting["approvals"]
+            self.assertEqual((approval["target_type"], approval["target_files"]), ("scope_expansion", ["second.txt"]))
+            self.assertFalse((self.workspace / "second.txt").exists())
+            service.resolve_approval(sid, approval["approval_id"], {"decision": "approve"})
+            state = self._wait(service, sid, "verified", "failed")
+            self.assertEqual(state["run"]["stopping_boundary"], "verification_failed")
+            checkpoint, = state["checkpoints"]
+            self.assertEqual((checkpoint["checkpoint_id"], checkpoint["files"]), (first["checkpoint_id"], list(paths_to_content)))
+            events = next(service.event_batches(sid, 0, ephemeral_after=0, stop=lambda: False))
+            updates = [event["payload"] for event in events if event["type"] == "checkpoint.created"]
+            self.assertEqual([(event["checkpoint_id"], event["files"]) for event in updates], [
+                (checkpoint["checkpoint_id"], ["first.txt"]), (checkpoint["checkpoint_id"], list(paths_to_content)),
+            ])
+            self.assertEqual({rel: (self.workspace / rel).read_text() for rel in paths_to_content}, paths_to_content)
+            agents = {node["agent_id"]: node for node in state["active_agents"]}
+            self.assertEqual(agents["worker:2"]["changed_files"], ["second.txt"])
+        with MiniHivoDesktopService(self.base / "appdata") as reopened:
+            self.assertEqual(reopened.get_session(sid)["checkpoints"], [checkpoint])
+
     def test_swarm_emits_live_nested_nodes_and_recovers_from_a_catch(self):
         source = b"def double(value):\n    return value * 2\n"
+        combined = b"from calc import double\n\ndef total(a, b):\n    return double(a + b)\n"
         replies = deque([
             json.dumps({"browser_entry": None, "modules": [
                 {"path": "calc.py", "responsibility": "Double an integer.", "deps": [], "is_cli": False},
+                {"path": "combined.py", "responsibility": "Double the sum of two integers.", "deps": ["calc.py"], "is_cli": False},
             ]}),
             "- Export double(value) returning its input doubled.",
             "```python\ndef double(value)\n    return value * 2\n```",
             f"```python\n{source.decode()}```",
             "```python\nfrom calc import double\nassert double(-3) == -6\n```",
-            "```python\nfrom calc import double\nassert double(0) == 0\n```",
+            "- Use double to double the sum of both inputs.",
+            f"```python\n{combined.decode()}```",
+            "```python\nfrom combined import total\nassert total(1, 2) == 6\n```",
+            "```python\nfrom calc import double\nfrom combined import total\nassert total(2, 3) == double(5)\n```",
         ])
         started, release = threading.Event(), threading.Event()
         caught_events = []
@@ -513,7 +812,7 @@ class OrchCodeBridgeTests(unittest.TestCase):
                         raise TimeoutError("Test did not release the planner.")
                 reply = replies.popleft()
                 on_text_delta(reply)
-                return ModelResponse(content=reply, finish_reason="stop")
+                return ModelResponse(content=reply, finish_reason="stop", usage=TokenUsage(2, 1, 3, cached_tokens=1))
 
         def swarm(*args, **kwargs):
             forward = kwargs.pop("event_callback")
@@ -535,8 +834,8 @@ class OrchCodeBridgeTests(unittest.TestCase):
         with self._studio(worker_client_factory=Worker, sandbox_executor=LocalSubprocessSandboxExecutor(python_executable=sys.executable),
                           python_verifier=verify) as (service, wid), patch("hivo.desktop.runtime_service.run_local_swarm", side_effect=swarm):
             sid = service.create_session(wid, "OrchCode")["session_id"]
-            service.submit_turn(sid, {"message": "Build calc.py with double(value) returning twice its input.",
-                                      "mode": "swarm", "client_message_id": "bridge"})
+            self._turn(service, sid, "Build calc.py with double(value) and combined.py with total(a, b) returning twice their sum.",
+                       mode="swarm")
             try:
                 self.assertTrue(started.wait(5))
                 agents = {node["agent_id"]: node for node in service.get_session(sid)["active_agents"]}
@@ -552,12 +851,15 @@ class OrchCodeBridgeTests(unittest.TestCase):
                 time.sleep(0.02)
             self.assertEqual(state["run"]["status"], "verified", state["run"])
             self.assertEqual((self.workspace / "calc.py").read_bytes(), source)
+            self.assertEqual((self.workspace / "combined.py").read_bytes(), combined)
             self.assertFalse(replies)
+            self.assertEqual(state["messages"][-1]["token_usage"], TokenUsage(18, 9, 27, cached_tokens=9).to_dict())
             events = next(service.event_batches(sid, 0, ephemeral_after=0, stop=lambda: False))
             payloads = [event["payload"] for event in events if event["type"] == "agent.status"]
             for node_id, parent, depth, role in (
                 ("swarm:planner", "orchestrator", 1, "specialist"),
                 ("swarm:worker:calc.py", "swarm:planner", 2, "worker"),
+                ("swarm:worker:combined.py", "swarm:planner", 2, "worker"),
                 ("swarm:falsifier", "orchestrator", 1, "specialist"),
                 ("swarm:integration", "orchestrator", 1, "gate"),
                 ("swarm:verifier", "orchestrator", 1, "gate"),
@@ -571,6 +873,17 @@ class OrchCodeBridgeTests(unittest.TestCase):
             self.assertTrue(all(row["target_files"] == ["calc.py"] for row in worker_records))
             self.assertTrue(any(event == "layer_catch" and data["layer"] == "layer1_syntax" for event, data in caught_events))
             self.assertTrue(any(row.get("summary") and row["status"] == "active" for row in worker_records[1:]))
+            self.assertEqual({row["agent_id"] for row in payloads}, {
+                "orchestrator", "swarm:planner", "swarm:worker:calc.py", "swarm:worker:combined.py",
+                "swarm:falsifier", "swarm:integration", "swarm:verifier",
+            })
+            self.assertTrue(all(not row.get("changed_files") for row in worker_records[:-1]))
+            self.assertEqual(worker_records[-1]["changed_files"], ["calc.py"])
+            self.assertEqual({node["agent_id"]: node.get("changed_files") for node in state["active_agents"]
+                              if node.get("kind") == "worker"},
+                             {"swarm:worker:calc.py": ["calc.py"], "swarm:worker:combined.py": ["combined.py"]})
+            self.assertTrue(all(event["payload"]["agent_id"].startswith("swarm:")
+                                for event in events if event["type"] == "message.delta"))
 
     def test_runtime_modules_import_without_facade_dependencies_or_cycles(self):
         package = "hivo.desktop"
@@ -790,6 +1103,33 @@ class DesktopEdgeCaseUnitTests(unittest.TestCase):
         self.workspace = self.base / "workspace"
         self.workspace.mkdir(parents=True)
         self.addCleanup(shutil.rmtree, self.base, ignore_errors=True)
+
+    def test_desktop_adapters_use_core_without_weakening_validation(self):
+        sensitive = 'api_key: fixture-value\r\npublic'
+        with patch.object(redaction, "redact_sensitive_text", wraps=redaction.redact_sensitive_text) as redact:
+            self.assertEqual(redact_sensitive_text(sensitive), 'api_key: [REDACTED]\r\npublic')
+            redact.assert_called_once_with(sensitive)
+        self.assertIsInstance(_VisibleText(lambda _: None), redaction.StreamVisibleFilter)
+        with patch.object(paths, "validate_safe_relative_path", wraps=paths.validate_safe_relative_path) as validate:
+            self.assertEqual(_path(self.workspace, "example.py"), self.workspace / "example.py")
+            validate.assert_called_once_with(self.workspace, "example.py")
+            with self.assertRaises(ServiceError) as rejected:
+                _path(self.workspace, "nested/.env")
+            self.assertEqual(rejected.exception.status, 403)
+        with patch.object(endpoints, "normalize_ollama_loopback_url", wraps=endpoints.normalize_ollama_loopback_url) as normalize:
+            self.assertEqual(model_discovery._local_worker_url("http://localhost:011434/"), "http://127.0.0.1:11434")
+            normalize.assert_called_once_with("http://localhost:011434/")
+            with self.assertRaises((ServiceError, ValueError)):
+                model_discovery._local_worker_url("http://localhost:11434?")
+        presets = model_discovery._cloud_presets()
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "environment-fixture", "HIVO_CLOUD_API_KEY": ""}):
+            with patch.object(endpoints, "resolve_preset_api_key", wraps=endpoints.resolve_preset_api_key) as resolve:
+                self.assertIsNone(model_discovery.endpoint_key("openai", "https://example.invalid/v1", presets=presets, keys={}))
+                resolve.assert_called_once_with("openai", base_url="https://example.invalid/v1", in_memory_secrets=None)
+        with patch.object(endpoints, "build_models_endpoint_url", wraps=endpoints.build_models_endpoint_url) as build:
+            self.assertEqual(model_discovery._openai_model_list_url("https://example.invalid/api"),
+                             "https://example.invalid/api/v1/models")
+            build.assert_called_once_with("https://example.invalid/api")
 
     @staticmethod
     def _visible(chunks):

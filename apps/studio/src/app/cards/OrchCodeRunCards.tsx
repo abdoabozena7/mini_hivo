@@ -1,4 +1,4 @@
-import { Bot, ChevronDown, ChevronRight, FileText, Globe } from "lucide-react";
+import { Bot, ChevronDown, ChevronRight, FileText, Globe, RotateCcw } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import type { CSSProperties } from "react";
 import type { AgentRuntimeSession, PatchChangeStats } from "@hivo/protocol";
@@ -12,7 +12,7 @@ import type {
   ApprovalAndClarificationCardsProps, PendingClarification,
 } from "../../features/activity/ApprovalAndClarificationCards";
 import { VerificationBadge } from "../../features/activity/TodoPlanView";
-import type { JsonObject } from "../../protocol/types";
+import type { JsonObject, RunStatus } from "../../protocol/types";
 import type { ActivityStreamItem } from "../activityStream";
 import { buildReasoningTimeline, isArabicReasoningSession } from "../reasoningTimeline";
 import type { ReasoningTimelineItem } from "../reasoningTimeline";
@@ -39,7 +39,7 @@ export function DecisionCards({ clarifications, ...props }: DecisionCardsProps) 
     <>
       <ApprovalAndClarificationCards {...props} clarification={first} />
       {rest.map((clarification) => <ApprovalAndClarificationCards key={clarification.clarification_id}
-        clarification={clarification} onClarify={props.onClarify} />)}
+        clarification={clarification} onClarify={props.onClarify} clarificationProgress={props.clarificationProgress} />)}
     </>
   );
 }
@@ -57,15 +57,15 @@ export function PrimaryActionCard({ session, approvalProps, showInlineApprovals,
       <ActionCard title={approvalProps.clarifications.length ? "Plan clarification needed" : "Review required"}
         message="The run is waiting for your decision." actions={showInlineApprovals
           ? <DecisionCards {...approvalProps} />
-          : <button type="button" onClick={onOpenApprovals}>Review pending requests</button>} />
+          : <button type="button" className="primary-button" onClick={onOpenApprovals}>Review pending requests</button>} />
     );
   }
   if (session.nextAction?.kind !== "preview_ready") return null;
   return (
     <ActionCard title="Preview available" message={session.nextAction.message} actions={
       <>
-        <button type="button" onClick={onOpenPreview}><Globe size={14} /> Open preview</button>
-        <button type="button" onClick={onOpenActivity}>Details</button>
+        <button type="button" className="primary-button" onClick={onOpenPreview}><Globe size={14} /> Open preview</button>
+        <button type="button" className="orch-button" onClick={onOpenActivity}>Details</button>
       </>
     } />
   );
@@ -86,53 +86,53 @@ export function DrawerSection({
   );
 }
 
-export function SessionTruthStrip({
-  session,
-  connectionState,
-  sseState,
-  lastEventAt
-}: {
+export function SessionTruthStrip({ session, connectionState, sseState, lastEventAt, runStatus }: {
   session: AgentRuntimeSession;
-  connectionState: "connected" | "disconnected";
+  connectionState: StreamStatus;
   sseState: StreamStatus;
   lastEventAt?: string;
+  runStatus?: RunStatus;
 }) {
   const provider = session.providerTelemetry;
   const certification = getProviderCertification(provider);
   const reasoning = getReasoningTraceSummary(session);
-  const status = sessionStatusTruth(session);
+  const trace = session.latestDecisionPipeline?.reasoningTrace;
+  const status = runStatus === "cancelled" ? { label: "Run cancelled", kind: "blocked" } : sessionStatusTruth(session);
+  const verdict = session.verificationResult?.status ?? reasoning.verifierVerdict;
   return (
     <section className={`thread-status-row ${status.kind}`}>
       <div className="thread-status-head">
         <div className={`thread-status-dot ${status.kind}`} />
-        <div>
-          <strong>{status.label}</strong>
-          <span>{humanizeRuntimeStatus(sseState)}</span>
-        </div>
+        <strong>{status.label}</strong>
       </div>
       <div className="thread-status-meta">
-        <span>Runtime {connectionState === "connected" ? "connected" : "disconnected"}</span>
+        <span>Runtime {humanizeRuntimeStatus(connectionState)}</span>
         <span>SSE {humanizeRuntimeStatus(sseState)}</span>
         <span>Last event {formatOptionalTimestamp(lastEventAt)}</span>
-        <span title={session.workspacePath}>Workspace {pathBasename(session.workspacePath)}</span>
-        <span>Provider {provider?.activeProviderSource ?? session.activeProviderSource ?? "unknown"}</span>
-        <span>Model {certification.authorModel}</span>
-        <span>Router {certification.routerModel}</span>
         <span>Certification {certification.status}</span>
-        <span>Gates {certification.certifiedGates.join(", ") || "none"}</span>
-        <span>Runtime Calls {provider?.providerRequestCount ?? 0}</span>
-        <span>Reasoning {provider?.reasoningAttempts ?? 0}</span>
-        <span>Repairs {provider?.repairAttempts ?? 0}</span>
-        <span>Tools {reasoning.toolRounds}</span>
-        <span>Evidence {reasoning.evidenceCount}</span>
-        <span>Gain {reasoning.informationGain}</span>
-        <span>Stagnant {reasoning.stagnantRounds}</span>
-        <span>Omitted {reasoning.contextOmissions}</span>
-        <span>Verifier {reasoning.verifierVerdict}</span>
-        <span>Final {provider?.finalResponseSource ?? "none"}</span>
-        {provider?.lastError ? <span>Error {truncateLabel(provider.lastError, 64)}</span> : null}
-        {provider?.lastFailure ? <span title={provider.lastFailure.responseExcerpt}>Failure {describeProviderFailure(provider.lastFailure)}</span> : null}
+        <span>Verifier {humanizeRuntimeStatus(verdict)}</span>
       </div>
+      <details className="truth-strip-more">
+        <summary>Telemetry</summary>
+        <div className="thread-status-meta truth-strip-counters">
+          <span title={session.workspacePath}>Workspace {pathBasename(session.workspacePath)}</span>
+          <span>Provider {provider?.activeProviderSource ?? session.activeProviderSource ?? "unknown"}</span>
+          <span>Model {certification.authorModel}</span>
+          <span>Router {certification.routerModel}</span>
+          <span>Gates {certification.certifiedGates.join(", ") || "none"}</span>
+          <span>Runtime Calls {provider?.providerRequestCount ?? "not reported"}</span>
+          <span>Reasoning {provider?.reasoningAttempts ?? "not reported"}</span>
+          <span>Repairs {provider?.repairAttempts ?? "not reported"}</span>
+          <span>Tools {trace ? reasoning.toolRounds : "not reported"}</span>
+          <span>Evidence {trace ? reasoning.evidenceCount : "not reported"}</span>
+          <span>Gain {trace ? reasoning.informationGain : "not reported"}</span>
+          <span>Stagnant {trace ? reasoning.stagnantRounds : "not reported"}</span>
+          <span>Omitted {trace ? reasoning.contextOmissions : "not reported"}</span>
+          <span>Final {provider?.finalResponseSource ?? "none"}</span>
+          {provider?.lastError ? <span>Error {truncateLabel(provider.lastError, 64)}</span> : null}
+          {provider?.lastFailure ? <span title={provider.lastFailure.responseExcerpt}>Failure {describeProviderFailure(provider.lastFailure)}</span> : null}
+        </div>
+      </details>
     </section>
   );
 }
@@ -310,7 +310,7 @@ export function CurrentStepCard({
         <span>{describeVerificationState(session)}</span>
       </div>
       <div className="command-actions">
-        <button onClick={onOpenActivity}>{canReconnect ? "Open details" : "Show details"}</button>
+        <button type="button" className="orch-button" onClick={onOpenActivity}>{canReconnect ? "Open details" : "Show details"}</button>
       </div>
     </section>
   );
@@ -492,22 +492,39 @@ export function CompactCommandCallout({
       </div>
       <p>{pendingRequest?.reason}</p>
       <div className="command-actions">
-        <button onClick={onOpenActivity}>Show command details</button>
+        <button type="button" className="orch-button" onClick={onOpenActivity}>Show command details</button>
       </div>
     </section>
   );
 }
 
-export function CompactOutcomeCallout({
-  session,
-  onOpenPreview,
-  onOpenFileReference
-}: {
+export function CompactOutcomeCallout({ session, runStatus, showPreviewAction = true, onOpenPreview, onOpenFileReference, onRetry, retryDisabled }: {
   session: AgentRuntimeSession;
+  runStatus?: RunStatus;
+  showPreviewAction?: boolean;
   onOpenPreview: () => void;
   onOpenFileReference: (reference: FileReference) => void | Promise<void>;
+  onRetry?: () => void;
+  retryDisabled?: boolean;
 }) {
-  if (session.nextAction?.kind === "preview_ready") {
+  const cancelled = runStatus === "cancelled";
+  const failed = session.status === "failed" || session.status === "failed_provider";
+  if (cancelled || failed || session.status === "blocked") {
+    return (
+      <section className={`thread-callout ${failed && !cancelled ? "failed" : "blocked"}`}>
+        <div className="thread-callout-header">
+          <strong>{cancelled ? "Run cancelled" : failed ? "Needs review" : "Needs attention"}</strong>
+          <span>{humanizeRuntimeStatus(cancelled ? "cancelled" : session.status)}</span>
+        </div>
+        <p>{session.runSummary?.summary ?? (cancelled ? "The run was cancelled." : failed ? "The run could not complete." : "The run needs your input.")}</p>
+        {onRetry && <div className="command-actions">
+          <button type="button" className="primary-button" onClick={onRetry} disabled={retryDisabled}><RotateCcw size={14} /> Retry last request</button>
+        </div>}
+      </section>
+    );
+  }
+
+  if (showPreviewAction && session.nextAction?.kind === "preview_ready") {
     return (
       <section className="thread-callout completed">
         <div className="thread-callout-header">
@@ -516,7 +533,7 @@ export function CompactOutcomeCallout({
         </div>
         <p>{session.nextAction.message}</p>
         <div className="command-actions">
-          <button onClick={onOpenPreview}>Open preview</button>
+          <button type="button" className="primary-button" onClick={onOpenPreview}>Open preview</button>
         </div>
       </section>
     );
@@ -524,9 +541,7 @@ export function CompactOutcomeCallout({
 
   if (session.status === "completed" && session.runSummary?.summary) {
     const latestAssistantMessage = [...session.messages].reverse().find((message) => message.role === "assistant")?.content ?? "";
-    if (isProbablyDuplicateOutcomeSummary(session.runSummary.summary, latestAssistantMessage)) {
-      return null;
-    }
+    if (isProbablyDuplicateOutcomeSummary(session.runSummary.summary, latestAssistantMessage)) return null;
     return (
       <section className="thread-callout completed">
         <div className="thread-callout-header">
@@ -534,19 +549,6 @@ export function CompactOutcomeCallout({
           <span>{describeVerificationState(session)}</span>
         </div>
         <MessageMarkdown text={session.runSummary.summary} workspacePath={session.workspacePath} onOpenFileReference={onOpenFileReference} />
-      </section>
-    );
-  }
-
-  const failed = session.status === "failed" || session.status === "failed_provider";
-  if ((session.status === "blocked" || failed) && session.runSummary?.summary) {
-    return (
-      <section className={`thread-callout ${failed ? "failed" : "blocked"}`}>
-        <div className="thread-callout-header">
-          <strong>{failed ? "Needs review" : "Needs attention"}</strong>
-          <span>{humanizeRuntimeStatus(session.status)}</span>
-        </div>
-        <p>{session.runSummary.summary}</p>
       </section>
     );
   }
@@ -633,12 +635,10 @@ export function ProjectKnowledgeTreePanel({ session }: { session: AgentRuntimeSe
   );
 }
 
-export function RunResultCard({
-  session,
-  onOpenPreview
-}: {
+export function RunResultCard({ session, onOpenPreview, showPreviewAction = true }: {
   session: AgentRuntimeSession;
   onOpenPreview: () => void;
+  showPreviewAction?: boolean;
 }) {
   const latestExecution = session.commandExecutions.at(-1);
   if (!latestExecution && !session.previewRecommendation) return null;
@@ -673,12 +673,12 @@ export function RunResultCard({
           <>
             <div className="summary-line compact">Preview target: {session.previewRecommendation.target}</div>
             <div className="summary-line compact">Preview state: Prepared for review only. It does not open until you choose to launch it.</div>
-            <div className="command-actions">
-              <button onClick={() => onOpenPreview()}>
+            {showPreviewAction && <div className="command-actions">
+              <button type="button" className="primary-button" onClick={onOpenPreview}>
                 <Globe size={14} />
                 Open preview
               </button>
-            </div>
+            </div>}
           </>
         ) : null}
       </div>
@@ -708,8 +708,8 @@ export function CodeChangesCard({
           </span>
         </div>
         <div className="command-actions">
-          <button onClick={onOpenDiff}>Review changes</button>
-          <button onClick={onOpenActivity}>Open file list</button>
+          <button type="button" className="orch-button" onClick={onOpenDiff}>Review changes</button>
+          <button type="button" className="orch-button" onClick={onOpenActivity}>Open file list</button>
         </div>
       </div>
       <div className="changed-file-list">

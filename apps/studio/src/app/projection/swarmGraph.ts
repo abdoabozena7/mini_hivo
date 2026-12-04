@@ -1,7 +1,7 @@
 import type {
   AgentLifecycleStage, AgentRun, AgentRunStatus, AgentRuntimeActivityProjection, AgentRuntimeSwarmNode,
   AgentRuntimeSwarmNodeKind, AgentRuntimeSwarmNodeStatus, AgentRuntimeSwarmState, AgentWorkStatus, ApprovalRecord,
-  OrchestrationState, RunSummary, RuntimeProgressStatus, TaskGraph, TaskNode, WorkOrder,
+  OrchestrationState, RuntimeProgressStatus, TaskGraph, TaskNode, WorkOrder,
 } from "@hivo/protocol";
 import { accessProfileDefaults } from "@hivo/protocol";
 import type { AgentActivity } from "../../api/client";
@@ -22,6 +22,8 @@ const SWARM_KINDS: ReadonlySet<string> = new Set<AgentRuntimeSwarmNodeKind>([
   "goal_keeper", "collector", "task_agent", "repair_agent",
 ]);
 const NON_AGENT_KINDS: ReadonlySet<AgentRuntimeSwarmNodeKind> = new Set(["group", "work_item"]);
+// Only agents that write files can have changed the files they target.
+const WRITER_KINDS: ReadonlySet<AgentRuntimeSwarmNodeKind> = new Set(["worker", "executor", "repair_agent", "task_agent"]);
 
 // Roles of the local 5-layer swarm, mapped onto the kinds the dock knows how to draw.
 const ROLE_KINDS: Record<string, AgentRuntimeSwarmNodeKind> = {
@@ -33,6 +35,8 @@ const ROLE_KINDS: Record<string, AgentRuntimeSwarmNodeKind> = {
 interface SwarmStage {
   id: string;
   label: string;
+  /** What the stage does; a stage's objective stays this while its reported action and summary change. */
+  purpose: string;
   kind: AgentRuntimeSwarmNodeKind;
   parent: string;
   roles: readonly string[];
@@ -41,17 +45,33 @@ interface SwarmStage {
 
 // Mirrors the stage nodes the local swarm reports live, so a recorded run without them can be rebuilt from its check.
 const SWARM_STAGES: readonly SwarmStage[] = [
-  { id: "swarm:planner", label: "Layer 1 · Decomposer", kind: "specialist", parent: ORCHESTRATOR_NODE_ID,
-    roles: ["topology_planner", "interface_architect", "spec_checklist"], layers: [] },
-  { id: "swarm:worker", label: "Layer 2 · Worker", kind: "worker", parent: "swarm:planner",
+  { id: "swarm:planner", label: "Layer 1 · Decomposer", purpose: "Planning the project topology", kind: "specialist",
+    parent: ORCHESTRATOR_NODE_ID, roles: ["topology_planner", "interface_architect", "spec_checklist"], layers: [] },
+  { id: "swarm:worker", label: "Layer 2 · Worker", purpose: "Drafting and checking the module", kind: "worker", parent: "swarm:planner",
     roles: ["leaf_builder", "diagnostic_repair"], layers: ["layer1_syntax", "layer2_linker"] },
-  { id: "swarm:falsifier", label: "Layer 3 · Falsifier", kind: "specialist", parent: ORCHESTRATOR_NODE_ID,
+  { id: "swarm:falsifier", label: "Layer 3 · Falsifier", purpose: "Probing candidate edge cases", kind: "specialist",
+    parent: ORCHESTRATOR_NODE_ID,
     roles: ["adversarial_falsifier", "function_falsifier", "failure_arbitrator", "root_cause_diagnostician"], layers: ["layer4_falsifier"] },
-  { id: "swarm:integration", label: "Layer 4.5 · Integration", kind: "gate", parent: ORCHESTRATOR_NODE_ID,
-    roles: ["integration_verifier"], layers: ["layer4_5_integration"] },
-  { id: "swarm:verifier", label: "Layer 5 · Verifier", kind: "gate", parent: ORCHESTRATOR_NODE_ID,
-    roles: ["browser_interaction_author"], layers: ["layer3_sandbox", "layer5_browser"] },
+  { id: "swarm:integration", label: "Layer 4.5 · Integration", purpose: "Checking cross-module behavior", kind: "gate",
+    parent: ORCHESTRATOR_NODE_ID, roles: ["integration_verifier"], layers: ["layer4_5_integration"] },
+  { id: "swarm:verifier", label: "Layer 5 · Verifier", purpose: "Checking the project in the sandbox", kind: "gate",
+    parent: ORCHESTRATOR_NODE_ID, roles: ["browser_interaction_author"], layers: ["layer3_sandbox", "layer5_browser"] },
 ];
+
+/** The stage a node id belongs to: `swarm:planner`, or a per-module id such as `swarm:worker:calc_core.py`. */
+const stageOf = (id: string) => SWARM_STAGES.find((stage) => id === stage.id || id.startsWith(`${stage.id}:`));
+const isSwarmStageId = (id: string) => id.startsWith("swarm:");
+
+/** A stage's objective is its purpose, plus the module it builds; its reported action and summary change as it runs. */
+function stageObjective(stage: SwarmStage, agentId: string): string {
+  const module = agentId.slice(stage.id.length + 1);
+  return module ? `${stage.purpose}: ${module}` : stage.purpose;
+}
+
+/** The single node that stood for the whole local swarm before its stages reported themselves. */
+const isLocalSwarmWrapper = (agent: AgentActivity) => /^local swarm$/i.test((agent.label ?? agent.name ?? "").trim());
+
+const normalizePath = (path: string) => path.replace(/\\/g, "/").replace(/^\.\//, "");
 
 function numberRecord(value: unknown): Record<string, number> {
   if (value === null || typeof value !== "object" || Array.isArray(value)) return {};
@@ -103,11 +123,46 @@ function makeNode(
   };
 }
 
+/** What the orchestrator took on, stated as its own scope: the run's outcome is the thread's to report, not the node's. */
+function orchestrationScope(goal: string, taskCount: number, agentCount: number): string {
+  if (!agentCount) return taskCount ? `Planned ${taskCount} task(s).` : goal;
+  return taskCount ? `Coordinated ${taskCount} task(s) across ${agentCount} agent(s).` : `Coordinated ${agentCount} agent(s).`;
+}
+
+/** The files and plan tasks each node can be credited with, read from the files that landed in this run and the plan. */
+function ownershipOf(ctx: ProjectionContext) {
+  const landed = new Set(ctx.runLanded.map((diff) => normalizePath(diff.path)));
+  return {
+    /** Explicit per-worker `changed_files` win; otherwise only completed stage writers may infer landed target files. */
+    changedFiles: (kind: AgentRuntimeSwarmNodeKind, status: NodeStatus, targetFiles: readonly string[], reported?: readonly string[]): string[] => unique([
+      ...(reported ?? []),
+      ...(reported === undefined && status === "completed" && WRITER_KINDS.has(kind)
+        ? targetFiles.filter((path) => landed.has(normalizePath(path)))
+        : []),
+    ]),
+    /** The plan tasks whose target files overlap the node's. */
+    workItems: (targetFiles: readonly string[]): string[] => {
+      const owned = new Set(targetFiles.map(normalizePath));
+      return ctx.tasks.filter((task) => task.target_files.some((path) => owned.has(normalizePath(path)))).map((task) => task.task_id);
+    },
+  };
+}
+
+type Ownership = ReturnType<typeof ownershipOf>;
+
+/** A plain chat or inspect turn reports only the orchestrator placeholder, which is not a swarm and must not be drawn as one. */
+function involvesSwarm(ctx: ProjectionContext): boolean {
+  const { routingMode, runId } = ctx.input;
+  const requested = (routingMode === "swarm" || routingMode === "hybrid") && (runId !== null || ctx.status !== "created");
+  return requested || ctx.tasks.length > 0 || ctx.workers.length > 0 || ctx.swarmCheck !== undefined;
+}
+
 /** Rebuilds the agent tree: the orchestrator at the root, reported agents below it, and 5-layer stages the run recorded. */
-export function projectSwarm(ctx: ProjectionContext, runSummary: RunSummary | undefined): AgentRuntimeSwarmState | undefined {
+export function projectSwarm(ctx: ProjectionContext): AgentRuntimeSwarmState | undefined {
+  if (!involvesSwarm(ctx)) return undefined;
   // `ctx.input.agents` is already scoped to the current run by the context builder.
   const { agents, toolRecords, rationaleSteps } = ctx.input;
-  if (!agents.length && !ctx.tasks.length && !ctx.swarmCheck) return undefined;
+  const owned = ownershipOf(ctx);
   const toolsByAgent = new Map<string, ToolRecord[]>();
   for (const tool of toolRecords) {
     if (tool.agent_id) toolsByAgent.set(tool.agent_id, [...(toolsByAgent.get(tool.agent_id) ?? []), tool]);
@@ -122,11 +177,49 @@ export function projectSwarm(ctx: ProjectionContext, runSummary: RunSummary | un
     return { completedWorkItemCount: tools.filter((tool) => tool.status === "completed").length, failureCount: tools.filter((tool) => tool.status === "failed").length };
   };
 
+  const reportedNodes = ctx.workers.map((agent) => {
+    const { kind, nodeKind } = nodeKindOf(agent);
+    const stage = stageOf(agent.agent_id);
+    const status = agentNodeStatus(agent, ctx);
+    const targetFiles = agent.target_files ?? [];
+    const changedFiles = owned.changedFiles(kind, status, targetFiles, agent.changed_files);
+    // A finished stage reports an empty action, so fall through to whatever tool is still running.
+    const action = agent.current_action || currentAction(agent.agent_id);
+    const metrics = metricsFor(agent.agent_id);
+    return makeNode({
+      id: agent.agent_id,
+      parentId: agent.parent_id ?? undefined,
+      kind,
+      ...(nodeKind ? { nodeKind } : {}),
+      name: agent.name ?? agent.label ?? agent.agent_id,
+      role: agent.role ?? "agent",
+      status,
+      objective: stage ? stageObjective(stage, agent.agent_id) : agent.summary ?? agent.current_action ?? agent.detail ?? agent.label ?? agent.agent_id,
+      ...(action ? { currentAction: action } : {}),
+      ...(agent.summary ? { summary: agent.summary } : {}),
+      depth: agent.depth,
+      targetFiles,
+      changedFiles,
+      artifactRefs: [...changedFiles],
+      workItemRefs: owned.workItems(targetFiles),
+      evidenceRefs: (toolsByAgent.get(agent.agent_id) ?? []).map((tool) => tool.tool_call_id),
+      ...(metrics ? { metrics } : {}),
+      updatedAt: agent.updated_at ?? ctx.updatedAt,
+    });
+  });
+  if (ctx.swarmCheck) addSwarmStages(ctx, reportedNodes, owned);
+  // Once the stages report themselves, the node that wrapped the whole swarm only repeats them.
+  const staged = reportedNodes.some((node) => isSwarmStageId(node.id));
+  const wrapperIds = new Set(staged ? ctx.workers.filter(isLocalSwarmWrapper).map((agent) => agent.agent_id) : []);
+  const children = reportedNodes.filter((node) => !wrapperIds.has(node.id));
+  const reportedCount = ctx.workers.length - wrapperIds.size;
+
   const rootAgent = agents.find((agent) => agent.agent_id === ORCHESTRATOR_NODE_ID);
   const goal = ctx.input.plan?.goal || firstLine(ctx.userPrompt) || "Coordinate the run.";
   const lastRationale = rationaleSteps.at(-1)?.summary ?? ctx.input.stepRationale ?? undefined;
   const rootAction = rootAgent?.current_action || currentAction(ORCHESTRATOR_NODE_ID) || (ctx.status === "running" ? lastRationale : undefined);
-  const rootSummary = rootAgent?.summary || runSummary?.summary;
+  const rootSummary = rootAgent?.summary || orchestrationScope(goal, ctx.tasks.length, children.filter((node) => !NON_AGENT_KINDS.has(node.kind)).length);
+  const landedPaths = ctx.landed.map((diff) => diff.path);
   const root = makeNode({
     id: ORCHESTRATOR_NODE_ID,
     kind: "coordinator",
@@ -136,10 +229,11 @@ export function projectSwarm(ctx: ProjectionContext, runSummary: RunSummary | un
     objective: goal,
     depth: 0,
     ...(rootAction ? { currentAction: rootAction } : {}),
-    ...(rootSummary ? { summary: rootSummary } : {}),
+    summary: rootSummary,
     ...(ctx.userPrompt ? { taskPrompt: ctx.userPrompt, originalGoal: ctx.userPrompt } : {}),
     targetFiles: unique(ctx.tasks.flatMap((task) => task.target_files)),
-    changedFiles: ctx.landed.map((diff) => diff.path),
+    changedFiles: landedPaths,
+    artifactRefs: [...landedPaths],
     workItemRefs: ctx.tasks.map((task) => task.task_id),
     ...(ctx.tasks.length ? { metrics: {
       completedWorkItemCount: ctx.tasks.filter((task) => taskPhase(task) === "done").length,
@@ -147,33 +241,8 @@ export function projectSwarm(ctx: ProjectionContext, runSummary: RunSummary | un
     } } : {}),
     updatedAt: rootAgent?.updated_at ?? ctx.updatedAt,
   });
+  const nodes: AgentRuntimeSwarmNode[] = [root, ...children];
 
-  const reported = agents.filter((agent) => agent.agent_id !== ORCHESTRATOR_NODE_ID);
-  const nodes: AgentRuntimeSwarmNode[] = [root, ...reported.map((agent) => {
-    const { kind, nodeKind } = nodeKindOf(agent);
-    const action = agent.current_action ?? currentAction(agent.agent_id);
-    const metrics = metricsFor(agent.agent_id);
-    return makeNode({
-      id: agent.agent_id,
-      parentId: agent.parent_id ?? undefined,
-      kind,
-      ...(nodeKind ? { nodeKind } : {}),
-      name: agent.name ?? agent.label ?? agent.agent_id,
-      role: agent.role ?? "agent",
-      status: agentNodeStatus(agent, ctx),
-      objective: agent.summary ?? agent.current_action ?? agent.detail ?? agent.label ?? agent.agent_id,
-      ...(action ? { currentAction: action } : {}),
-      ...(agent.summary ? { summary: agent.summary } : {}),
-      depth: agent.depth,
-      targetFiles: agent.target_files ?? [],
-      evidenceRefs: (toolsByAgent.get(agent.agent_id) ?? []).map((tool) => tool.tool_call_id),
-      ...(metrics ? { metrics } : {}),
-      updatedAt: agent.updated_at ?? ctx.updatedAt,
-    });
-  })];
-  if (ctx.swarmCheck) addSwarmStages(ctx, nodes);
-
-  const children = nodes.slice(1);
   const byId = new Map(nodes.map((node) => [node.id, node]));
   const parents = new Map(children.map(({ id, parentId }) => [id, parentId && parentId !== id && byId.has(parentId) ? parentId : root.id]));
   // Repair cycles before inferring depths, including links to synthesized stages.
@@ -209,7 +278,7 @@ export function projectSwarm(ctx: ProjectionContext, runSummary: RunSummary | un
     sessionId: ctx.sessionId,
     generatedAt: ctx.updatedAt,
     ...(ctx.input.runId ? { swarmRunId: ctx.input.runId } : {}),
-    source: ctx.swarmCheck ? (reported.length ? "mixed" : "provider_backed_swarm") : "orchestration",
+    source: ctx.swarmCheck ? (reportedCount ? "mixed" : "provider_backed_swarm") : "orchestration",
     maxSupportedLogicalAgents: Math.max(SWARM_CAPACITY, agentNodes.length),
     effectiveTotalLogicalAgents: agentNodes.length,
     activeAgentCount: count("running"),
@@ -230,7 +299,7 @@ export function projectSwarm(ctx: ProjectionContext, runSummary: RunSummary | un
 }
 
 /** Adds the 5-layer stage nodes the check proves ran but no agent report described, and enriches the ones that exist. */
-function addSwarmStages(ctx: ProjectionContext, nodes: AgentRuntimeSwarmNode[]): void {
+function addSwarmStages(ctx: ProjectionContext, nodes: AgentRuntimeSwarmNode[], owned: Ownership): void {
   const { roleCalls, layerCatches } = checkDetails(ctx.swarmCheck);
   const modules = ctx.swarmCheck?.artifacts ?? [];
   const byId = new Map(nodes.map((node) => [node.id, node]));
@@ -248,12 +317,14 @@ function addSwarmStages(ctx: ProjectionContext, nodes: AgentRuntimeSwarmNode[]):
       ? modules.map((path) => ({ id: `swarm:worker:${path}`, targetFiles: [path] }))
       : [{ id: stage.id, targetFiles: [] as string[] }];
     for (const entry of created) {
+      const changedFiles = owned.changedFiles(stage.kind, "completed", entry.targetFiles);
       const node = makeNode({
         id: entry.id, parentId: stage.parent, kind: stage.kind, nodeKind: stage.id.replace("swarm:", ""), name: stage.label,
         role: stage.kind === "worker" ? "worker" : stage.kind, status: "completed",
         objective: `${stage.label}: ${stage.roles.filter((role) => roleCalls[role]).map(humanize).join(", ") || "layer checks"}.`,
         summary: calls ? `${plural(calls, "role call")}${catches ? `, ${plural(catches, "defect")} caught` : ""}.` : `${plural(catches, "defect")} caught.`,
-        targetFiles: entry.targetFiles, ...(created.length === 1 ? { metrics } : {}), updatedAt: ctx.updatedAt,
+        targetFiles: entry.targetFiles, changedFiles, artifactRefs: [...changedFiles], workItemRefs: owned.workItems(entry.targetFiles),
+        ...(created.length === 1 ? { metrics } : {}), updatedAt: ctx.updatedAt,
       });
       nodes.push(node);
       byId.set(node.id, node);

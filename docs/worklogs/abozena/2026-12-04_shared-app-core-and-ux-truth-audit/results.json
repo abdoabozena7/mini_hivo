@@ -1,0 +1,125 @@
+{
+  "meta": {
+    "type": "live-model end-to-end (TUI runner, Desktop API runner, real Chromium GUI x4 runs), sanitized derivative of the retained raw runs",
+    "date": "2026-12-04",
+    "author": "abozena",
+    "branch": "feat/unified-core-and-ux-polish",
+    "tested_revision": "55dcfeac16715c1ca8cb248c08a80ced48451a52+uncommitted-working-tree",
+    "sanitization": "Raw results, screenshots, SQLite state, JSONL traces and generated workspaces stay in gitignored output/. Host paths, PIDs, session/run/workspace IDs and server-side timestamps were dropped; generated files are identified by SHA-256 of their bytes. Arabic prompts are identified by language only (the raw metrics carry a text-encoding artifact in them).",
+    "worker_model": "qwen2.5-coder:3b",
+    "cloud_provider": null,
+    "ollama_base_url": "http://127.0.0.1:11434",
+    "latency_definitions": {
+      "desktop_first_token_latency_ms": "From turn submission to the first observed nonempty desktop SSE message.delta.",
+      "gui_first_stream_visible_ms": "Browser clock from the Enter keydown submitting the prompt to the first nonempty streaming assistant bubble in the Studio conversation.",
+      "gui_verified_complete_ms": "Browser clock from the same submission to the toolbar run status becoming 'verified'."
+    },
+    "host_telemetry": "GPU residency was not sampled during these runs; latencies are not a product KPI.",
+    "offline_checks": {
+      "python_gate": {"command": "python scripts/check.py", "outcome": "979 tests, OK, 6 skipped; worklog check passed", "class": "unit / integration / controlled functional / regression"},
+      "tui_scope": {"command": "python scripts/check.py --tui", "outcome": "61 tests, OK", "class": "unit / controlled functional"},
+      "app_core_parity": {"command": "python -m unittest tests.test_app_core_parity", "outcome": "51 tests, OK", "class": "unit / static analysis"},
+      "vitest": {"command": "python scripts/check.py --studio", "outcome": "315 passed in 13 files", "class": "unit"},
+      "cargo": {"command": "cargo test --manifest-path apps/studio/src-tauri/Cargo.toml", "outcome": "22 passed, 0 failed", "class": "unit"}
+    },
+    "runs": {
+      "tui_appcore_verified": {
+        "output_dir": "output/tui-live-appcore-verified",
+        "started_at": "2026-12-04T18:13:33.156542+00:00",
+        "finished_at": "2026-12-04T18:14:38.015029+00:00",
+        "git_head": "55dcfeac16715c1ca8cb248c08a80ced48451a52",
+        "runner_sha256": "19895964f85a00ed87c570f7c6a810fd1162c1212dd74d6d974c451237b93f26",
+        "raw_results_sha256": "22330f3f6c9cabe1ba409bcdae409bb083baaed4fbf06c41e4824734df2497a0",
+        "summary": {"total": 4, "verified": 4, "failed": 0, "blocked": 0, "skipped": 0, "interrupted": 0}
+      },
+      "desktop_appcore_7cases": {
+        "output_dir": "output/desktop-live-appcore-7cases",
+        "started_at": "2026-12-04T18:14:48.084Z",
+        "finished_at": "2026-12-04T18:17:15.373Z",
+        "git_head": "55dcfeac16715c1ca8cb248c08a80ced48451a52",
+        "script_sha256": "c901ff5bfcee9ef5f3b785368da6193d58d3cb3ddf00a3116bb49f9d0cd69d46",
+        "raw_results_sha256": "2a56f61f5412d28add6dec8b0bfa12860547e2877ecde1d9832b50289f9934b7",
+        "docker_image": "hivo-offline-rg-audit:6122da6",
+        "summary": {"total": 7, "passed": 7, "failed": 0, "blocked": 0, "interrupted": 0, "not_run": 0}
+      },
+      "gui_4cases_it3_c1_v1": {
+        "output_dir": "output/gui-live-4cases-it3-c1-v1",
+        "started_at": "2026-12-04T17:50:43.707+00:00",
+        "script_sha256": "a28868707a238a0fd194322bb71d40a542898437fe5ce5179a8cf775585188c8",
+        "spec_sha256": "120b8cebacafae3deb7a43cd366b8119493dd1e2d6d95b76ccc82bd748064a66",
+        "raw_results_sha256": "47e15d8ce8af3c9d9c75acbeaeca4ffe03cec7051d2faf224496b052a7345787",
+        "raw_metrics_sha256": "9c1e8970b2cce274c449c2bb21cc904ec575148a05d796179d4a20fcba7ff97e",
+        "screenshots": 15,
+        "summary": {"status": "failed", "total": 4, "passed": 2, "failed": 1, "not_run": 1}
+      },
+      "gui_case4_debug_1": {
+        "output_dir": "output/gui-live-case4-debug-1",
+        "started_at": "2026-12-04T17:54:10.131Z",
+        "finished_at": "2026-12-04T17:55:08.234Z",
+        "raw_metrics_sha256": "b99d3ae06eb2c658d1564a302e41d7cbd288caa910b1c1829a275eb6cf36362c",
+        "screenshots": 6,
+        "note": "Case 4 only; the run directory has playwright-metrics.json and a Playwright report but no results.json, so no spec or runner hash is recorded in it.",
+        "summary": {"total": 1, "passed": 1, "failed": 0, "not_run": 0}
+      },
+      "gui_4cases_it3_c1_v2": {
+        "output_dir": "output/gui-live-4cases-it3-c1-v2",
+        "started_at": "2026-12-04T17:57:06.252+00:00",
+        "script_sha256": "a28868707a238a0fd194322bb71d40a542898437fe5ce5179a8cf775585188c8",
+        "spec_sha256": "532e810e23fdec7e7e81c1c7825a969768954d1e9110ac4c60eb041c8cf07ccd",
+        "raw_results_sha256": "bc48a5ad14e31ea89aa32d7cf5e052daffef12a843950a2d3ebc6c1c7a05a636",
+        "raw_metrics_sha256": "4c1eb296ff755cbd1f4750c0705a87ad61629837a379a737617326b7acb0214a",
+        "screenshots": 23,
+        "summary": {"status": "passed", "total": 4, "passed": 4, "failed": 0, "not_run": 0}
+      },
+      "gui_4cases_polished": {
+        "output_dir": "output/gui-live-4cases-polished",
+        "started_at": "2026-12-04T18:23:34.901+00:00",
+        "script_sha256": "a28868707a238a0fd194322bb71d40a542898437fe5ce5179a8cf775585188c8",
+        "spec_sha256": "532e810e23fdec7e7e81c1c7825a969768954d1e9110ac4c60eb041c8cf07ccd",
+        "raw_results_sha256": "638d9cd8a4bc8ce55e6e854fb7f1f11baa871465bd8443daa891ea8e42cf0626",
+        "raw_metrics_sha256": "e2cfba749220f1cf24a74960044b7c35c7a6d0c8dd2da726ee76608d6b042ecb",
+        "screenshots": 23,
+        "summary": {"status": "passed", "total": 4, "passed": 4, "failed": 0, "not_run": 0}
+      }
+    }
+  },
+  "summary": {
+    "case_executions": 23,
+    "passed": 22,
+    "failed": 1,
+    "not_run": 1,
+    "by_surface": {
+      "tui": {"executed": 4, "passed": 4, "failed": 0},
+      "desktop_api": {"executed": 7, "passed": 7, "failed": 0},
+      "gui": {"executed": 12, "passed": 11, "failed": 1, "not_run": 1, "runs": 4, "full_runs_passed": 2, "full_runs_total": 3}
+    },
+    "final_gui_run": {"run": "gui_4cases_polished", "passed": 4, "total": 4, "screenshots": 23, "console_error_count": 0, "page_error_count": 0},
+    "note": "The not_run case (case 4 of the first GUI run) is reported beside the denominators, not inside the 23 executions. All figures are single-trial (N<30) on one host and one local model; no pass^k, no repeatability rate, no cloud orchestrator."
+  },
+  "cases": [
+    {"run": "tui_appcore_verified", "case_id": "T1", "name": "tui_doctor_and_sessions", "outcome": "verified", "oracle": "CLI exit 0 for --doctor and --sessions, doctor ok=True, empty workspace", "wall_elapsed_ms": 958.5},
+    {"run": "tui_appcore_verified", "case_id": "T2", "name": "tui_live_chat_streaming_bilingual", "outcome": "verified", "oracle": "exit 0, streamed_chunks >= 2, no <think> leak, SQLite and JSONL persistence, empty workspace", "streamed_chunks": 8, "response_chars": 15, "language_content_asserted": false, "wall_elapsed_ms": 7095.3},
+    {"run": "tui_appcore_verified", "case_id": "T3", "name": "tui_single_file_synthesis", "outcome": "verified", "oracle": "host subprocess cube(3)==27, cube(-2)==-8, cube(0)==0 and only math_tool.py changed", "changed_files": ["math_tool.py"], "wall_elapsed_ms": 991.0},
+    {"run": "tui_appcore_verified", "case_id": "T4", "name": "tui_swarm_5layer_build_and_session_resume", "outcome": "verified", "oracle": "live progress events, independent valid/invalid CLI checks, --sessions and --session resume in SQLite", "changed_files": ["app_cli.py", "core_ops.py"], "progress_event_count": 13, "completed_turns": 2, "wall_elapsed_ms": 55308.3},
+    {"run": "desktop_appcore_7cases", "case_id": "0A", "outcome": "passed", "language": "en", "streamed_deltas": 69, "first_token_ms": 438.9, "elapsed_s": 5.6, "approvals": 0, "verifier_checks": ["entry_html", "initial_load", "expected_text", "browser_health"], "post_restart_run_status": "verified"},
+    {"run": "desktop_appcore_7cases", "case_id": "0B", "outcome": "passed", "language": "ar", "streamed_deltas": 73, "first_token_ms": 329.3, "elapsed_s": 4.8, "approvals": 0, "verifier_checks": ["entry_html", "initial_load", "expected_text", "browser_health"], "post_restart_run_status": "verified"},
+    {"run": "desktop_appcore_7cases", "case_id": "1", "outcome": "passed", "language": "ar", "streamed_deltas": 811, "first_token_ms": 371.1, "elapsed_s": 14.9, "approvals": 0, "verifier_checks": ["entry_html", "initial_load", "expected_text", "task_creation", "reload", "reopen", "browser_health"], "post_restart_run_status": "verified"},
+    {"run": "desktop_appcore_7cases", "case_id": "2", "outcome": "passed", "language": "en", "kind": "brownfield select filter", "streamed_deltas": 189, "first_token_ms": 2380.2, "elapsed_s": 8.4, "approvals": 1, "verifier_checks": ["initial_load", "existing_rows", "completed_hides_unread", "all_restores_unread"], "protected_files_unchanged": true, "post_restart_run_status": "verified"},
+    {"run": "desktop_appcore_7cases", "case_id": "3", "outcome": "passed", "language": "en", "kind": "python cli", "streamed_deltas": 251, "first_token_ms": 379.7, "elapsed_s": 12.7, "approvals": 0, "post_restart_run_status": "verified"},
+    {"run": "desktop_appcore_7cases", "case_id": "4", "outcome": "passed", "language": "en", "kind": "brownfield --json flag", "streamed_deltas": 58, "first_token_ms": 5121.1, "elapsed_s": 20.5, "approvals": 1, "protected_files_unchanged": true, "post_restart_run_status": "verified"},
+    {"run": "desktop_appcore_7cases", "case_id": "5", "outcome": "passed", "language": "en", "kind": "swarm two-file python", "streamed_deltas": 5459, "first_token_ms": 493.1, "elapsed_s": 75.2, "approvals": 0, "post_restart_run_status": "verified"},
+    {"run": "gui_4cases_it3_c1_v1", "case_id": "case1_english_hello", "outcome": "passed", "screenshots": 5, "first_stream_visible_ms": 3962.8, "verified_complete_ms": 5952.4, "console_errors": 0, "page_errors": 0, "note": "first-stream latency was about 10x the later runs of this case; cause not investigated"},
+    {"run": "gui_4cases_it3_c1_v1", "case_id": "case2_arabic_hello", "outcome": "passed", "screenshots": 1, "first_stream_visible_ms": 190.9, "verified_complete_ms": 2082.3, "console_errors": 0, "page_errors": 0},
+    {"run": "gui_4cases_it3_c1_v1", "case_id": "case3_full_orchcode_component_and_swarm_showcase", "outcome": "failed", "screenshots": 9, "swarm_agents": 7, "first_stream_visible_ms": 458.5, "verified_complete_ms": 55499.6, "failure": "expect(Agent panel complementary).toBeHidden() timed out after 20 s: <aside aria-label=\"Agent panel\" class=\"agent-panel-overlay\"> still visible", "classification": "undetermined (product overlay vs spec sequencing); the spec hash changed before the next run, and run -v4 of the previous audit dossier failed on a related Escape/overlay sequence"},
+    {"run": "gui_4cases_it3_c1_v1", "case_id": "case4_midrun_clarification_retry_and_brownfield", "outcome": "not_run", "note": "Not executed because the run stopped at the case 3 failure; not counted as an execution."},
+    {"run": "gui_case4_debug_1", "case_id": "case4_midrun_clarification_retry_and_brownfield", "outcome": "passed", "screenshots": 6, "retry_status": "verified", "session_title_after": "Create a tripling helper module that", "console_errors": 0, "page_errors": 0},
+    {"run": "gui_4cases_it3_c1_v2", "case_id": "case1_english_hello", "outcome": "passed", "screenshots": 5, "first_stream_visible_ms": 401.3, "verified_complete_ms": 2406.9, "console_errors": 0, "page_errors": 0},
+    {"run": "gui_4cases_it3_c1_v2", "case_id": "case2_arabic_hello", "outcome": "passed", "screenshots": 1, "first_stream_visible_ms": 303.8, "verified_complete_ms": 2236.8, "console_errors": 0, "page_errors": 0},
+    {"run": "gui_4cases_it3_c1_v2", "case_id": "case3_full_orchcode_component_and_swarm_showcase", "outcome": "passed", "screenshots": 11, "swarm_agents": 7, "first_stream_visible_ms": 426.6, "verified_complete_ms": 47227.7, "console_errors": 0, "page_errors": 0},
+    {"run": "gui_4cases_it3_c1_v2", "case_id": "case4_midrun_clarification_retry_and_brownfield", "outcome": "passed", "screenshots": 6, "clarification_answered_in": "main_composer", "cancel_status": "cancelled", "retry_status": "verified", "client_message_id_changed": true, "brownfield_approvals": ["reject", "approve"], "brownfield_diff": "modified/verified", "session_title_after": "Create a tripling helper module that", "console_errors": 0, "page_errors": 0},
+    {"run": "gui_4cases_polished", "case_id": "case1_english_hello", "outcome": "passed", "screenshots": 5, "first_stream_visible_ms": 472.4, "verified_complete_ms": 2513.5, "hello_html": {"bytes": 231, "sha256": "74c003923a63852b7c27b2be28cc0e2b0d05cd007b37e69708c27dd633baba30"}, "console_errors": 0, "page_errors": 0},
+    {"run": "gui_4cases_polished", "case_id": "case2_arabic_hello", "outcome": "passed", "screenshots": 1, "first_stream_visible_ms": 304.5, "verified_complete_ms": 2516.3, "hello_html": {"bytes": 253, "sha256": "71a18a0f8100a93d786ae9c05ea47ded8a46b37e8f66dd7210becc6ccc6d9f1d"}, "console_errors": 0, "page_errors": 0},
+    {"run": "gui_4cases_polished", "case_id": "case3_full_orchcode_component_and_swarm_showcase", "outcome": "passed", "screenshots": 11, "swarm_agents": 7, "first_stream_visible_ms": 403.5, "verified_complete_ms": 165798.6, "swarm_artifacts": {"calc_core.py": {"bytes": 1031, "sha256": "1c148f0c32997f8b7365be5e909868624748a88b5a2bcefa4d22114715256ea9"}, "cli.py": {"bytes": 1063, "sha256": "fb1a6554177924be0616f9267997c4b468658596881a60d38bc850ec810e51ba"}}, "terminal_guard": {"blocked_command": "rm -rf README.md", "status": "blocked", "readme_intact": true}, "console_errors": 0, "page_errors": 0, "note": "3.5x the previous run's swarm time on the same model; cause not investigated"},
+    {"run": "gui_4cases_polished", "case_id": "case4_midrun_clarification_retry_and_brownfield", "outcome": "passed", "screenshots": 6, "clarification_answered_in": "main_composer", "composer_placeholder_during_question": "Reply to Hivo's question above (or pick an option)...", "answer": "triple_mod.py", "triple_mod_py": {"bytes": 93, "sha256": "12dfb32751597e3b1ac716767ef6298a56647df1a7045ce5766b229af5cfc159"}, "session_title": {"before": "New chat", "after": "Create a tripling helper module that"}, "cancel": {"status": "cancelled", "retry_button_visible": true, "workspace_unchanged": true}, "retry": {"status": "verified", "client_message_id_changed": true, "swarm_artifacts": {"str_ops.py": {"bytes": 650, "sha256": "c7c99875ee4ee7c52417c8e32c2f2cbc21b4708890cd840e4b581545226841ca"}, "app_rev.py": {"bytes": 595, "sha256": "4d89208473d19998bcd9ba07f2a04447a504ea535478c9731a9226c97d0f91dd"}}}, "brownfield": {"approvals": ["reject", "approve"], "diff": "modified/verified", "triple_mod_py_after": {"bytes": 165, "sha256": "7663bc68231a621d5c8b85b0feb780bb6c65cd58b55fdf5722d0c695268406c4"}}, "console_errors": 0, "page_errors": 0}
+  ]
+}

@@ -119,16 +119,16 @@ function TaskEditForm({ plan, task, onEditPlan }: {
     <form className="act-form" onSubmit={submit} data-testid="plan-edit-form">
       <label>
         Task description
-        <textarea required rows={3} dir="auto" value={description} disabled={locked}
+        <textarea className="orch-input" required rows={3} dir="auto" value={description} disabled={locked}
           data-testid="plan-edit-description" onChange={(event) => setDescription(event.currentTarget.value)} />
       </label>
       <label>
         Target files (one path per line)
-        <textarea rows={3} dir="ltr" value={paths} disabled={locked}
+        <textarea className="orch-input" rows={3} dir="ltr" value={paths} disabled={locked}
           data-testid="plan-edit-target-files" onChange={(event) => setPaths(event.currentTarget.value)} />
       </label>
       <div className="act-actions">
-        <button type="submit" className="act-primary" disabled={!hasChanges || !description.trim() || locked}
+        <button type="submit" className="primary-button" disabled={!hasChanges || !description.trim() || locked}
           data-testid="submit-plan-edit">
           {status === "submitting" ? "Submitting…" : "Submit plan edit"}
         </button>
@@ -154,7 +154,7 @@ function PlanEditor({ plan, onEditPlan }: { plan: PlanSnapshot; onEditPlan?: Tod
       {onEditPlan && plan.tasks.length > 1 && (
         <label className="act-field">
           Task to edit
-          <select value={task.task_id} onChange={(event) => setTaskId(event.currentTarget.value)}>
+          <select className="orch-input" value={task.task_id} onChange={(event) => setTaskId(event.currentTarget.value)}>
             {plan.tasks.map((item) => <option key={item.task_id} value={item.task_id}>{item.title}</option>)}
           </select>
         </label>

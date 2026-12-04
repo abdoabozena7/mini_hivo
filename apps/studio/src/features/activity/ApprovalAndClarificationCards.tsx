@@ -1,4 +1,4 @@
-import { useId, useState } from "react";
+import { useId, useLayoutEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import type { ApprovalRequestRecord, ApprovalTargetType, JsonValue } from "../../protocol/types";
 
@@ -23,6 +23,7 @@ type ActionResult = boolean | void | Promise<boolean | void>;
 export interface ApprovalAndClarificationCardsProps {
   approvals?: readonly ApprovalRequestRecord[];
   clarification?: PendingClarification | null;
+  clarificationProgress?: { id: string; status: "submitting" | "submitted" };
   onApprove?: (approval: ApprovalRequestRecord) => ActionResult;
   onReject?: (approval: ApprovalRequestRecord) => ActionResult;
   onClarify?: (clarificationId: string, answers: Record<string, string>) => ActionResult;
@@ -76,11 +77,11 @@ function ApprovalCard({ approval, onApprove, onReject }: Pick<ApprovalAndClarifi
         <dd>{approval.plan_hash === null ? "Not recorded" : <code className="act-exact" dir="ltr" data-testid="approval-plan-hash">{approval.plan_hash}</code>}</dd>
       </dl>
       <div className="act-actions">
-        <button type="button" className="act-primary" data-testid="approve-button" disabled={!onApprove || locked}
+        <button type="button" className="primary-button" data-testid="approve-button" disabled={!onApprove || locked}
           onClick={() => void decide("approve")}>
           {status === "approving" ? "Approving…" : "Approve"}
         </button>
-        <button type="button" data-testid="reject-button" disabled={!onReject || locked}
+        <button type="button" className="danger-button" data-testid="reject-button" disabled={!onReject || locked}
           onClick={() => void decide("reject")}>
           {status === "rejecting" ? "Rejecting…" : "Reject"}
         </button>
@@ -94,34 +95,44 @@ function ApprovalCard({ approval, onApprove, onReject }: Pick<ApprovalAndClarifi
 type Selection = { choice: number | "custom" | null; custom: string };
 const EMPTY_SELECTION: Selection = { choice: null, custom: "" };
 
-function QuestionFields({ question, selection, onChange, disabled }: {
+function QuestionFields({ question, selection, onChange, disabled, optionChips }: {
   question: ClarificationQuestion;
   selection: Selection;
   onChange: (selection: Selection) => void;
   disabled: boolean;
+  optionChips: boolean;
 }) {
   const name = useId();
-  const custom = selection.choice === "custom" || question.options.length === 0;
+  const customInput = useRef<HTMLInputElement>(null);
+  const hasOptions = question.options.length > 0;
+  const custom = selection.choice === "custom" || !hasOptions;
+  useLayoutEffect(() => {
+    if (custom && hasOptions) customInput.current?.focus();
+  }, [custom, hasOptions]);
+
+  const options = [...question.options.map((option, index) => ({ choice: index, label: typeof option === "string" ? option : option.label })),
+    { choice: "custom" as const, label: "Other answer" }];
   return (
     <fieldset className="act-question" disabled={disabled} data-testid={`clarification-question-${question.question_id}`}>
       <legend dir="auto">{question.prompt}</legend>
-      {question.options.map((option, index) => (
-        <label className="act-choice" key={index}>
-          <input type="radio" name={name} checked={selection.choice === index}
-            onChange={() => onChange({ ...selection, choice: index })} />
-          <span dir="auto">{typeof option === "string" ? option : option.label}</span>
+      {hasOptions && (optionChips ? (
+        <div className="act-choice-list">
+          {options.map(({ choice, label }) => (
+            <button type="button" className="pill-button act-choice-chip" key={choice} aria-pressed={selection.choice === choice}
+              onClick={() => onChange({ ...selection, choice })} dir="auto">{label}</button>
+          ))}
+        </div>
+      ) : options.map(({ choice, label }) => (
+        <label className="act-choice" key={choice}>
+          <input type="radio" name={name} checked={selection.choice === choice}
+            onChange={() => onChange({ ...selection, choice })} />
+          <span dir="auto">{label}</span>
         </label>
-      ))}
-      {question.options.length > 0 && (
-        <label className="act-choice">
-          <input type="radio" name={name} checked={custom} onChange={() => onChange({ ...selection, choice: "custom" })} />
-          Other answer
-        </label>
-      )}
+      )))}
       {custom && (
         <label className="act-field">
           Your answer
-          <input type="text" dir="auto" value={selection.custom} required data-testid="clarification-custom-answer"
+          <input className="orch-input" ref={customInput} type="text" dir="auto" value={selection.custom} required data-testid="clarification-custom-answer"
             onChange={(event) => onChange({ choice: "custom", custom: event.currentTarget.value })} />
         </label>
       )}
@@ -155,18 +166,30 @@ function questionFrom(value: ClarificationQuestion | JsonValue, index: number): 
   return { question_id, prompt, options };
 }
 
-function ClarificationCard({ clarification, onClarify }: {
-  clarification: PendingClarification;
-  onClarify?: ApprovalAndClarificationCardsProps["onClarify"];
-}) {
-  const [selections, setSelections] = useState<ReadonlyMap<string, Selection>>(() => new Map());
-  const [status, setStatus] = useState<"idle" | "submitting" | "submitted" | "failed">("idle");
+function parseQuestions(clarification: PendingClarification) {
   const prompt = clarification.question ?? clarification.prompt;
   const rawQuestions = clarification.questions ?? (prompt
     ? [{ question_id: "1", prompt, options: clarification.options ?? [] }] : []);
   const questions = rawQuestions.slice(0, 3).map(questionFrom).filter((question) => question !== null);
   const valid = questions.length > 0 && rawQuestions.length <= 3 && questions.length === rawQuestions.length &&
     new Set(questions.map((question) => question.question_id)).size === questions.length;
+  return { questions, valid };
+}
+
+export function readClarificationQuestions(clarification: PendingClarification) {
+  const { questions, valid } = parseQuestions(clarification);
+  return valid ? questions : null;
+}
+
+function ClarificationCard({ clarification, onClarify, progress }: {
+  clarification: PendingClarification;
+  onClarify?: ApprovalAndClarificationCardsProps["onClarify"];
+  progress?: "submitting" | "submitted";
+}) {
+  const [selections, setSelections] = useState<ReadonlyMap<string, Selection>>(() => new Map());
+  const [localStatus, setStatus] = useState<"idle" | "submitting" | "submitted" | "failed">("idle");
+  const status = progress ?? localStatus;
+  const { questions, valid } = parseQuestions(clarification);
   const answers = questions.flatMap((question) => {
     const answer = answerFor(question, selections.get(question.question_id));
     return answer ? [[question.question_id, answer] as const] : [];
@@ -188,13 +211,13 @@ function ClarificationCard({ clarification, onClarify }: {
   return (
     <form className="act-form" onSubmit={submit} data-testid="clarification-card">
       {questions.map((question, index) => (
-        <QuestionFields key={index} question={question} disabled={locked || !valid}
+        <QuestionFields key={index} question={question} disabled={locked || !valid} optionChips={questions.length === 1}
           selection={selections.get(question.question_id) ?? EMPTY_SELECTION}
           onChange={(selection) => setSelections((previous) => new Map(previous).set(question.question_id, selection))} />
       ))}
       {!valid && <p role="alert">This request must contain one to three distinct questions. Ask for a new clarification request.</p>}
       <div className="act-actions">
-        <button type="submit" className="act-primary" disabled={!canSubmit} data-testid="submit-clarification">
+        <button type="submit" className="primary-button" disabled={!canSubmit} data-testid="submit-clarification">
           {status === "submitting" ? "Sending…" : "Send answers"}
         </button>
       </div>
@@ -204,7 +227,7 @@ function ClarificationCard({ clarification, onClarify }: {
   );
 }
 
-export function ApprovalAndClarificationCards({ approvals = [], clarification, onApprove, onReject, onClarify }: ApprovalAndClarificationCardsProps) {
+export function ApprovalAndClarificationCards({ approvals = [], clarification, clarificationProgress, onApprove, onReject, onClarify }: ApprovalAndClarificationCardsProps) {
   const pending = approvals.filter((approval) => approval.status === "pending");
   const questionRequest = clarification && (clarification.status === undefined || clarification.status === "pending")
     ? clarification : null;
@@ -220,7 +243,8 @@ export function ApprovalAndClarificationCards({ approvals = [], clarification, o
       {questionRequest && (
         <section className="act-section" aria-label="Clarification needed">
           <h3>Clarification needed</h3>
-          <ClarificationCard key={questionRequest.clarification_id} clarification={questionRequest} onClarify={onClarify} />
+          <ClarificationCard key={questionRequest.clarification_id} clarification={questionRequest} onClarify={onClarify}
+            progress={clarificationProgress?.id === questionRequest.clarification_id ? clarificationProgress.status : undefined} />
         </section>
       )}
       {!pending.length && !questionRequest && <p className="act-empty">No pending approvals or clarification questions.</p>}

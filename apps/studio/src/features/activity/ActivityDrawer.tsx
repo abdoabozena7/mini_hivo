@@ -1,6 +1,7 @@
 import { useId, useMemo } from "react";
 import type { KeyboardEvent } from "react";
 import { X } from "lucide-react";
+import { ACTIVITY_CSS } from "../../app/appCompatCss";
 import { AGENT_ACTIVITY_STATES, VERIFICATION_STATUSES } from "../../protocol/types";
 import type { AgentActivityState, JsonObject, RunStatus, ServerEventEnvelope, VerificationStatus } from "../../protocol/types";
 import { AdvancedTracingView, activityObject, activityString, eventsForRun, redactClientSecrets, toolsFromEvents, traceText } from "./AdvancedTracingView";
@@ -229,7 +230,7 @@ export function ActivityDrawer(props: ActivityDrawerProps) {
       <style>{ACTIVITY_CSS}</style>
       <header className="act-drawer-head">
         <h2 id={`${id}-title`}>Run activity</h2>
-        {onClose && <button type="button" className="act-close" onClick={onClose} aria-label="Close run activity" data-testid="close-activity-drawer"><X size={18} aria-hidden="true" /></button>}
+        {onClose && <button type="button" className="frame-icon-button" onClick={onClose} aria-label="Close run activity" data-testid="close-activity-drawer"><X size={18} aria-hidden="true" /></button>}
       </header>
       <div className="act-tabs" role="tablist" aria-label="Run activity" onKeyDown={navigateTabs}>
         {ACTIVITY_TABS.map((entry) => (
@@ -258,78 +259,5 @@ export function ActivityDrawer(props: ActivityDrawerProps) {
     </aside>
   );
 }
-
-const ACTIVITY_CSS = `
-.act-drawer {
-  --act-bg: var(--oc-surface, var(--surface, Canvas));
-  --act-text: var(--oc-text, var(--text, CanvasText));
-  --act-muted: var(--oc-text-muted, var(--muted, color-mix(in srgb, var(--act-text) 76%, transparent)));
-  --act-line: var(--oc-border, var(--border, color-mix(in srgb, var(--act-text) 24%, transparent)));
-  --act-accent: var(--oc-accent, var(--accent, Highlight));
-  --act-success: var(--studio-success, var(--act-text));
-  --act-warning: var(--studio-warning, var(--act-text));
-  --act-danger: var(--studio-danger, var(--act-text));
-  --act-wash: var(--oc-accent-soft, color-mix(in srgb, var(--act-accent) 11%, transparent));
-  position: fixed; inset-block: 0; inset-inline-end: 0; z-index: 30; inline-size: min(33rem, 100vw);
-  display: flex; flex-direction: column; min-inline-size: 0; box-sizing: border-box;
-  background: var(--act-bg); color: var(--act-text); border-inline-start: 1px solid var(--act-line);
-  box-shadow: -4px 0 20px #0003; font-size: .875rem; line-height: 1.5;
-}
-.act-drawer :where(h2,h3,h4,p,ol,ul,dl,dd,pre,fieldset) { margin: 0; }
-.act-drawer :where(p,dd,li,legend,code,strong) { overflow-wrap: anywhere; }
-.act-drawer :where(button,select,input,textarea) { font: inherit; color: inherit; }
-.act-drawer :where(button,select,input,textarea,summary,[tabindex]):focus-visible { outline: 2px solid var(--act-accent); outline-offset: 2px; }
-.act-drawer :where(button,select,input,textarea) { accent-color: var(--act-accent); }
-.act-drawer ::selection { background: var(--act-wash); color: var(--act-text); }
-.act-drawer-head { display: flex; align-items: center; justify-content: space-between; gap: .75rem; padding: .8rem 1rem .35rem; }
-.act-drawer-head h2 { font-size: 1.05rem; font-weight: 650; }
-.act-drawer button { cursor: pointer; border: 1px solid var(--act-line); background: transparent; padding: .38rem .65rem; border-radius: .35rem; }
-.act-drawer button:hover:not(:disabled) { background: var(--act-wash); }
-.act-drawer button:disabled { cursor: default; opacity: .6; }
-.act-drawer .act-close { display: grid; place-items: center; padding: .4rem; border-color: transparent; }
-.act-tabs { display: flex; gap: .25rem; flex-wrap: wrap; padding: 0 .75rem; border-block-end: 1px solid var(--act-line); }
-.act-tabs button { border: 0; border-block-end: 2px solid transparent; border-radius: .35rem .35rem 0 0; color: var(--act-muted); }
-.act-tabs button[aria-selected="true"] { color: var(--act-text); border-block-end-color: var(--act-accent); font-weight: 650; }
-.act-panel { flex: 1; min-block-size: 0; padding: 1rem; overflow: auto; overscroll-behavior: contain; scrollbar-color: var(--act-line) transparent; }
-.act-view, .act-section, .act-view-head, .act-form { display: grid; align-content: start; gap: .6rem; min-inline-size: 0; }
-.act-view { gap: 1.25rem; }
-.act-section h3, .act-view-head h3 { font-size: 1rem; }
-.act-drawer h4 { font-size: .875rem; font-weight: 650; }
-.act-muted, .act-empty, .act-facts dt { color: var(--act-muted); }
-.act-facts { display: grid; grid-template-columns: minmax(0, 7rem) minmax(0, 1fr); align-items: baseline; gap: .35rem .75rem; }
-.act-status-line, .act-metrics, .act-actions, .act-chips, .act-filters { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem .7rem; }
-.act-metrics div { display: flex; gap: .5rem; align-items: center; }
-.act-metrics dd, .act-seq { font-variant-numeric: tabular-nums; }
-.act-chips, .act-rows { list-style: none; padding: 0; }
-.act-criteria { padding-inline-start: 1.25rem; }
-.act-chip { display: inline-block; max-inline-size: 100%; padding: 0 .45rem; border: 1px solid var(--act-line); border-radius: .4rem; font-size: .8rem; }
-.act-chip:is([data-status="active"],[data-status="running"]) { background: var(--act-wash); border-color: var(--act-accent); }
-.act-chip:is([data-status="approved"],[data-status="already_verified"],[data-status="verified_passed"]) { color: var(--act-success); }
-.act-chip:is([data-status="waiting"],[data-status="verification_unavailable"]) { color: var(--act-warning); border-style: dashed; }
-.act-chip:is([data-status="failed"],[data-status="verified_failed"]) { color: var(--act-danger); }
-.act-row { display: grid; gap: .4rem; padding: .65rem 0; border-block-start: 1px solid var(--act-line); }
-.act-task-id { font-size: .76rem; font-weight: 400; }
-.act-text, .act-exact, .act-code { white-space: pre-wrap; overflow-wrap: anywhere; }
-.act-code { margin-block: .35rem; padding: .5rem .65rem; border-radius: .35rem; background: color-mix(in srgb, var(--act-text) 5%, var(--act-bg)); font-size: .8rem; }
-.act-seq { color: var(--act-muted); }
-.act-editor { border-block: 1px solid var(--act-line); padding: .55rem 0; }
-.act-editor[open] > * + * { margin-block-start: .55rem; }
-.act-drawer summary { cursor: pointer; }
-.act-notice { padding: .55rem .65rem; border: 1px solid var(--act-line); border-radius: .35rem; background: var(--act-wash); }
-.act-form > label, .act-field { display: grid; gap: .3rem; min-inline-size: 0; }
-.act-form :where(textarea,input[type="text"]), .act-field :where(input,select) { box-sizing: border-box; inline-size: 100%; min-inline-size: 0; border: 1px solid var(--act-line); border-radius: .35rem; padding: .4rem .55rem; background: var(--act-bg); caret-color: var(--act-accent); }
-.act-form textarea { resize: vertical; }
-.act-actions .act-primary { border-color: var(--act-accent); background: var(--act-wash); font-weight: 600; }
-.act-question { display: grid; gap: .3rem; min-inline-size: 0; border: 1px solid var(--act-line); border-radius: .35rem; padding: .35rem .65rem .65rem; }
-.act-question legend { max-inline-size: 100%; font-weight: 600; }
-.act-choice { display: flex; align-items: baseline; gap: .45rem; cursor: pointer; }
-.act-choice input { margin-inline: 0; }
-.act-filters { align-items: end; }
-.act-filters .act-field { flex: 1 1 10rem; }
-@media (max-width: 27rem) {
-  .act-facts { grid-template-columns: minmax(0, 6rem) minmax(0, 1fr); }
-  .act-tabs button { padding-inline: .5rem; }
-}
-`;
 
 export default ActivityDrawer;

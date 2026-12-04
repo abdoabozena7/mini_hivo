@@ -8,6 +8,7 @@ import { deleteProviderSecret, getProviderSecretStatus, isTauriDesktop, openExte
 import { AdvancedTracingView, toolsFromEvents } from "../../features/activity/AdvancedTracingView";
 import { TodoPlanView } from "../../features/activity/TodoPlanView";
 import type { PlanEditRequest } from "../../features/activity/TodoPlanView";
+import { usePreviewDocument } from "../../features/files/FileAndDiffDrawer";
 import {
   CLOUD_PRESETS, SettingsAndMemoryModal, normalizeDoctorReport,
 } from "../../features/settings/SettingsAndMemoryModal";
@@ -108,24 +109,23 @@ export function RunActivityPanel({ state, session, plan, overall, approvalProps,
   );
 }
 
-export function LivePreviewDrawer({ workspaceId, path, resolvePreviewUrl, onOpenFiles, onClose }: {
+export function LivePreviewDrawer({ workspaceId, path, resolvePreviewUrl, fileRevision, onOpenFiles, onClose }: {
   workspaceId: string;
   path: string;
   resolvePreviewUrl: (workspaceId: string, path: string) => Promise<string>;
+  fileRevision?: string;
   onOpenFiles: () => void;
   onClose: () => void;
 }) {
-  const [result, setResult] = useState<{ url: string } | { error: string } | null>(null);
-  useEffect(() => {
-    let current = true;
-    resolvePreviewUrl(workspaceId, path).then((url) => { if (current) setResult({ url }); },
-      (error: unknown) => { if (current) setResult({ error: errorText(error) }); });
-    return () => { current = false; };
-  }, [workspaceId, path, resolvePreviewUrl]);
+  const result = usePreviewDocument(workspaceId, path, fileRevision, resolvePreviewUrl);
   return (
-    <aside aria-label="Files and changes">
-      <div className="diff-column-header"><code dir="ltr">{path}</code><button type="button" onClick={onOpenFiles}>Files</button>
-        <button type="button" onClick={onClose}>Close files and changes</button></div>
+    <aside className="live-preview-drawer" aria-label="Files and changes">
+      <div className="diff-column-header"><code dir="ltr">{path}</code>
+        <div className="command-actions">
+          <button type="button" className="orch-button" onClick={onOpenFiles}>Files</button>
+          <button type="button" className="orch-button" onClick={onClose}>Close files and changes</button>
+        </div>
+      </div>
       {result ? "url" in result ? <iframe className="hivo-preview-frame" title={`Preview of ${path}`} src={result.url}
         sandbox="" referrerPolicy="no-referrer" /> : <p role="alert">Preview unavailable: {result.error}</p>
         : <p role="status">Starting preview…</p>}
@@ -309,11 +309,11 @@ export function ProviderModelDiscovery({ store, settings, onSelectModel }: {
       {models.length > 0 && (
         <div className="settings-actions">
           <label className="smm-field">{kind === "ollama" ? "Ollama models" : "Cloud models"}
-            <select value={selected} onChange={(event) => setSelected(event.target.value)} disabled={saving}>
+            <select className="orch-input" value={selected} onChange={(event) => setSelected(event.target.value)} disabled={saving}>
               {models.map((model) => <option value={model.id} key={model.id}>{model.name || model.id}</option>)}
             </select>
           </label>
-          <button type="button" className="smm-btn" onClick={() => void apply()} disabled={saving || !selected}>Use selected model</button>
+          <button type="button" className="smm-btn primary-button" onClick={() => void apply()} disabled={saving || !selected}>Use selected model</button>
         </div>
       )}
       {notice && <p className="muted" role="status">{notice}</p>}
@@ -321,12 +321,13 @@ export function ProviderModelDiscovery({ store, settings, onSelectModel }: {
   );
 }
 
-export function ConfirmationDialog({ title, confirmLabel, children, disabled, busy, onClose, onConfirm }: {
+export function ConfirmationDialog({ title, confirmLabel, children, disabled, busy, danger, onClose, onConfirm }: {
   title: string;
   confirmLabel: string;
   children: ReactNode;
   disabled?: boolean;
   busy?: boolean;
+  danger?: boolean;
   onClose: () => void;
   onConfirm: () => void;
 }) {
@@ -358,8 +359,8 @@ export function ConfirmationDialog({ title, confirmLabel, children, disabled, bu
       <h2 id={id}>{title}</h2>
       {children}
       <div className="settings-actions">
-        <button type="button" disabled={busy} onClick={onClose}>Cancel</button>
-        <button type="button" className="danger-button" onClick={onConfirm} disabled={disabled || busy}>{busy ? "Restoring?" : confirmLabel}</button>
+        <button type="button" className="orch-button" disabled={busy} onClick={onClose}>Cancel</button>
+        <button type="button" className={danger ? "danger-button" : "primary-button"} onClick={onConfirm} disabled={disabled || busy}>{busy ? "Restoring?" : confirmLabel}</button>
       </div>
     </dialog>
   );
@@ -380,7 +381,7 @@ export function RollbackDialog({ checkpoint, diffs, error, onClose, onConfirm }:
   const userEdited = [...new Set([...(summary.user_modified_paths ?? []), ...diffs.filter((diff) => diff.state === "user_modified" || diff.state === "conflict").map((diff) => diff.path)])];
   const needsAcknowledgement = userEdited.length > 0;
   return (
-    <ConfirmationDialog title="Restore checkpoint" confirmLabel="Restore checkpoint" onClose={onClose} busy={busy}
+    <ConfirmationDialog title="Restore checkpoint" confirmLabel="Restore checkpoint" onClose={onClose} busy={busy} danger
       disabled={needsAcknowledgement && !acknowledged} onConfirm={() => {
         if (confirming.current || (needsAcknowledgement && !acknowledged)) return;
         confirming.current = true;
@@ -552,6 +553,7 @@ export function FileExplorerPanel({
 
         <div className="file-explorer-toolbar">
           <input
+            className="orch-input"
             value={filter}
             onChange={(event) => onFilterChange(event.target.value)}
             aria-label="Filter files"
@@ -648,7 +650,8 @@ export function ProgressHoverRail({
   return (
     <div className="progress-rail-shell">
       <div className="progress-rail-hotzone" aria-hidden="true" onMouseEnter={onMouseEnter} onMouseLeave={onMouseLeave} />
-      <aside className={`progress-rail ${open ? "open" : ""}`} onMouseEnter={onMouseEnter} onMouseLeave={onMouseLeave}>
+      <aside className={`progress-rail ${open ? "open" : ""}`} aria-hidden={!open} inert={!open}
+        onMouseEnter={onMouseEnter} onMouseLeave={onMouseLeave}>
         <div className="progress-rail-header">
           <strong>{title}</strong>
           <span>{currentStep.title}</span>
@@ -669,11 +672,11 @@ export function ProgressHoverRail({
         </div>
         <div className="progress-rail-actions">
           {session?.nextAction?.kind === "preview_ready" ? (
-            <button onClick={onOpenPreview}>Open preview</button>
+            <button type="button" className="primary-button" onClick={onOpenPreview}>Open preview</button>
           ) : session?.nextAction?.kind === "approve_commands" ? (
-            <button onClick={onOpenActivity}>Review request</button>
+            <button type="button" className="primary-button" onClick={onOpenActivity}>Review request</button>
           ) : null}
-          <button onClick={onOpenActivity}>Show details</button>
+          <button type="button" className="orch-button" onClick={onOpenActivity}>Show details</button>
         </div>
       </aside>
     </div>

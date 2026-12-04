@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
-import ntpath
 import os
 from pathlib import Path, PureWindowsPath
 import stat
 
+from hivo.app_core import paths
 from hivo.tools.base import is_secret_path
 
 from .runtime_common import ServiceError
@@ -31,22 +31,15 @@ def _path(root: Path, raw: str, *, allow_root: bool = False) -> Path:
     if not isinstance(raw, str) or not raw or len(raw) > 1024 or PureWindowsPath(raw).anchor:
         raise ServiceError(403, "Use a workspace-relative file path.")
     parts = raw.replace("\\", "/").split("/")
-    if any(
-        not part or part in {".", ".."} or part.casefold() in _SKIP
-        or any(ord(char) < 32 or char in '<>:"|?*' for char in part)
-        or getattr(ntpath, "isreserved", lambda p: p.endswith((".", " ")) or PureWindowsPath(p).is_reserved())(part)
-        for part in parts
-    ) or is_secret_path("/".join(parts)):
+    if any(not part or part in {".", ".."} or part.casefold() in _SKIP for part in parts) or is_secret_path("/".join(parts)):
         raise ServiceError(403, "The path is outside the accessible workspace file scope.")
     candidate = root.joinpath(*parts)
     try:
-        resolved = candidate.resolve()
-        if resolved != candidate:
-            raise ServiceError(403, "Linked workspace paths are not allowed.")
-    except (OSError, RuntimeError) as exc:
-        if isinstance(exc, ServiceError):
-            raise
-        raise ServiceError(403, "The workspace path cannot be resolved safely.") from None
+        resolved = paths.validate_safe_relative_path(root, raw)
+    except (OSError, RuntimeError, ValueError):
+        raise ServiceError(403, "The path is outside the accessible workspace file scope.") from None
+    if resolved != candidate:
+        raise ServiceError(403, "Linked workspace paths are not allowed.")
     return resolved
 
 

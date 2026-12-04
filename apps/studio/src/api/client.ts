@@ -180,6 +180,7 @@ export interface AgentActivity {
   depth?: number;
   kind?: string;
   target_files?: string[];
+  changed_files?: string[];
   current_action?: string | null;
   summary?: string | null;
 }
@@ -444,6 +445,8 @@ function normalizeModelProbe(value: unknown, input: ProbeProviderModelsInput): P
   };
 }
 
+const MAX_PREVIEW_URLS = 12;
+
 export class HivoApiClient {
   readonly baseUrl: string;
   /** When the runtime process started, if the connection handshake reported it. */
@@ -591,13 +594,32 @@ export class HivoApiClient {
     const body = mime === "image/svg+xml" ? `<img alt="Workspace SVG preview" src="data:image/svg+xml,${encodeURIComponent(document)}">` : document;
     const url = URL.createObjectURL(new Blob([`<!doctype html><meta charset="utf-8"><meta name="referrer" content="no-referrer">${policy}${body}`], { type: "text/html;charset=utf-8" }));
     this.previewUrls.add(url);
-    if (this.previewUrls.size > 12) {
-      const oldest = this.previewUrls.values().next().value;
-      if (oldest) { URL.revokeObjectURL(oldest); this.previewUrls.delete(oldest); }
-    }
+    // The newest previews stay valid; only the oldest fall out of the cache.
+    for (const stale of [...this.previewUrls].slice(0, -MAX_PREVIEW_URLS)) this.releasePreviewUrl(stale);
     return { url };
   }
   ownsPreviewUrl(url: string): boolean { return this.previewUrls.has(url); }
+  /** Revokes one preview this client created, such as the one a newer preview replaced; any other URL is left alone. */
+  revokePreviewUrl(url: string): boolean {
+    if (!this.previewUrls.has(url)) return false;
+    this.releasePreviewUrl(url);
+    return true;
+  }
+  /** Revokes every preview this client created except those in `keep`, so a preview still on screen stays valid. */
+  clearPreviewUrls(keep?: string | Iterable<string>): number {
+    const active = new Set(typeof keep === "string" ? [keep] : keep);
+    let revoked = 0;
+    for (const url of [...this.previewUrls]) {
+      if (active.has(url)) continue;
+      this.releasePreviewUrl(url);
+      revoked += 1;
+    }
+    return revoked;
+  }
+  private releasePreviewUrl(url: string): void {
+    this.previewUrls.delete(url);
+    if (typeof URL.revokeObjectURL === "function") URL.revokeObjectURL(url);
+  }
   async listMemory(workspaceId: string): Promise<ProjectMemoryEntry[]> {
     return listFrom(await this.request(`${workspacePath(workspaceId)}/memory`), "memory");
   }

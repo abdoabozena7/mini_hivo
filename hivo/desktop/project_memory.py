@@ -16,6 +16,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 
+from hivo.app_core import redaction as _core_redaction
 from .protocol import ProjectMemoryEntry, redact_sensitive_text, sha256_hex
 
 SOURCE_USER_DECISION = "user_decision"
@@ -50,7 +51,6 @@ _COLUMNS = (
     "memory_id, workspace_id, kind, title, content, source_type, source_path, "
     "source_sha256, verified, stale, created_at, updated_at"
 )
-_THINK_TAG = re.compile(r"<think\b[^>]*>|</think\s*>", re.IGNORECASE)
 _TOKEN = re.compile(r"[^\W_]+", re.UNICODE)
 _MAX_QUERY_TOKENS = 32
 
@@ -60,25 +60,8 @@ def _now() -> str:
 
 
 def strip_think_blocks(text: str) -> str:
-    """Remove ``<think>`` blocks with depth tracking so nested blocks cannot leak their outer tail.
-
-    An unterminated block drops everything after its opening tag; stray closing tags are removed.
-    """
-    parts: list[str] = []
-    depth = 0
-    position = 0
-    for tag in _THINK_TAG.finditer(text):
-        if depth == 0:
-            parts.append(text[position:tag.start()])
-        position = tag.end()
-        token = tag.group(0)
-        if token.startswith("</"):
-            depth = max(0, depth - 1)
-        elif not token.endswith("/>"):
-            depth += 1
-    if depth == 0:
-        parts.append(text[position:])
-    return "".join(parts)
+    """Remove ``<think>`` blocks via the shared nesting-aware core stripper."""
+    return _core_redaction.strip_think_blocks(text)
 
 
 def _clean_text(text: object, field: str) -> str:

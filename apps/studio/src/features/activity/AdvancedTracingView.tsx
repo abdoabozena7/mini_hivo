@@ -217,7 +217,7 @@ function TraceFilter({ label, all, options, selection, onChange, testId }: {
   return (
     <label className="act-field">
       {label}
-      <select data-testid={testId} value={index < 0 ? "" : index}
+      <select className="orch-input" data-testid={testId} value={index < 0 ? "" : index}
         onChange={(event) => onChange(event.currentTarget.value === "" ? undefined : options[Number(event.currentTarget.value)]?.value)}>
         <option value="">{all}</option>
         {options.map((option, i) => <option key={option.value} value={i}>{redactClientSecrets(option.label)}</option>)}

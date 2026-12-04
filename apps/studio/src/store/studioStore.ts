@@ -48,6 +48,8 @@ export interface SessionView {
   stepRationale: string | null;
   plan: PlanSnapshot | null;
   diffs: FileDiffRecord[];
+  /** Paths changed by the current run (`null` when the run has not reported explicit per-run `modified_files`). */
+  runModifiedFiles?: string[] | null;
   approvals: ApprovalRequestRecord[];
   clarifications: ClarificationRecord[];
   checkpoints: CheckpointRecord[];
@@ -138,7 +140,14 @@ export interface StudioState extends SessionView, StudioActions {
   gitError: string | null;
   terminalCommand: string;
   terminalResult: WorkspaceCommandResult | null;
+  terminalSessionId?: string | null;
   terminalBusy: boolean;
+  /**
+   * Counts the events after which the active workspace's files may have changed: `file.diff.updated`,
+   * `checkpoint.restored` and a run reaching a terminal status. It only grows, so a file listing or preview
+   * is stale whenever its value differs from the one it was loaded at.
+   */
+  workspaceFileRevision: number;
 }
 
 export interface StudioStore extends StudioActions {
@@ -186,7 +195,7 @@ export function studioCommandAvailability(
 
 function emptyView(runStatus: RunStatus = "idle", runId: string | null = null): SessionView {
   return {
-    messages: [], draftMessage: null, streamingDraft: null, stepRationale: null, plan: null, diffs: [],
+    messages: [], draftMessage: null, streamingDraft: null, stepRationale: null, plan: null, diffs: [], runModifiedFiles: null,
     approvals: [], clarifications: [], checkpoints: [], verifications: [], verificationStatus: null, agents: [], activeCount: 0,
     toolRecords: [], rationaleSteps: [], traceEvents: [], runStatus, runId, lastSeq: 0,
   };
@@ -288,13 +297,15 @@ function applyMessages(view: SessionView, event: ServerEventEnvelope): void {
  */
 function setRunId(view: SessionView, runId: string | null): void {
   if (view.runId === runId) return;
-  if (runId && view.runId) {
+  const hadPriorRun = Boolean(runId && view.runId);
+  if (hadPriorRun) {
     view.agents = [];
     view.activeCount = 0;
     view.stepRationale = null;
   }
   view.runId = runId;
-  view.diffs = [];
+  view.diffs = hadPriorRun ? view.diffs.filter((diff) => diff.state === "written" || diff.state === "verified") : [];
+  view.runModifiedFiles = hadPriorRun ? [] : null;
   view.verifications = [];
   view.verificationStatus = null;
   view.toolRecords = [];
@@ -364,6 +375,15 @@ const eventBelongsToRun = (view: Pick<SessionView, "runId">, event: ServerEventE
   return !view.runId || !eventRunId || eventRunId === view.runId;
 };
 
+/** Events after which a file listing, file content or preview of the workspace may no longer match the disk. */
+function changesWorkspaceFiles(event: ServerEventEnvelope): boolean {
+  switch (event.type) {
+    case "file.diff.updated": case "checkpoint.restored": return true;
+    case "run.status": return isTerminalRunStatus(statusOf(event.payload.status ?? event.payload.run_status));
+    default: return false;
+  }
+}
+
 /** Normalizes an `agent.status` record; the optional swarm fields are kept only when they have their documented type. */
 function agentFrom(raw: Record<string, unknown>, existing: AgentActivity | undefined, state: AgentActivityState): AgentActivity {
   const next = { ...existing, ...raw, name: text(raw.name ?? raw.label) ?? existing?.name, state } as AgentActivity;
@@ -380,6 +400,9 @@ function agentFrom(raw: Record<string, unknown>, existing: AgentActivity | undef
   const files = Array.isArray(raw.target_files)
     ? raw.target_files.filter((file): file is string => typeof file === "string") : existing?.target_files;
   if (files === undefined) delete next.target_files; else next.target_files = files;
+  const changed = Array.isArray(raw.changed_files)
+    ? raw.changed_files.filter((file): file is string => typeof file === "string") : existing?.changed_files;
+  if (changed === undefined) delete next.changed_files; else next.changed_files = changed;
   if (!agentStates.has(String(next.status))) delete next.status;
   return next;
 }
@@ -401,6 +424,12 @@ function reduceEvent(previous: SessionView, event: ServerEventEnvelope): Session
         setRunId(view, eventRunId ?? view.runId);
         setRunStatus(view, status);
         view.verificationStatus = verificationStatusOf(payload.verification_status) ?? view.verificationStatus;
+        if (Array.isArray(payload.modified_files)) {
+          const reported = payload.modified_files.filter((file): file is string => typeof file === "string");
+          view.runModifiedFiles = Array.from(new Set([...(view.runModifiedFiles ?? []), ...reported]));
+        } else if (typeof payload.file_changes === "number" && payload.file_changes === 0 && !view.runModifiedFiles?.length) {
+          view.runModifiedFiles = [];
+        }
       }
       break;
     }
@@ -415,8 +444,17 @@ function reduceEvent(previous: SessionView, event: ServerEventEnvelope): Session
     case "file.diff.updated": {
       if (!belongsToCurrentRun) break;
       const file = recordOf(payload.diff ?? payload.file) ?? payload;
-      if (Array.isArray(payload.diffs)) view.diffs = payload.diffs as unknown as FileDiffRecord[];
-      else if (typeof file.path === "string" && belongs(file)) view.diffs = upsert(view.diffs, file as unknown as FileDiffRecord, "path");
+      if (Array.isArray(payload.diffs)) {
+        const incoming = payload.diffs as unknown as FileDiffRecord[];
+        view.diffs = incoming;
+        view.runModifiedFiles = incoming.filter((diff) => diff.state === "written" || diff.state === "verified").map((diff) => diff.path);
+      } else if (typeof file.path === "string" && belongs(file)) {
+        const record = file as unknown as FileDiffRecord;
+        view.diffs = upsert(view.diffs, record, "path");
+        if (record.state === "written" || record.state === "verified") {
+          view.runModifiedFiles = Array.from(new Set([...(view.runModifiedFiles ?? []), record.path]));
+        }
+      }
       break;
     }
     case "approval.requested": case "approval.resolved": {
@@ -476,6 +514,19 @@ function reduceEvent(previous: SessionView, event: ServerEventEnvelope): Session
   return view;
 }
 
+/** A `session.snapshot` event carries the session summary flat, so a title at the top level is the session's new title. */
+function flatSessionSummary(snapshot: SessionSnapshot, workspaceId: string, sessionId: string): SessionSummary | undefined {
+  const title = text(snapshot.title);
+  if (!title?.trim()) return undefined;
+  const raw = recordOf(snapshot);
+  const createdAt = text(raw?.created_at);
+  const updatedAt = text(raw?.updated_at);
+  return {
+    session_id: sessionId, workspace_id: workspaceId, title,
+    ...(createdAt ? { created_at: createdAt } : {}), ...(updatedAt ? { updated_at: updatedAt } : {}),
+  };
+}
+
 /** Folds a REST snapshot into a session view; null when the snapshot is stale or belongs to another chat. */
 export function viewFromSnapshot(
   previous: SessionView, snapshot: SessionSnapshot, workspaceId: string, sessionId: string,
@@ -492,11 +543,18 @@ export function viewFromSnapshot(
   });
   const runId = snapshot.run === null ? null : snapshot.run?.run_id ?? snapshot.run_id ?? summary?.run_id ?? summary?.active_run_id ?? previous.runId;
   const sameRun = runId === previous.runId;
+  const rawRun = recordOf(snapshot.run);
+  const snapshotModified = Array.isArray(rawRun?.modified_files)
+    ? rawRun.modified_files.filter((file): file is string => typeof file === "string")
+    : typeof rawRun?.file_changes === "number" && rawRun.file_changes === 0 ? [] : undefined;
   const next: SessionView = {
     ...previous,
     messages: messages ?? previous.messages,
     plan: snapshot.plan === undefined ? previous.plan : snapshot.plan,
-    diffs: snapshot.diffs ?? (sameRun ? previous.diffs : []),
+    diffs: snapshot.diffs ?? (sameRun ? previous.diffs : previous.diffs.filter((diff) => diff.state === "written" || diff.state === "verified")),
+    runModifiedFiles: snapshotModified !== undefined
+      ? (sameRun && previous.runModifiedFiles ? Array.from(new Set([...previous.runModifiedFiles, ...snapshotModified])) : snapshotModified)
+      : (sameRun ? previous.runModifiedFiles ?? null : null),
     approvals: snapshot.approvals?.filter((approval) => approval.workspace_id === workspaceId && approval.session_id === sessionId) ?? previous.approvals,
     clarifications: snapshot.clarifications ?? previous.clarifications,
     checkpoints: snapshot.checkpoints?.map((record) => ({ ...record, paths: record.paths ?? record.files ?? record.target_files })) ?? previous.checkpoints,
@@ -593,7 +651,7 @@ export function createStudioStore(initialApi?: HivoApiClient): StudioStore {
       ++workspaceGeneration;
       ++gitRequest;
       ++terminalRequest;
-      next = { ...next, gitStatus: null, gitDiff: null, gitError: null, terminalResult: null, terminalBusy: false };
+      next = { ...next, gitStatus: null, gitDiff: null, gitError: null, terminalResult: null, terminalSessionId: null, terminalBusy: false };
     }
     const workspaceId = next.workspace_id;
     const sessionId = next.session_id;
@@ -651,7 +709,8 @@ export function createStudioStore(initialApi?: HivoApiClient): StudioStore {
     return views.get(workspaceKey(workspaceId, sessionId)) ?? EMPTY_VIEW;
   }
 
-  function changeView(workspaceId: string, sessionId: string, value: SessionView): void {
+  /** Stores the view and publishes it; returns whether listeners were notified. */
+  function changeView(workspaceId: string, sessionId: string, value: SessionView): boolean {
     views.set(workspaceKey(workspaceId, sessionId), value);
     const session = state.sessionsByWorkspace[workspaceId]?.find((entry) => entry.session_id === sessionId);
     const firstPrompt = (!session?.title || session.title === "New chat")
@@ -660,7 +719,11 @@ export function createStudioStore(initialApi?: HivoApiClient): StudioStore {
     if (session && (firstPrompt || value.runStatus !== (session.run_status ?? session.status ?? "idle") ||
       value.runId !== (session.run_id ?? session.active_run_id ?? null))) {
       saveSession({ ...session, ...(firstPrompt ? { title: firstPrompt } : {}), run_status: value.runStatus, run_id: value.runId });
-    } else if (active(workspaceId, sessionId)) publish();
+      return true;
+    }
+    if (!active(workspaceId, sessionId)) return false;
+    publish();
+    return true;
   }
 
   function refreshSessions(workspaceId: string): Promise<SessionSummary[]> {
@@ -687,12 +750,13 @@ export function createStudioStore(initialApi?: HivoApiClient): StudioStore {
   }
 
   function applySnapshot(snapshot: SessionSnapshot, workspaceId?: string, sessionId?: string): void {
-    const summary = snapshot.session;
-    const wid = workspaceId ?? summary?.workspace_id ?? snapshot.workspace_id;
-    const sid = sessionId ?? summary?.session_id ?? snapshot.session_id;
+    const nested = snapshot.session;
+    const wid = workspaceId ?? nested?.workspace_id ?? snapshot.workspace_id;
+    const sid = sessionId ?? nested?.session_id ?? snapshot.session_id;
     if (!wid || !sid) return;
     const next = viewFromSnapshot(getView(wid, sid), snapshot, wid, sid);
     if (!next) return;
+    const summary = nested ?? flatSessionSummary(snapshot, wid, sid);
     if (summary) {
       views.set(workspaceKey(wid, sid), next);
       const preview = summary.title === "New chat" ? next.messages.find((message) => message.role === "user")?.content.split(/\r?\n/, 1)[0].slice(0, 100) : undefined;
@@ -710,7 +774,13 @@ export function createStudioStore(initialApi?: HivoApiClient): StudioStore {
       return;
     }
     const next = viewFromEvent(previous, event);
-    if (next) changeView(wid, sid, next);
+    if (!next) return;
+    // Replays behind the snapshot cursor are history the snapshot already shows, and another workspace's files are not on screen.
+    const live = event.ephemeral || event.seq > previous.lastSeq;
+    const filesChanged = live && changesWorkspaceFiles(event) && (state.workspace_id === null || wid === state.workspace_id);
+    // The bump rides along with the view's own notification when there is one.
+    if (filesChanged) state = { ...state, workspaceFileRevision: state.workspaceFileRevision + 1 };
+    if (!changeView(wid, sid, next) && filesChanged) publish();
   }
 
   function closeStream(key: string): void {
@@ -864,6 +934,8 @@ export function createStudioStore(initialApi?: HivoApiClient): StudioStore {
     streamStatuses.clear();
     streamErrors.clear();
     runtimeError = null;
+    // Previews are blob URLs owned by the client; nothing can reload them once the runtime is gone.
+    if (api && typeof api.clearPreviewUrls === "function") api.clearPreviewUrls();
     if (api && getActiveHivoClient() === api) setActiveHivoClient(null);
     publish({ runtimeStatus: "disconnected", terminalBusy: false });
     for (const observers of streamObservers.values()) for (const listener of observers) listener();
@@ -1142,13 +1214,14 @@ export function createStudioStore(initialApi?: HivoApiClient): StudioStore {
     const generation = workspaceGeneration;
     const epoch = connectionEpoch;
     const request = ++terminalRequest;
+    const executedSessionId = state.session_id;
     const isCurrent = () => request === terminalRequest && generation === workspaceGeneration &&
       epoch === connectionEpoch && state.workspace_id === workspaceId;
     publish({ terminalCommand: value, terminalBusy: true, error: null });
     try {
       const result = await client.runWorkspaceCommand(workspaceId, value);
       if (!isCurrent()) return false;
-      publish({ terminalResult: result, terminalBusy: false });
+      publish({ terminalResult: result, terminalSessionId: executedSessionId, terminalBusy: false });
       if (/^git(?:\s|$)/i.test(value)) void refreshWorkspaceGit(workspaceId);
       return true;
     } catch (error) {
@@ -1196,7 +1269,7 @@ export function createStudioStore(initialApi?: HivoApiClient): StudioStore {
     routingMode: "auto", approvalPolicy: "auto_safe", composerMenu: null, confirmClearMemory: false, rollbackPreview: null,
     connectionStatus: "disconnected", runtimeStatus: "disconnected", connectionError: null, error: null, submitting: false,
     gitStatus: null, gitDiff: null, gitError: null, terminalCommand: DEFAULT_TERMINAL_COMMAND, terminalResult: null,
-    terminalBusy: false,
+    terminalSessionId: null, terminalBusy: false, workspaceFileRevision: 0,
   };
   return {
     ...actions, getSnapshot: () => state, getState: () => state, getSessionView: getView, getApi: () => api,

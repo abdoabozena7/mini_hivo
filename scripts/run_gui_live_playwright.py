@@ -4,12 +4,15 @@ The built Studio bundle is served by `hivo.desktop.http_server --allow-browser-b
 installed Ollama model. Playwright (apps/studio/e2e/live_ollama.spec.ts) opens it through the single-use
 `#hivo_bootstrap=<ticket>` URL. Use a fresh --output-dir for each run: `results.json`, `playwright-metrics.json`
 and PNG screenshots are written there, while workspaces and SQLite state are retained in `run-*`.
---dry-run only checks syntax and imports; it makes no probes, files, builds or model calls.
+Case 4 (mid-run clarification, cancel/retry and a brownfield edit) verifies Python artifacts through the same
+isolated Docker sandbox as the service, so the preflight requires Docker and its Python image.
+--dry-run only checks syntax, imports and spec/runner agreement; it makes no probes, files, builds or model calls.
 """
 
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable
 from contextlib import suppress
 from datetime import datetime, timezone
 from hashlib import sha256
@@ -35,22 +38,43 @@ if __name__ == "__main__":
 if __package__ in (None, ""):
     sys.path.insert(0, str(ROOT))
 
+from hivo.desktop.docker_sandbox import DEFAULT_IMAGE as DOCKER_IMAGE  # noqa: E402
+from hivo.desktop.docker_sandbox import IsolatedDockerSandbox, probe_docker_status  # noqa: E402
 from hivo.desktop.process_supervisor import spawn_managed_process, terminate_process_tree  # noqa: E402
 from hivo.desktop.protocol import HandshakeInfo  # noqa: E402
 from hivo.providers import DEFAULT_OLLAMA_BASE_URL  # noqa: E402
 
 Json = dict[str, Any]
+# Runs a command in the isolated sandbox over a workspace copy and returns (exit code or None, stdout).
+Executor = Callable[[Path, list[str]], tuple[int | None, str]]
 OLLAMA = urlsplit(DEFAULT_OLLAMA_BASE_URL)
 CASE_IDS = (
     "case1_english_hello",
     "case2_arabic_hello",
     "case3_full_orchcode_component_and_swarm_showcase",
+    "case4_midrun_clarification_retry_and_brownfield",
 )
+# Case N runs in HIVO_LIVE_WORKSPACE_N; the spec reads the same names.
+WORKSPACE_ENV = tuple(f"HIVO_LIVE_WORKSPACE_{number}" for number in range(1, len(CASE_IDS) + 1))
 STARTUP_TIMEOUT_SEC = 30
 CASE3_SEED_README = (
     "# OrchCode Showcase Workspace\n\n"
     "Seed Git repository for Mini Hivo Studio live component and 5-layer swarm verification.\n"
 )
+CASE3_SCREENSHOT_COUNT = 11
+# A verified 2-module swarm reports exactly these agents: no wrapper node stands in for the whole swarm.
+CASE3_SWARM_NODE_IDS = (
+    "orchestrator", "swarm:planner", "swarm:worker:calc_core.py", "swarm:worker:cli.py",
+    "swarm:falsifier", "swarm:integration", "swarm:verifier",
+)
+# Existing files are offered as clarification options, so they must be present and stay byte-identical.
+CASE4_SEED_FILES = {
+    "helper.py": b'def shout(text: str) -> str:\n    """Return the text in upper case with an exclamation mark."""\n    return text.upper() + "!"\n',
+    "notes.txt": b"Studio live Case 4 seed notes.\nExisting files are offered as clarification options.\n",
+}
+CASE4_FILES = tuple(sorted((*CASE4_SEED_FILES, "triple_mod.py", "str_ops.py", "app_rev.py")))
+CASE4_SCREENSHOT_COUNT = 6
+CASE4_TITLE_PLACEHOLDER = "New chat"
 
 
 class GuiLiveError(RuntimeError):
@@ -139,6 +163,20 @@ def preflight_service_chromium() -> Json:
     except Exception as error:
         raise GuiLiveError(f"Service Chromium readiness failed ({type(error).__name__}); run "
                            "`python -m playwright install chromium`.") from None
+
+
+def preflight_docker() -> Json:
+    # Case 4 saves Python files whose only independent oracle is a run in the isolated Docker sandbox.
+    status = probe_docker_status()
+    require(status.available, f"Docker is required to verify Python artifacts: {status.detail}")
+    image = os.environ.get("HIVO_DOCKER_SANDBOX_IMAGE") or DOCKER_IMAGE
+    try:
+        inspected = subprocess.run(["docker", "image", "inspect", image], stdin=subprocess.DEVNULL,
+                                   capture_output=True, check=False, timeout=15)
+    except (OSError, subprocess.SubprocessError) as error:
+        raise GuiLiveError(f"Docker image inspection failed ({type(error).__name__}).") from None
+    require(inspected.returncode == 0, f"Docker image {image} is not installed; run `docker pull {image}`.")
+    return {"status": "passed", "server_version": status.server_version, "image": image}
 
 
 def build_studio() -> None:
@@ -233,8 +271,135 @@ def seed_git_workspace(folder: Path) -> None:
     require(commit.returncode == 0, f"git commit failed in {folder.name}: {commit.stderr.strip()[:200]}")
 
 
+def seed_case4_workspace(folder: Path) -> None:
+    for name, data in CASE4_SEED_FILES.items():
+        (folder / name).write_bytes(data)
+
+
+def sha256_file(path: Path) -> str | None:
+    return sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+
+
+def nested(value: Any, *keys: str) -> Any:
+    for key in keys:
+        value = value.get(key) if isinstance(value, dict) else None
+    return value
+
+
+def same(left: Any, right: Any) -> bool:
+    # A missing artifact and a missing metric must never count as equal.
+    return left is not None and left == right
+
+
+def docker_executor(staging_root: Path) -> Executor:
+    staging_root.mkdir(parents=True, exist_ok=True)
+    sandbox = IsolatedDockerSandbox(staging_root=staging_root)
+    image = os.environ.get("HIVO_DOCKER_SANDBOX_IMAGE") or DOCKER_IMAGE
+
+    def execute(folder: Path, command: list[str]) -> tuple[int | None, str]:
+        result = sandbox.run_in_container(folder, command, image=image, timeout_sec=60)
+        return (result.exit_code if result.available and not result.timed_out else None), result.stdout
+
+    return execute
+
+
+def check_case4_behavior(folder: Path, execute: Executor) -> Json:
+    """Re-run the retained Python artifacts, instead of trusting the run's own verdicts."""
+    probes = {
+        "triple_mod.py": (
+            ["python3", "-B", "-c", "import triple_mod as m; "
+             "print('RESULT', m.triple(7), m.triple(-2), m.quadruple(7), m.quadruple(-2))"],
+            lambda out: "RESULT 21 -6 28 -8" in out.splitlines(),
+        ),
+        "str_ops.py": (
+            ["python3", "-B", "-c", "import str_ops as m; print('RESULT', m.reverse_text('hivo'), m.reverse_text('ab'))"],
+            lambda out: "RESULT ovih ba" in out.splitlines(),
+        ),
+        "app_rev.py": (["python3", "-B", "app_rev.py", "hivo"], lambda out: "ovih" in out),
+    }
+    results: Json = {}
+    for name, (command, accepts) in probes.items():
+        code, stdout = execute(folder, command)
+        results[name] = {"exit_code": code, "passed": code == 0 and bool(accepts(stdout))}
+    return {"probes": results, "passed": all(item["passed"] for item in results.values())}
+
+
+def check_case4(case: Json, folder: Path, session: Json | None, execute: Executor) -> Json:
+    """Independently re-read Case 4's workspace, its SQLite-backed session and its retained artifacts."""
+    listing = sorted(path.name for path in folder.iterdir())
+    digests = {name: sha256_file(folder / name) for name in CASE4_FILES}
+    seeds = {name: sha256(data).hexdigest() for name, data in CASE4_SEED_FILES.items()}
+    title = nested(case, "session_title", "after")
+    diffs = [(item.get("path"), item.get("change_type"), item.get("state")) for item in (session or {}).get("diffs", [])]
+    session_ok = (
+        session is not None and same(title, session.get("title")) and title != CASE4_TITLE_PLACEHOLDER
+        and nested(session, "run", "status") == "verified" and diffs == [("triple_mod.py", "modified", "verified")]
+    )
+    # Only a workspace holding exactly the expected files is worth executing.
+    behavior = (check_case4_behavior(folder, execute) if listing == list(CASE4_FILES)
+                else {"passed": False, "skipped": "unexpected workspace files"})
+    metrics_match = (
+        all(same(digests[name], seed) and same(nested(case, "seed_files", name, "sha256"), seed) for name, seed in seeds.items())
+        and same(nested(case, "triple_mod_py", "sha256"), nested(case, "brownfield", "triple_mod_py_before", "sha256"))
+        and same(digests["triple_mod.py"], nested(case, "brownfield", "triple_mod_py", "sha256"))
+        and digests["triple_mod.py"] != nested(case, "triple_mod_py", "sha256")
+        and same(digests["str_ops.py"], nested(case, "swarm_artifacts", "str_ops.py", "sha256"))
+        and same(digests["app_rev.py"], nested(case, "swarm_artifacts", "app_rev.py", "sha256"))
+        and len(case.get("screenshots", [])) == CASE4_SCREENSHOT_COUNT
+    )
+    return {
+        "workspace_files": listing, "sha256": digests, "session_title": session.get("title") if session else None,
+        "session_diffs": diffs, "session_ok": session_ok, "behavior": behavior,
+        "matches_gui_metrics": bool(listing == list(CASE4_FILES) and metrics_match and session_ok and behavior["passed"]),
+    }
+
+
+def check_case3(case: Json, folder: Path, agent_ids: list[str] | None) -> Json:
+    readme, calc_core, cli = (sha256_file(folder / name) for name in ("README.md", "calc_core.py", "cli.py"))
+    artifacts = case.get("swarm_artifacts", {})
+    expected = sorted(CASE3_SWARM_NODE_IDS)
+    matches = (
+        same(readme, nested(case, "seed_readme", "sha256"))
+        and same(calc_core, nested(artifacts, "calc_core.py", "sha256"))
+        and same(cli, nested(artifacts, "cli.py", "sha256"))
+        and len(case.get("screenshots", [])) == CASE3_SCREENSHOT_COUNT
+        and sorted(case.get("swarm_agent_ids") or []) == expected
+        and agent_ids is not None and sorted(agent_ids) == expected
+    )
+    return {
+        "readme_sha256": readme, "calc_core_py_sha256": calc_core, "cli_py_sha256": cli,
+        "swarm_agent_ids": agent_ids, "matches_gui_metrics": bool(matches),
+    }
+
+
+def check_hello(case: Json, folder: Path) -> Json:
+    digest = sha256_file(folder / "hello.html")
+    return {"hello_html_sha256": digest, "matches_gui_metrics": same(digest, nested(case, "hello_html", "sha256"))}
+
+
+def reread_session(port: int, token: str, session_id: object) -> Json | None:
+    if not isinstance(session_id, str) or not session_id:
+        return None
+    try:
+        return request(port, f"/api/sessions/{session_id}", token=token)
+    except (GuiLiveError, OSError, ValueError):
+        return None
+
+
+def independent_check(case: Json, workspaces: tuple[Path, ...], handshake: HandshakeInfo, staging_root: Path) -> Json:
+    index = CASE_IDS.index(case["case_id"])
+    folder = workspaces[index]
+    if index < 2:
+        return check_hello(case, folder)
+    session = reread_session(handshake.port, handshake.auth_token, case.get("session_id"))
+    if index == 2:
+        agents = session.get("active_agents") if session else None
+        return check_case3(case, folder, [agent.get("agent_id") for agent in agents] if isinstance(agents, list) else None)
+    return check_case4(case, folder, session, docker_executor(staging_root))
+
+
 def run_playwright(args: argparse.Namespace, output: Path, run_root: Path, handshake: HandshakeInfo,
-                   workspaces: tuple[Path, Path, Path], ticket: str) -> int:
+                   workspaces: tuple[Path, ...], ticket: str) -> int:
     config = run_root / "playwright.live.config.ts"
     write_playwright_config(config, run_root, args.timeout_seconds)
     env = os.environ.copy()
@@ -242,15 +407,15 @@ def run_playwright(args: argparse.Namespace, output: Path, run_root: Path, hands
         env.pop(name)
     env.update(
         HIVO_LIVE_OLLAMA_E2E="1", HIVO_LIVE_STUDIO_URL=f"http://127.0.0.1:{handshake.port}",
-        HIVO_LIVE_BOOTSTRAP_TICKET=ticket, HIVO_LIVE_WORKSPACE_1=str(workspaces[0]),
-        HIVO_LIVE_WORKSPACE_2=str(workspaces[1]), HIVO_LIVE_WORKSPACE_3=str(workspaces[2]),
-        HIVO_LIVE_OUTPUT_DIR=str(output),
+        HIVO_LIVE_BOOTSTRAP_TICKET=ticket, HIVO_LIVE_OUTPUT_DIR=str(output),
         HIVO_LIVE_TURN_TIMEOUT_MS=str(int(args.timeout_seconds * 1000)), HIVO_LIVE_MODEL=args.worker_model,
+        **{name: str(folder) for name, folder in zip(WORKSPACE_ENV, workspaces, strict=True)},
     )
     command = [shutil.which("npx") or "npx", "playwright", "test", "--config", str(config)]
+    # Case 4 waits for up to three model turns after its first prompt (retry, brownfield).
     try:
         return subprocess.run(
-            command, cwd=STUDIO, env=env, timeout=len(CASE_IDS) * args.timeout_seconds + 600, check=False,
+            command, cwd=STUDIO, env=env, timeout=(len(CASE_IDS) + 2) * args.timeout_seconds + 900, check=False,
         ).returncode
     except subprocess.TimeoutExpired:
         return 124
@@ -301,7 +466,8 @@ def run_live(args: argparse.Namespace) -> int:
         blocked = False
         for name, probe in {"ollama": lambda: preflight_ollama(args.worker_model),
                             "tooling": lambda: preflight_tooling(args.skip_build),
-                            "service_chromium": preflight_service_chromium}.items():
+                            "service_chromium": preflight_service_chromium,
+                            "docker": preflight_docker}.items():
             try:
                 preflight[name] = probe()
             except Exception as error:
@@ -314,14 +480,11 @@ def run_live(args: argparse.Namespace) -> int:
             if not args.skip_build:
                 build_studio()
             scratch = run_root / "scratch"
-            workspaces = (
-                run_root / "case-1-workspace",
-                run_root / "case-2-workspace",
-                run_root / "case-3-workspace",
-            )
+            workspaces = tuple(run_root / f"case-{number}-workspace" for number in range(1, len(CASE_IDS) + 1))
             for folder in (scratch, *workspaces):
                 folder.mkdir(parents=True, mode=0o700)
             seed_git_workspace(workspaces[2])
+            seed_case4_workspace(workspaces[3])
             process, job, handshake = start_service(run_root / "state", run_root / "handshake.json",
                                                     service_environment(scratch, args.worker_model))
             service = (process, job)
@@ -340,40 +503,11 @@ def run_live(args: argparse.Namespace) -> int:
             for case in report["cases"].values():
                 if case["status"] == "passed":
                     # Independent re-read of the retained workspace artifacts and SQLite state.
-                    if case["case_id"] in CASE_IDS[:2]:
-                        folder = workspaces[0] if case["case_id"] == CASE_IDS[0] else workspaces[1]
-                        hello = folder / "hello.html"
-                        digest = sha256(hello.read_bytes()).hexdigest() if hello.is_file() else None
-                        case["independent_file_check"] = {
-                            "hello_html_sha256": digest, "matches_gui_metrics": digest == case["hello_html"]["sha256"],
-                        }
-                    else:
-                        folder = workspaces[2]
-                        readme = folder / "README.md"
-                        calc_core = folder / "calc_core.py"
-                        cli = folder / "cli.py"
-                        readme_sha = sha256(readme.read_bytes()).hexdigest() if readme.is_file() else None
-                        calc_sha = sha256(calc_core.read_bytes()).hexdigest() if calc_core.is_file() else None
-                        cli_sha = sha256(cli.read_bytes()).hexdigest() if cli.is_file() else None
-                        artifacts = case.get("swarm_artifacts", {})
-                        matches = (
-                            readme_sha is not None
-                            and readme_sha == case.get("seed_readme", {}).get("sha256")
-                            and calc_sha is not None
-                            and calc_sha == artifacts.get("calc_core.py", {}).get("sha256")
-                            and cli_sha is not None
-                            and cli_sha == artifacts.get("cli.py", {}).get("sha256")
-                            and len(case.get("screenshots", [])) == 11
-                        )
-                        case["independent_file_check"] = {
-                            "readme_sha256": readme_sha,
-                            "calc_core_py_sha256": calc_sha,
-                            "cli_py_sha256": cli_sha,
-                            "matches_gui_metrics": matches,
-                        }
+                    case["independent_file_check"] = independent_check(
+                        case, workspaces, handshake, run_root / "independent-sandbox")
                     case["screenshots_present"] = all((output / name).is_file() for name in case.get("screenshots", []))
                     if not (case["independent_file_check"]["matches_gui_metrics"] and case["screenshots_present"]
-                            and case["console_error_count"] == 0 and case["page_error_count"] == 0):
+                            and case.get("console_error_count") == 0 and case.get("page_error_count") == 0):
                         case["status"] = "failed"
             if playwright_code == 0 and all(case["status"] == "passed" for case in report["cases"].values()):
                 status, exit_code = "passed", 0
@@ -404,7 +538,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--timeout-seconds", type=float, default=900,
                         help="Per-turn deadline for live work and verification in the browser (default: %(default)s).")
     parser.add_argument("--skip-build", action="store_true", help="Reuse the existing apps/studio/dist instead of npm run build.")
-    parser.add_argument("--dry-run", action="store_true", help="Check syntax and imports without probes, files, builds or model calls.")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="Check syntax, imports and spec/runner agreement without probes, files, builds or model calls.")
     args = parser.parse_args(argv)
     if not args.worker_model or len(args.worker_model) > 240 or not args.worker_model.isprintable() or " " in args.worker_model:
         parser.error("--worker-model must be a printable Ollama tag of at most 240 characters")
@@ -413,8 +548,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.dry_run:
         compile(Path(__file__).read_bytes(), str(__file__), "exec")
         require(SPEC.is_file(), f"Missing {SPEC.relative_to(ROOT)}.")
-        require("HIVO_LIVE_OLLAMA_E2E" in SPEC.read_text(encoding="utf-8"), "The live spec is not gated by HIVO_LIVE_OLLAMA_E2E.")
-        print("Dry run passed: syntax, imports and live spec present; no preflight, build or live calls.")
+        spec_text = SPEC.read_text(encoding="utf-8")
+        require("HIVO_LIVE_OLLAMA_E2E" in spec_text, "The live spec is not gated by HIVO_LIVE_OLLAMA_E2E.")
+        missing = [name for name in (*CASE_IDS, *WORKSPACE_ENV) if name not in spec_text]
+        require(not missing, f"The live spec does not use: {', '.join(missing)}.")
+        print("Dry run passed: syntax, imports, live spec, its cases and workspace variables present; "
+              "no preflight, build or live calls.")
         return 0
     try:
         return run_live(args)

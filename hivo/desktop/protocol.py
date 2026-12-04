@@ -5,12 +5,13 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field, fields
 from functools import cache
 from types import UnionType
 from typing import Literal, Self, TypeAlias, get_args, get_origin, get_type_hints
+
+from hivo.app_core import redaction
 
 PROTOCOL_VERSION = "1.0.0"
 ProtocolVersion = Literal["1.0.0"]
@@ -394,19 +395,6 @@ class SubmitTurnRequest(_WireRecord):
     approval_policy: ApprovalPolicy
 
 
-_AUTHORIZATION_HEADER = re.compile(r"(\bauthorization[ \t]*:[ \t]*)[^ \t\r\n][^\r\n]*", re.IGNORECASE)
-_QUOTED_AUTHORIZATION = re.compile(
-    r"""(?P<label>(?P<key>["'])authorization(?P=key)[ \t]*:[ \t]*)(?P<quote>["'])"""
-    r"""(?:\\[^\r\n]|(?!(?P=quote))[^\\\r\n])*(?P=quote)""",
-    re.IGNORECASE,
-)
-_BEARER_TOKEN = re.compile(r"(\bbearer[ \t]+)[A-Za-z0-9._~+/=-]+", re.IGNORECASE)
-_API_KEY = re.compile(r"\b(?:sk-|gsk_|nvapi-|AIza)[A-Za-z0-9_-]+")
-
-
 def redact_sensitive_text(text: str) -> str:
     """Mask credential values for display without changing CR or LF boundaries."""
-    text = _QUOTED_AUTHORIZATION.sub(r"\g<label>\g<quote>[REDACTED]\g<quote>", text)
-    text = _AUTHORIZATION_HEADER.sub(r"\g<1>[REDACTED]", text)
-    text = _BEARER_TOKEN.sub(r"\g<1>[REDACTED]", text)
-    return _API_KEY.sub("[REDACTED]", text)
+    return redaction.redact_sensitive_text(text)

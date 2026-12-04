@@ -5,10 +5,46 @@ import type {
   AgentRuntimeSwarmMessage,
   AgentRuntimeSwarmNode,
   AgentRuntimeSwarmNodeStatus,
-  AgentRuntimeSwarmState
+  AgentRuntimeSwarmState,
+  ToolCall
 } from "@hivo/protocol";
 import { sendRuntimeAgentMessage } from "../../lib/agentRuntime";
 import { inspectNodeStats, isMessageableNode, STATUS_COLORS, STATUS_LABELS } from "./swarmLayout";
+
+const ORCHESTRATOR_DESCRIPTION = "Root orchestrator coordinating scoped plan tasks and verification gates.";
+const SPECIALIST_DESCRIPTION = "Specialized planning / adversarial review sub-agent.";
+const WORKER_DESCRIPTION = "Fenced Mini Hivo worker — writes strictly inside assigned target files.";
+const KIND_DESCRIPTIONS: Partial<Record<AgentRuntimeSwarmNode["kind"], string>> = {
+  coordinator: ORCHESTRATOR_DESCRIPTION,
+  root: ORCHESTRATOR_DESCRIPTION,
+  gate: "Independent deterministic verification gate.",
+  specialist: SPECIALIST_DESCRIPTION,
+  splitter: SPECIALIST_DESCRIPTION,
+  goal_keeper: SPECIALIST_DESCRIPTION,
+  worker: WORKER_DESCRIPTION,
+  executor: WORKER_DESCRIPTION,
+  repair_agent: WORKER_DESCRIPTION,
+  task_agent: WORKER_DESCRIPTION
+};
+const GENERIC_AGENT_DESCRIPTION = "Mini Hivo runtime agent — inspect target files, live status, and verification gates above.";
+
+/** The read-only footer describes what this kind of node does, because a coordinator, a gate and a worker do different jobs. */
+function describeAgentKind(kind: AgentRuntimeSwarmNode["kind"]) {
+  return KIND_DESCRIPTIONS[kind] ?? GENERIC_AGENT_DESCRIPTION;
+}
+
+/** The live action, or for a finished node how it ended: its summary, else the last tool call it completed. */
+function describeAction(node: AgentRuntimeSwarmNode, toolCalls: readonly ToolCall[]) {
+  const live = node.currentAction?.trim();
+  if (live) return live;
+  if (node.status === "completed") {
+    const summary = node.summary?.trim();
+    if (summary) return summary;
+    const lastTool = toolCalls.filter((call) => call.status === "success" && node.evidenceRefs.includes(call.id)).at(-1);
+    if (lastTool) return `Completed ${lastTool.toolName}${lastTool.inputSummary ? ` ${lastTool.inputSummary}` : ""}`;
+  }
+  return "Not reported yet.";
+}
 
 export function SwarmOverview({
   session,
@@ -221,6 +257,8 @@ export function SwarmAgentInspector({
     [canMessage, node, swarm.messages]
   );
   const stats = useMemo(() => node ? inspectNodeStats(swarm, node.id) : undefined, [node, swarm]);
+  // Work items are plan task ids such as "file-1"; the inspector shows the titles a person can read.
+  const taskTitles = useMemo(() => new Map((session.tasks ?? []).map((task) => [task.id, task.title])), [session.tasks]);
 
   useEffect(() => {
     setDraft("");
@@ -286,7 +324,7 @@ export function SwarmAgentInspector({
           </details>
         ) : null}
         <div className="swarm-agent-grid">
-          <div><strong>Action</strong><span>{node.currentAction ?? "Not reported yet."}</span></div>
+          <div><strong>Action</strong><span>{describeAction(node, session.toolCalls ?? [])}</span></div>
           <div><strong>Summary</strong><span>{node.summary ?? node.output ?? "Not reported yet."}</span></div>
           {node.depth !== undefined ? <div><strong>Depth</strong><span>Level {node.depth}</span></div> : null}
           {node.complexity !== undefined ? (
@@ -294,7 +332,7 @@ export function SwarmAgentInspector({
           ) : null}
           {node.complexityRationale ? <div><strong>Why</strong><span>{node.complexityRationale}</span></div> : null}
           <div><strong>Children</strong><span>{stats ? `${stats.directChildren} direct | ${stats.agentCount} agent(s) | ${stats.workItemCount} work item(s)` : "None"}</span></div>
-          <div><strong>Work items</strong><span>{node.workItemRefs.length ? node.workItemRefs.slice(0, 8).join(", ") : "None"}</span></div>
+          <div><strong>Work items</strong><span>{node.workItemRefs.length ? node.workItemRefs.slice(0, 8).map((ref) => taskTitles.get(ref) ?? ref).join(", ") : "None"}</span></div>
           <div><strong>Artifacts</strong><span>{node.artifactRefs.length ? node.artifactRefs.slice(0, 8).join(", ") : "None"}</span></div>
           <div><strong>Target files</strong><span>{node.targetFiles.length ? node.targetFiles.slice(0, 8).join(", ") : "None"}</span></div>
           <div><strong>Changed files</strong><span>{node.changedFiles.length ? node.changedFiles.slice(0, 8).join(", ") : "None"}</span></div>
@@ -330,7 +368,7 @@ export function SwarmAgentInspector({
         <section className="swarm-agent-chat compact">
           <div className="swarm-agent-chat-header">
             <strong>Worker status</strong>
-            <small>Fenced Mini Hivo worker — inspect target files, live status, and verification gates above.</small>
+            <small>{describeAgentKind(node.kind)}</small>
           </div>
         </section>
       ) : (

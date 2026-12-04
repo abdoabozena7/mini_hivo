@@ -7,8 +7,9 @@ import {
 import { Fragment, memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties, KeyboardEvent, PointerEvent, ReactNode, RefObject } from "react";
 import type { AgentRuntimeSession } from "@hivo/protocol";
-import type { CheckpointRecord, SessionSummary, StreamStatus } from "../api/client";
+import type { CheckpointRecord, ClarificationSubmission, SessionSummary, StreamStatus } from "../api/client";
 import { WORKSPACE_PATH_EXAMPLE, pickWorkspaceFolder } from "../api/tauriBridge";
+import { readClarificationQuestions } from "../features/activity/ApprovalAndClarificationCards";
 import type { PlanEditRequest } from "../features/activity/TodoPlanView";
 import { defaultClientMessageId } from "../features/chat/Composer";
 import { filterSlashCommands, isSlashPaletteQuery, slashItemName } from "../features/chat/SlashPalette";
@@ -36,7 +37,7 @@ import type { ActiveFileReference, AgentSidePanelModel, FileReference, PlanDraft
 import { isSafeRelativeFilePath, usePreference, useWorkspaceFiles } from "./hooks";
 import { CopyMessageButton, MessageMarkdown } from "./cards/OrchCodeMarkdown";
 import {
-  CodeChangesCard, CompactCommandCallout, CompactOutcomeCallout, CurrentStepCard, InlineActivityFeed,
+  CodeChangesCard, CompactCommandCallout, CompactOutcomeCallout, CurrentStepCard,
   InlineAgentOverview, PrimaryActionCard, ReasoningTimelineView, RecursiveThoughtChain, RunResultCard,
   SessionTruthStrip,
 } from "./cards/OrchCodeRunCards";
@@ -58,11 +59,65 @@ const SIDEBAR_WIDTH_KEY = "hivo.sidebarWidth";
 const COLLAPSED_PROJECTS_KEY = "hivo.collapsedProjects";
 const PET_VISIBLE_KEY = "hivo.petVisible";
 
-const TOOLBAR_COMMANDS = [
-  ["/plan", ClipboardList], ["/todo", ListTodo], ["/diff", Diff], ["/live", Workflow],
-  ["/trace", GitBranch], ["/pause", Pause], ["/rollback", RotateCcw], ["/memory", FileText],
-  ["/doctor", Stethoscope], ["/models", Settings],
-] as const;
+const TOOLBAR_ICONS = {
+  "/plan": ClipboardList, "/todo": ListTodo, "/diff": Diff, "/trace": GitBranch,
+  "/live": Workflow, "/pause": Pause, "/rollback": RotateCcw,
+  "/memory": FileText, "/doctor": Stethoscope, "/models": Settings,
+};
+
+function canRetryRun(status: StudioState["runStatus"]) {
+  return !isActiveRunStatus(status) && (status === "failed" || status === "failed_provider" || status === "cancelled");
+}
+
+function lastUserRequest(messages: StudioState["messages"]) {
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    if (messages[index].role === "user") return messages[index].content.trim();
+  }
+  return "";
+}
+
+function getComposerClarification(state: StudioState) {
+  if (state.runStatus !== "waiting_clarification") return null;
+  const pending = state.clarifications.filter((entry) => clarificationIsCurrent(entry, state));
+  return pending.length === 1 && readClarificationQuestions(pending[0])?.length === 1 ? pending[0] : null;
+}
+
+function clarificationKey(state: StudioState, id: string) {
+  return JSON.stringify([state.activeWorkspaceId, state.activeSessionId, state.runId, id]);
+}
+
+type ClarificationReply = { key: string; status: "submitting" | "submitted" };
+
+type WorkspaceFileSelection = { workspaceId: string; path: string };
+
+function useWorkspaceFileContent(store: StudioStore, selection: WorkspaceFileSelection | null, revision: string): FileContentState | null {
+  const request = useMemo(() => selection && { selection, revision }, [selection, revision]);
+  const [result, setResult] = useState<{ request: NonNullable<typeof request>; file: FileContentState } | null>(null);
+
+  useEffect(() => {
+    if (!request) return;
+    const { workspaceId, path } = request.selection;
+    let current = true;
+    function publish(file: FileContentState) {
+      if (current && request && store.getState().activeWorkspaceId === workspaceId) setResult({ request, file });
+    }
+    void (async () => {
+      try {
+        const api = store.getApi();
+        if (!api) throw new Error("Connect to the active workspace first.");
+        const file = await api.readWorkspaceFile(workspaceId, path);
+        publish(file.binary ? { path, content: null, error: "Binary file; text preview unavailable." }
+          : { path, content: file.content, truncated: file.truncated });
+      } catch (error) {
+        publish({ path, content: null, error: errorText(error) });
+      }
+    })();
+    return () => { current = false; };
+  }, [store, request]);
+
+  if (!request) return null;
+  return result?.request === request ? result.file : { path: request.selection.path, content: null, loading: true };
+}
 
 const ACCESS_LABEL: Record<ApprovalPolicy, string> = {
   auto_safe: "Bounded", plan_approval: "Plan approval", autopilot: "Full access",
@@ -290,11 +345,12 @@ function threadScrollPosition(feed: HTMLDivElement) {
   return { top: feed.scrollTop, nearBottom: feed.scrollHeight - feed.scrollTop - feed.clientHeight < 140 };
 }
 
-function ThreadFeed({ session, streamStatus, connectionState, lastEventAt, onOpenActivity, onOpenDiff, onOpenFiles, onOpenApprovals,
-  onOpenPreview, onOpenFileReference, rtlTextMode, agentPanel, approvalProps, showInlineApprovals, visible, submissionCount }: {
+function ThreadFeed({ session, streamStatus, runtimeStatus, runStatus, lastEventAt, onOpenActivity, onOpenDiff, onOpenFiles, onOpenApprovals,
+  onOpenPreview, onOpenFileReference, onRetry, retryDisabled, rtlTextMode, agentPanel, approvalProps, showInlineApprovals, visible, submissionCount }: {
   session: ProjectedOrchCodeSession | null;
   streamStatus: StreamStatus;
-  connectionState: "connected" | "disconnected";
+  runtimeStatus: StreamStatus;
+  runStatus: StudioState["runStatus"];
   lastEventAt?: string;
   onOpenActivity: () => void;
   onOpenDiff: () => void;
@@ -302,6 +358,8 @@ function ThreadFeed({ session, streamStatus, connectionState, lastEventAt, onOpe
   onOpenApprovals: () => void;
   onOpenPreview: () => void;
   onOpenFileReference: (reference: FileReference) => void | Promise<void>;
+  onRetry?: () => void;
+  retryDisabled: boolean;
   rtlTextMode: boolean;
   agentPanel: AgentSidePanelModel;
   approvalProps: DecisionCardsProps;
@@ -347,24 +405,35 @@ function ThreadFeed({ session, streamStatus, connectionState, lastEventAt, onOpe
     });
     const inspectOnly = session.runMode === "inspect_only";
     const hasPendingDecision = Boolean(approvalProps.approvals?.length || approvalProps.clarifications.length);
-    if (hasPendingDecision || (!inspectOnly && session.previewRecommendation)) {
+    const previewReady = session.nextAction?.kind === "preview_ready";
+    const showPrimaryAction = hasPendingDecision || (!inspectOnly && previewReady);
+    const showOutcome = !hasPendingDecision && (
+      session.status !== "completed" || !session.messages.some((message) => message.role === "assistant") ||
+      (previewReady && !showPrimaryAction)
+    );
+    const hasInlineCommand = session.commandExecutions.length > 0 || session.commandRequests.length > 0;
+    if (showPrimaryAction) {
       entries.push(<PrimaryActionCard key="primary-action" session={session} approvalProps={approvalProps}
         showInlineApprovals={showInlineApprovals} onOpenApprovals={onOpenApprovals} onOpenPreview={onOpenPreview} onOpenActivity={onOpenActivity} />);
     }
     if (!inspectOnly) {
       entries.push(
         <Fragment key="run-detail-cards">
-          <RecursiveThoughtChain session={session} onOpenActivity={onOpenActivity} />
-          {agentPanel.agents.length > 0 && <InlineAgentOverview agents={agentPanel.agents} onOpenActivity={onOpenActivity} />}
-          <InlineActivityFeed items={buildPrimaryActivityItems(session).slice(-4)} />
+          {!session.swarmState?.nodes.length && <RecursiveThoughtChain session={session} onOpenActivity={onOpenActivity} />}
+          {!session.swarmState?.nodes.length && agentPanel.agents.length > 0 && <InlineAgentOverview agents={agentPanel.agents} onOpenActivity={onOpenActivity} />}
           <CodeChangesCard session={session} patchStats={getSessionPatchStats(session)} onOpenActivity={onOpenFiles} onOpenDiff={onOpenDiff} />
           <CompactCommandCallout session={session} onOpenActivity={onOpenActivity} />
-          {!session.previewRecommendation && <CompactOutcomeCallout session={session} onOpenPreview={onOpenPreview} onOpenFileReference={onOpenFileReference} />}
-          <RunResultCard session={session} onOpenPreview={onOpenPreview} />
         </Fragment>,
       );
-      if (connectionState === "disconnected") entries.push(<CurrentStepCard key="current-step" session={session}
-        currentStep={describeCurrentStep(session, connectionState)} canReconnect={streamStatus === "reconnecting"} onOpenActivity={onOpenActivity} />);
+    }
+    if (showOutcome) entries.push(<CompactOutcomeCallout key="outcome" session={session} runStatus={runStatus} showPreviewAction={!showPrimaryAction}
+      onOpenPreview={onOpenPreview} onOpenFileReference={onOpenFileReference} onRetry={onRetry} retryDisabled={retryDisabled} />);
+    if (!inspectOnly && !hasInlineCommand) {
+      entries.push(<RunResultCard key="run-result" session={session} onOpenPreview={onOpenPreview} showPreviewAction={!showPrimaryAction && !previewReady} />);
+    }
+    if (!inspectOnly && streamStatus !== "connected") {
+      entries.push(<CurrentStepCard key="current-step" session={session}
+        currentStep={describeCurrentStep(session, "disconnected")} canReconnect={streamStatus === "reconnecting"} onOpenActivity={onOpenActivity} />);
     }
     if (session.streamingMessageId !== null) {
       // The completed message reuses this key and paints its full text in the same commit.
@@ -379,7 +448,7 @@ function ThreadFeed({ session, streamStatus, connectionState, lastEventAt, onOpe
     <div ref={threadFeedRef} className={`thread-feed ${rtlTextMode ? "rtl-text-mode" : ""}`} data-testid="thread-scroll"
       role="log" aria-label="Conversation" aria-relevant="additions text" hidden={!visible}
       onScroll={(event) => { previousScroll.current = threadScrollPosition(event.currentTarget); }}>
-      {session && <SessionTruthStrip session={session} connectionState={connectionState} sseState={streamStatus} lastEventAt={lastEventAt} />}
+      {session && <SessionTruthStrip session={session} connectionState={runtimeStatus} sseState={streamStatus} lastEventAt={lastEventAt} runStatus={runStatus} />}
       {entries}
     </div>
   );
@@ -391,11 +460,11 @@ function TerminalDrawer({ state, store }: { state: StudioState; store: StudioSto
   return (
     <div className="terminal-drawer" role="region" aria-label="Terminal">
       <form className="terminal-controls" onSubmit={(event) => { event.preventDefault(); setCopyError(null); void store.runTerminalCommand(); }}>
-        <input aria-label="Terminal command" value={state.terminalCommand} dir="ltr" onChange={(event) => store.setTerminalCommand(event.target.value)} />
-        <button type="submit" disabled={state.terminalBusy || !state.terminalCommand.trim() || !state.activeWorkspaceId || state.runtimeStatus !== "connected"}>
+        <input className="orch-input" aria-label="Terminal command" value={state.terminalCommand} dir="ltr" onChange={(event) => store.setTerminalCommand(event.target.value)} />
+        <button type="submit" className="primary-button" disabled={state.terminalBusy || !state.terminalCommand.trim() || !state.activeWorkspaceId || state.runtimeStatus !== "connected"}>
           {state.terminalBusy ? "Running?" : "Run classified command"}
         </button>
-        {state.terminalResult && <button type="button" onClick={() => {
+        {state.terminalResult && <button type="button" className="pill-button" onClick={() => {
           void (async () => {
             try { await navigator.clipboard.writeText(result); setCopyError(null); }
             catch { setCopyError("Could not copy terminal output."); }
@@ -426,8 +495,7 @@ function OrchCodeStudioInner() {
   const restoreRoutingMode = useRef<RoutingMode>("auto");
   const workspaceOpening = useRef(false);
   const folderPicking = useRef(false);
-  const fileRequest = useRef(0);
-  const referenceRequest = useRef(0);
+  const clarificationReplyRef = useRef<ClarificationReply | null>(null);
   const resizeCleanup = useRef<(() => void) | null>(null);
   const progressRailCloseTimerRef = useRef<number | null>(null);
   const inFlight = useRef(false);
@@ -451,8 +519,10 @@ function OrchCodeStudioInner() {
   const [dismissedRollback, setDismissedRollback] = useState<CheckpointRecord | null>(null);
   const [paletteDismissed, setPaletteDismissed] = useState(false);
   const [paletteIndex, setPaletteIndex] = useState(0);
-  const [fileSelection, setFileSelection] = useState<{ workspaceId: string; file: FileContentState } | null>(null);
-  const [fileReference, setFileReference] = useState<{ workspaceId: string; file: ActiveFileReference } | null>(null);
+  const [clarificationReply, setClarificationReply] = useState<ClarificationReply | null>(null);
+  const [fileSelection, setFileSelection] = useState<WorkspaceFileSelection | null>(null);
+  const [fileReference, setFileReference] = useState<(WorkspaceFileSelection & FileReference) | null>(null);
+  const [rollbackRevision, setRollbackRevision] = useState(0);
   const [explorerWorkspaceId, setExplorerWorkspaceId] = useState<string | null>(null);
   const [fileExplorerFilter, setFileExplorerFilter] = useState("");
   const [expandedExplorerDirs, setExpandedExplorerDirs] = useState<string[] | null>(null);
@@ -460,8 +530,7 @@ function OrchCodeStudioInner() {
 
   const workspacePath = workspacePathInput ?? workspace?.path ?? "";
   const bottomView = state.activeBottomTab !== "Closed" ? state.activeBottomTab : terminalOpen ? "terminal" : null;
-  const fileContent = fileSelection?.workspaceId === workspaceId ? fileSelection.file : null;
-  const activeFileReference = fileReference?.workspaceId === workspaceId ? fileReference.file : null;
+  const activeReference = fileReference?.workspaceId === workspaceId ? fileReference : null;
   const fileExplorerProject = workspace && explorerWorkspaceId === workspaceId ? workspace : null;
   const showRightPanel = state.rightDrawerOpen;
   const showInlineApprovals = !showRightPanel || state.activeRightTab !== "approvals";
@@ -479,7 +548,20 @@ function OrchCodeStudioInner() {
   const selectedAgentId = selectedAgent?.sessionId === runtimeSession?.id ? selectedAgent?.agentId ?? "" : "";
   const agentPanelOpen = Boolean(selectedAgentId && agentPanel.agents.length);
   const railCurrentStep = runtimeSession && hasSessionView ? describeCurrentStep(runtimeSession, connectionState) : null;
-  const fileRevision = useMemo(() => state.diffs.map((diff) => `${diff.path}:${diff.state}:${diff.post_sha256 ?? ""}`).join("|"), [state.diffs]);
+  const workspaceFileRevision = "workspaceFileRevision" in state ? state.workspaceFileRevision : null;
+  const lastRestoreEvent = useMemo(() => state.traceEvents.reduce<string | null>((latest, event) =>
+    event.type === "checkpoint.restored" ? event.event_id : latest, null), [state.traceEvents]);
+  const fileRevision = useMemo(() => JSON.stringify([
+    workspaceFileRevision, rollbackRevision, lastRestoreEvent, state.checkpoints.filter((checkpoint) => checkpoint.restored).length,
+    state.diffs.map((diff) => [diff.path, diff.state, diff.change_type, diff.post_sha256 ?? diff.unified_diff]),
+  ]), [workspaceFileRevision, rollbackRevision, lastRestoreEvent, state.checkpoints, state.diffs]);
+  const fileContent = useWorkspaceFileContent(store, bottomView === "files" && fileSelection?.workspaceId === workspaceId ? fileSelection : null, fileRevision);
+  const referencedContent = useWorkspaceFileContent(store, activeReference, fileRevision);
+  const activeFileReference: ActiveFileReference | null = activeReference && referencedContent ? {
+    path: activeReference.path, line: activeReference.line, lineEnd: activeReference.lineEnd,
+    status: referencedContent.loading ? "loading" : referencedContent.error ? "failed" : "ready",
+    content: referencedContent.content ?? "", error: referencedContent.error ?? undefined,
+  } : null;
   const listing = useWorkspaceFiles(store, workspaceId, connected && (bottomView === "files" || Boolean(fileExplorerProject)), fileRevision);
   const files = listing?.files ?? EMPTY_FILES;
   const filePaths = useMemo(() => files.filter((entry) => !entry.isDir).map((entry) => entry.path), [files]);
@@ -491,6 +573,9 @@ function OrchCodeStudioInner() {
   const checkpoints = useMemo(() => state.checkpoints.map(checkpointSummary).sort((a, b) => a.created_at.localeCompare(b.created_at)), [state.checkpoints]);
   const approvals = state.approvals.filter((approval) => approvalIsCurrent(approval, state));
   const clarifications = state.clarifications.filter((entry) => clarificationIsCurrent(entry, state));
+  const composerClarification = getComposerClarification(state);
+  const replyStatus = composerClarification && clarificationReply?.key === clarificationKey(state, composerClarification.clarification_id)
+    ? clarificationReply.status : undefined;
   const rollbackPreview = bottomView === "diff" && state.rollbackPreview !== dismissedRollback ? state.rollbackPreview : null;
   const error = localError ?? (rollbackPreview ? null : state.error);
 
@@ -564,8 +649,8 @@ function OrchCodeStudioInner() {
     return store.executeSlashCommand(value);
   }, [store]);
   const paletteId = useId();
-  const slashDraft = isComposerSlashCommand(prompt.trim());
-  const paletteOpen = isSlashPaletteQuery(prompt) && (prompt === "/" || slashDraft) && !paletteDismissed;
+  const slashDraft = !composerClarification && isComposerSlashCommand(prompt.trim());
+  const paletteOpen = !composerClarification && isSlashPaletteQuery(prompt) && (prompt === "/" || slashDraft) && !paletteDismissed;
   const commandDraft = slashDraft || paletteOpen;
   const paletteItems = paletteOpen ? filterSlashCommands(prompt).map((spec) => ({ spec, availability: commandAvailability(spec, state) })) : [];
   const activePaletteIndex = Math.min(paletteIndex, Math.max(0, paletteItems.length - 1));
@@ -586,17 +671,70 @@ function OrchCodeStudioInner() {
     }
   }
 
+  async function submitGateAnswer(id: string, answer: ClarificationSubmission | string) {
+    const current = store.getState();
+    const key = clarificationKey(current, id);
+    if (key !== clarificationKey(state, id) || !current.clarifications.some((entry) =>
+      entry.clarification_id === id && clarificationIsCurrent(entry, current))) return false;
+    if (getComposerClarification(current)?.clarification_id !== id) return store.resolveClarification(id, answer);
+    if (clarificationReplyRef.current?.key === key) return false;
+
+    const pending: ClarificationReply = { key, status: "submitting" };
+    clarificationReplyRef.current = pending;
+    setClarificationReply(pending);
+    let accepted = false;
+    try {
+      accepted = await store.resolveClarification(id, answer);
+      return accepted;
+    } finally {
+      if (clarificationReplyRef.current === pending) {
+        const result: ClarificationReply | null = accepted ? { key, status: "submitted" } : null;
+        clarificationReplyRef.current = result;
+        setClarificationReply(result);
+      }
+    }
+  }
+
   async function sendPrompt() {
     const message = prompt.trim();
     if (!message) return;
+    const current = store.getState();
+    const clarification = getComposerClarification(current);
+    if (clarification) {
+      const id = clarification.clarification_id;
+      const replyKey = clarificationKey(current, id);
+      if (replyKey !== clarificationKey(state, id) || clarificationReplyRef.current?.key === replyKey) return;
+      const sameChat = () => store.getState().activeSessionId === current.activeSessionId &&
+        store.getState().activeWorkspaceId === current.activeWorkspaceId;
+      setLocalError(null);
+      try {
+        const accepted = await submitGateAnswer(id, message);
+        if (accepted && sameChat()) setPrompt((draft) => draft === prompt ? "" : draft);
+        else if (!accepted && sameChat() && !store.getState().error) setLocalError("The answer was not accepted. You can try again.");
+      } catch (error) {
+        if (sameChat()) setLocalError(errorText(error));
+      }
+      return;
+    }
     if (commandDraft) {
       if (!paletteOpen) await executeComposerCommand(message);
       else if (activePaletteItem?.availability.enabled) await executeComposerCommand(activePaletteItem.spec.command);
       return;
     }
-    const current = store.getState();
     if (isActiveRunStatus(current.runStatus)) { setLocalError(ACTIVE_RUN_PROMPT_ERROR); return; }
-    if (!current.activeWorkspaceId || inFlight.current || current.submitting) return;
+    await submitChatTurn(message, prompt);
+  }
+
+  function retryLastRequest() {
+    const current = store.getState();
+    if (current.activeWorkspaceId !== workspaceId || current.activeSessionId !== state.activeSessionId || !canRetryRun(current.runStatus)) return;
+    const message = lastUserRequest(current.messages);
+    if (message) void submitChatTurn(message);
+  }
+
+  async function submitChatTurn(message: string, draftToClear?: string) {
+    const current = store.getState();
+    if (!current.activeWorkspaceId || isActiveRunStatus(current.runStatus) || inFlight.current || current.submitting) return;
     const { activeWorkspaceId: wid, activeSessionId: sid, routingMode: mode, approvalPolicy: approval_policy } = current;
     const signatureFor = (sessionId: string | null) => JSON.stringify([wid, sessionId, message, mode, approval_policy]);
     const signature = signatureFor(sid);
@@ -620,7 +758,7 @@ function OrchCodeStudioInner() {
       accepted = await store.submitTurn(request);
       if (accepted) {
         recent.clear();
-        if (sameChat()) setPrompt((value) => value === prompt ? "" : value);
+        if (sameChat() && draftToClear !== undefined) setPrompt((value) => value === draftToClear ? "" : value);
       } else if (sameChat() && !store.getState().error) {
         setLocalError("Message was not accepted. You can retry.");
       }
@@ -740,40 +878,17 @@ function OrchCodeStudioInner() {
   }
 
   const selectPath = useCallback((path: string) => {
-    const api = store.getApi();
-    const wid = store.getState().activeWorkspaceId;
-    if (!api || !wid || !isSafeRelativeFilePath(path)) return;
-    const id = ++fileRequest.current;
-    const show = (file: FileContentState) => {
-      if (id === fileRequest.current && store.getState().activeWorkspaceId === wid) setFileSelection({ workspaceId: wid, file });
-    };
-    show({ path, content: null, loading: true });
-    api.readWorkspaceFile(wid, path)
-      .then((result) => show({ path, content: result.content, truncated: result.truncated, error: result.binary ? "Binary file; text preview unavailable." : undefined }))
-      .catch((error: unknown) => show({ path, content: null, error: errorText(error) }));
+    const workspaceId = store.getState().activeWorkspaceId;
+    if (workspaceId && isSafeRelativeFilePath(path)) setFileSelection({ workspaceId, path });
   }, [store]);
 
-  const handleOpenFileReference = useCallback(async (reference: FileReference) => {
-    const api = store.getApi();
-    const wid = store.getState().activeWorkspaceId;
-    if (!api || !wid) { setLocalError("Open a workspace before opening file references."); return; }
+  const handleOpenFileReference = useCallback((reference: FileReference) => {
+    const workspaceId = store.getState().activeWorkspaceId;
+    if (!store.getApi() || !workspaceId) { setLocalError("Open a workspace before opening file references."); return; }
     if (!isSafeRelativeFilePath(reference.path)) { setLocalError("This file reference is outside the active workspace."); return; }
-    const id = ++referenceRequest.current;
     const line = Number.isSafeInteger(reference.line) ? Math.max(reference.line, 1) : 1;
     const lineEnd = reference.lineEnd && Number.isSafeInteger(reference.lineEnd) ? Math.max(line, reference.lineEnd) : undefined;
-    const show = (file: Pick<ActiveFileReference, "status" | "content" | "error">) => {
-      if (id === referenceRequest.current && store.getState().activeWorkspaceId === wid) {
-        setFileReference({ workspaceId: wid, file: { ...reference, line, lineEnd, ...file } });
-      }
-    };
-    show({ status: "loading", content: "" });
-    try {
-      const result = await api.readWorkspaceFile(wid, reference.path);
-      if (result.binary) throw new Error("Binary file; text preview unavailable.");
-      show({ status: "ready", content: result.content ?? "" });
-    } catch (error) {
-      show({ status: "failed", content: "", error: errorText(error) });
-    }
+    setFileReference({ workspaceId, path: reference.path, line, lineEnd });
   }, [store]);
 
   const resolvePreviewUrl = useCallback(async (wid: string, path: string) => {
@@ -842,12 +957,17 @@ function OrchCodeStudioInner() {
     onReject: (approval) => decideApproval(approval, "reject"),
     onClarify: (id, answers) => {
       const values = Object.values(answers);
-      const current = store.getState();
-      if (current.activeSessionId !== state.activeSessionId || !current.clarifications.some((entry) =>
-        entry.clarification_id === id && clarificationIsCurrent(entry, current))) return false;
-      return store.resolveClarification(id, values.length === 1 ? { answer: values[0], answers } : { answers });
+      return submitGateAnswer(id, values.length === 1 ? { answer: values[0], answers } : { answers });
     },
+    clarificationProgress: composerClarification && replyStatus
+      ? { id: composerClarification.clarification_id, status: replyStatus } : undefined,
   } satisfies DecisionCardsProps;
+
+  async function restoreCheckpoint(id: string) {
+    const restored = await store.rollbackCheckpoint(id, true);
+    if (restored && store.getState().activeWorkspaceId === workspaceId) setRollbackRevision((revision) => revision + 1);
+    return restored;
+  }
 
   const openActivity = useCallback(() => store.setRightDrawerOpen(true), [store]);
   const openDiff = useCallback(() => store.setActiveBottomTab("diff"), [store]);
@@ -890,9 +1010,30 @@ function OrchCodeStudioInner() {
   const errorRows = [state.connectionError && state.runtimeStatus === "error", error].filter(Boolean).length;
   const canvasStyle = { "--canvas-notes": errorRows ? `repeat(${errorRows}, auto)` : undefined, "--bottom-row": bottomView ? "auto" : undefined } as CSSProperties;
   const hasPromptDraft = Boolean(prompt.trim());
-  const sendDisabled = !hasPromptDraft || (!commandDraft && (agentBusy || !workspaceId)) ||
-    (paletteOpen && !activePaletteItem?.availability.enabled);
+  const sendBusy = composerClarification ? replyStatus === "submitting" : agentBusy && !commandDraft;
+  const sendLabel = composerClarification ? "Send answer" : "Send message";
+  const sendDisabled = !hasPromptDraft || (composerClarification ? Boolean(replyStatus)
+    : (!commandDraft && (agentBusy || !workspaceId)) || (paletteOpen && !activePaletteItem?.availability.enabled));
+  const retryAvailable = canRetryRun(state.runStatus) && Boolean(lastUserRequest(state.messages));
+  const mascotObscured = Boolean(bottomView || showRightPanel || fileExplorerProject || activeFileReference ||
+    agentPanelOpen || progressRailOpen || state.settingsModalOpen || confirmFullAccess);
   const showWelcome = !runtimeSession?.messages.length && !state.runId && state.runStatus === "idle" && !agentBusy;
+
+  function toolbarCommand(command: keyof typeof TOOLBAR_ICONS) {
+    const Icon = TOOLBAR_ICONS[command];
+    const spec = SLASH_COMMANDS.find((entry) => entry.command === command)!;
+    const availability = commandAvailability(spec, state);
+    const label = command === "/models" ? "Settings" : command === "/doctor" ? "Doctor" : spec.label_en;
+    const active = command === "/diff" ? bottomView === "diff" : showRightPanel &&
+      ((state.activeRightTab === "plan" && (command === "/plan" || command === "/todo")) ||
+        (state.activeRightTab === "live" && command === "/live") || (state.activeRightTab === "trace" && command === "/trace"));
+    return (
+      <button type="button" key={command} className={`frame-icon-button toolbar-command ${active ? "active-toggle" : ""}`}
+        data-command={command} aria-label={label} disabled={!availability.enabled}
+        title={availability.enabled ? `${label}: ${spec.description}` : availability.disabledReason}
+        onClick={() => void runCommand(command)}><Icon size={16} /></button>
+    );
+  }
 
   return (
     <div className={`app-shell ${sidebarCollapsed ? "sidebar-collapsed" : ""} ${showRightPanel ? "activity-open" : ""}`} data-testid="studio-shell">
@@ -914,12 +1055,6 @@ function OrchCodeStudioInner() {
               <RefreshCw size={15} />
             </button>
           ) : null}
-          <button type="button" className="toolbar-button" onClick={() => void runCommand("/models")}>
-            <Settings size={15} /><span>Settings</span>
-          </button>
-          <button type="button" className="toolbar-button" onClick={() => void runCommand("/doctor")}>
-            <Stethoscope size={15} /><span>Doctor</span>
-          </button>
         </div>
       </header>
 
@@ -938,7 +1073,7 @@ function OrchCodeStudioInner() {
 
         <main className="workspace-canvas" aria-label="Hivo Studio" style={canvasStyle}>
           <div className="canvas-toolbar" role="toolbar" aria-label="Run and workspace commands">
-            <div className="toolbar-group">
+            <div className="toolbar-group toolbar-context">
               <button type="button" className="toolbar-button primary-toolbar" title={workspace?.path}
                 onClick={() => {
                   setSidebarCollapsed(false);
@@ -950,8 +1085,6 @@ function OrchCodeStudioInner() {
               <span className="sidebar-connection orch-run-status" role="status" data-status={state.runStatus}>
                 {state.runStatus.replaceAll("_", " ")}
               </span>
-            </div>
-            <div className="toolbar-group orch-command-strip">
               {runtimeSession?.swarmState?.nodes.length ? (
                 <SwarmDock key={runtimeSession.id} session={runtimeSession} sessionToken="" onSessionUpdate={() => {}}
                   onControlRun={async (action) => { await store.controlRun(action); }} onSelectAgent={selectAgent}
@@ -959,32 +1092,38 @@ function OrchCodeStudioInner() {
               ) : agentPanel.agents.length ? (
                 <AgentIconRow agents={agentPanel.agents} selectedAgentId={selectedAgentId} panelOpen={agentPanelOpen} onSelectAgent={selectAgent} />
               ) : null}
-              <button type="button" className={`frame-icon-button ${showRightPanel ? "active-toggle" : ""}`}
-                onClick={() => store.setRightDrawerOpen(!showRightPanel)} aria-pressed={showRightPanel}
-                aria-label="Toggle details panel" title="Toggle details panel"><Bot size={16} /></button>
-              {TOOLBAR_COMMANDS.map(([command, Icon]) => {
-                const spec = SLASH_COMMANDS.find((entry) => entry.command === command)!;
-                const availability = commandAvailability(spec, state);
-                const label = command === "/models" ? "Settings" : command === "/doctor" ? "Doctor" : spec.label_en;
-                const active = command === "/diff" ? bottomView === "diff" : showRightPanel &&
-                  ((state.activeRightTab === "plan" && (command === "/plan" || command === "/todo")) ||
-                    (state.activeRightTab === "live" && command === "/live") || (state.activeRightTab === "trace" && command === "/trace"));
-                return (
-                  <button type="button" key={command} className={`frame-icon-button ${active ? "active-toggle" : ""}`}
-                    data-command={command} aria-label={label} disabled={!availability.enabled}
-                    title={availability.enabled ? `${label}: ${spec.description}` : availability.disabledReason}
-                    onClick={() => void runCommand(command)}><Icon size={16} /></button>
-                );
-              })}
-              <button type="button" className={`frame-icon-button ${bottomView === "terminal" ? "active-toggle" : ""}`}
-                onClick={toggleTerminal} aria-label="Toggle terminal" title="Toggle terminal" aria-pressed={bottomView === "terminal"}>
-                <TerminalSquare size={16} />
-              </button>
-              <button type="button" className={`frame-icon-button ${fileExplorerProject ? "active-toggle" : ""}`}
-                onClick={() => { if (workspace) handleOpenProjectExplorer(workspace); }} title="Explore workspace files"
-                aria-label="File Explorer" aria-pressed={Boolean(fileExplorerProject)} disabled={!workspace}>
-                <FolderTree size={16} />
-              </button>
+            </div>
+            <div className="orch-command-strip">
+              <div className="toolbar-group toolbar-cluster" role="group" aria-label="Workspace and inspection">
+                {toolbarCommand("/plan")}
+                {toolbarCommand("/todo")}
+                {toolbarCommand("/diff")}
+                <button type="button" className={`frame-icon-button toolbar-command ${fileExplorerProject ? "active-toggle" : ""}`}
+                  onClick={() => { if (workspace) handleOpenProjectExplorer(workspace); }} title="Explore workspace files"
+                  aria-label="File Explorer" aria-pressed={Boolean(fileExplorerProject)} disabled={!workspace}>
+                  <FolderTree size={16} />
+                </button>
+                <button type="button" className={`frame-icon-button toolbar-command ${bottomView === "terminal" ? "active-toggle" : ""}`}
+                  onClick={toggleTerminal} aria-label="Toggle terminal" title="Toggle terminal" aria-pressed={bottomView === "terminal"}>
+                  <TerminalSquare size={16} />
+                </button>
+                {toolbarCommand("/trace")}
+                <button type="button" className={`frame-icon-button toolbar-command ${showRightPanel ? "active-toggle" : ""}`}
+                  onClick={() => store.setRightDrawerOpen(!showRightPanel)} aria-pressed={showRightPanel}
+                  aria-label="Toggle details panel" title="Toggle details panel"><Bot size={16} /></button>
+              </div>
+              <div className="toolbar-group toolbar-cluster toolbar-recovery" role="group" aria-label="Run and recovery">
+                <span className="toolbar-divider" aria-hidden="true" />
+                {toolbarCommand("/live")}
+                {toolbarCommand("/pause")}
+                {toolbarCommand("/rollback")}
+              </div>
+              <div className="toolbar-group toolbar-cluster" role="group" aria-label="Project and system">
+                <span className="toolbar-divider" aria-hidden="true" />
+                {toolbarCommand("/memory")}
+                {toolbarCommand("/doctor")}
+                {toolbarCommand("/models")}
+              </div>
             </div>
           </div>
 
@@ -1006,6 +1145,8 @@ function OrchCodeStudioInner() {
                   <img className="hero-brand-mark" src="/hivo-icon.png" alt="" aria-hidden="true" />
                   <h1>Hivo Studio</h1>
                   <p className="hero-slogan">stop paying, stop thinking, stop prompting</p>
+                  {!hasSessionView && !workspaceId && <button type="button" className="primary-button welcome-workspace-button"
+                    onClick={handlePickWorkspace} disabled={openingWorkspace}><FolderOpen size={16} /> Open workspace folder</button>}
                 </>
               ) : (
                 <p className="hero-eyebrow">{humanSessionStatus(runtimeSession, agentBusy, connectionState)}</p>
@@ -1013,11 +1154,11 @@ function OrchCodeStudioInner() {
             </div>
 
             <ThreadFeed key={runtimeSession?.id ?? "welcome"} session={hasSessionView ? runtimeSession : null}
-              connectionState={connectionState} streamStatus={state.connectionStatus} lastEventAt={state.traceEvents.at(-1)?.created_at}
+              runtimeStatus={state.runtimeStatus} runStatus={state.runStatus} streamStatus={state.connectionStatus} lastEventAt={state.traceEvents.at(-1)?.created_at}
               onOpenActivity={openActivity} onOpenDiff={openDiff} onOpenFiles={openFiles} onOpenApprovals={openApprovals}
               onOpenPreview={handleOpenPreview} onOpenFileReference={handleOpenFileReference} rtlTextMode={rtlTextMode}
               agentPanel={agentPanel} approvalProps={approvalProps} showInlineApprovals={showInlineApprovals} visible={hasSessionView}
-              submissionCount={submissionCount} />
+              submissionCount={submissionCount} onRetry={retryAvailable ? retryLastRequest : undefined} retryDisabled={agentBusy} />
 
             <div className={`composer-shell ${rtlTextMode ? "rtl-text-mode" : ""}`} data-testid="composer" style={{ "--composer-scale": String(activeScale) } as CSSProperties}>
               <div className={`composer-input-frame ${agentBusy ? "is-thinking" : ""}`}>
@@ -1044,7 +1185,7 @@ function OrchCodeStudioInner() {
                   </div>
                 )}
                 <textarea ref={promptTextareaRef} value={prompt} onChange={(event) => updatePrompt(event.target.value)} onKeyDown={handlePromptKeyDown}
-                  placeholder="Ask Hivo to create or edit a project with Ollama..." rows={1} dir={rtlTextMode ? "rtl" : "auto"}
+                  placeholder={composerClarification ? "Reply to Hivo's question above (or pick an option)..." : "Ask Hivo to create or edit a project with Ollama..."} rows={1} dir={rtlTextMode ? "rtl" : "auto"}
                   data-testid="composer-input" aria-label="Message" aria-expanded={paletteOpen} aria-controls={paletteOpen ? paletteId : undefined}
                   aria-activedescendant={activePaletteItem ? `${paletteId}-${slashItemName(activePaletteItem.spec)}` : undefined} />
                 <div className="composer-input-actions">
@@ -1097,10 +1238,11 @@ function OrchCodeStudioInner() {
                           onClick={() => void runCommand("/cancel")}><Square size={13} /></button>
                       </div>
                     )}
-                    <button type="button" className={`send-button ${hasPromptDraft ? "has-draft" : ""} ${agentBusy ? "is-busy" : ""}`}
-                      data-testid="composer-send" disabled={sendDisabled} onClick={() => void sendPrompt()} aria-label="Send message"
-                      title={!workspaceId && !commandDraft ? "Open a workspace first" : agentBusy && !commandDraft ? "Working on your request" : hasPromptDraft ? "Send message" : "Write a message first"}>
-                      {agentBusy && !commandDraft ? <LoaderCircle size={16} className="spin-icon" /> : hasPromptDraft ? <ArrowUp size={16} /> : <Play size={16} />}
+                    <button type="button" className={`send-button ${hasPromptDraft ? "has-draft" : ""} ${sendBusy ? "is-busy" : ""}`}
+                      data-testid="composer-send" disabled={sendDisabled} onClick={() => void sendPrompt()} aria-label={sendLabel}
+                      title={composerClarification ? (replyStatus === "submitted" ? "Answer sent" : sendBusy ? "Sending answer" : hasPromptDraft ? sendLabel : "Write an answer first")
+                        : !workspaceId && !commandDraft ? "Open a workspace first" : sendBusy ? "Working on your request" : hasPromptDraft ? sendLabel : "Write a message first"}>
+                      {sendBusy ? <LoaderCircle size={16} className="spin-icon" /> : hasPromptDraft ? <ArrowUp size={16} /> : <Play size={16} />}
                     </button>
                   </div>
                 </div>
@@ -1148,22 +1290,22 @@ function OrchCodeStudioInner() {
               {bottomView === "terminal" ? <TerminalDrawer state={state} store={store} />
                 : bottomView === "preview" && previewPath && workspaceId ? (
                   <LivePreviewDrawer key={`${workspaceId}:${previewPath}`} workspaceId={workspaceId} path={previewPath}
-                    resolvePreviewUrl={resolvePreviewUrl} onOpenFiles={openFiles} onClose={closeBottom} />
+                    resolvePreviewUrl={resolvePreviewUrl} fileRevision={fileRevision} onOpenFiles={openFiles} onClose={closeBottom} />
                 ) : (
                   <>
                     {bottomView === "files" && listing?.error && <p className="muted">{listing.error}</p>}
                     <FileAndDiffDrawer key={workspaceId} open tab={bottomView === "diff" ? "diff" : "files"}
                       onTabChange={store.setActiveBottomTab} onClose={closeBottom} workspaceId={workspaceId} files={filePaths}
                       selectedPath={fileContent?.path ?? null} onSelectPath={selectPath} fileContent={fileContent}
-                      resolvePreviewUrl={resolvePreviewUrl}
+                      resolvePreviewUrl={resolvePreviewUrl} fileRevision={fileRevision}
                       onOpenExternal={(url) => { void openAllowedExternal(url).catch((err: unknown) => setLocalError(errorText(err))); }}
                       diffs={overall === "already_verified" ? [] : state.diffs} verificationStatus={overall} checks={state.verifications}
-                      checkpoints={checkpoints} onRollback={(id) => { void store.rollbackCheckpoint(id, true); }} />
+                      checkpoints={checkpoints} onRollback={(id) => { void restoreCheckpoint(id); }} />
                     {bottomView === "diff" && (
                       <details className="diff-column orch-git-diff">
                         <summary>Git diff{state.gitStatus?.branch ? ` · ${state.gitStatus.branch}` : ""}</summary>
                         <div className="diff-column-header"><span>{state.gitStatus?.is_repo ? "Working tree" : "Workspace Git"}</span>
-                          <button type="button" onClick={() => void store.refreshWorkspaceGit()} disabled={!workspaceId || !connected}>Refresh</button>
+                          <button type="button" className="orch-button" onClick={() => void store.refreshWorkspaceGit()} disabled={!workspaceId || !connected}>Refresh</button>
                         </div>
                         <pre aria-label="Git diff">{state.gitError || state.gitDiff?.diff || (state.gitStatus?.is_repo ? "No Git changes." : "Open a Git workspace to show diff text.")}</pre>
                         {state.gitDiff?.truncated && <p className="muted">Git diff truncated by the runtime.</p>}
@@ -1191,7 +1333,7 @@ function OrchCodeStudioInner() {
         )}
         {activeFileReference && (
           <FileReferencePanel reference={activeFileReference} workspacePath={workspace?.path ?? ""}
-            onClose={() => { referenceRequest.current += 1; setFileReference(null); }} />
+            onClose={() => setFileReference(null)} />
         )}
         {showRightPanel && (
           <RunActivityPanel state={state} session={runtimeSession} plan={displayPlan} overall={overall}
@@ -1204,7 +1346,7 @@ function OrchCodeStudioInner() {
           session={runtimeSession} onMouseEnter={openProgressRail} onMouseLeave={closeProgressRailSoon}
           onOpenPreview={handleOpenPreview} onOpenActivity={openActivity} />
       )}
-      <HivoMascot visible={hivoPetVisible} raised={Boolean(bottomView)} />
+      <HivoMascot visible={hivoPetVisible} drawerOpen={Boolean(bottomView)} obscured={mascotObscured} />
       <StudioSettings store={store} state={state} hivoPetVisible={hivoPetVisible} onHivoPetVisibleChange={setHivoPetVisible}
         onApprovalPolicyChange={requestApprovalPolicy} />
       {confirmFullAccess && (
@@ -1218,17 +1360,17 @@ function OrchCodeStudioInner() {
           onClose={() => setDismissedRollback(rollbackPreview)} onConfirm={() => {
             const current = store.getState();
             return current.activeSessionId === state.activeSessionId && current.rollbackPreview === rollbackPreview
-              ? store.rollbackCheckpoint(rollbackPreview.checkpoint_id, true) : Promise.resolve(false);
+              ? restoreCheckpoint(rollbackPreview.checkpoint_id) : Promise.resolve(false);
           }} />
       )}
     </div>
   );
 }
 
-function HivoMascot({ visible, raised }: { visible: boolean; raised: boolean }) {
+function HivoMascot({ visible, drawerOpen, obscured }: { visible: boolean; drawerOpen: boolean; obscured: boolean }) {
   if (!visible) return null;
   return (
-    <div className={`hivo-mascot ${raised ? "raised" : ""}`} aria-hidden="true">
+    <div className={`hivo-mascot ${drawerOpen ? "raised" : ""}`} data-obscured={obscured} aria-hidden="true">
       <img src="/hivo-icon.png" alt="" />
     </div>
   );

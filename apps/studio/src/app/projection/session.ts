@@ -1,25 +1,28 @@
 import type {
-  AgentPlan, AgentRuntimeSession, Artifact, CommandRequest, PatchChangeStats, PatchProposal, PatchProposalStatus,
-  PreviewRecommendation, RunMode, RunSummary, RuntimeExecutionMode, RuntimeMessage, SessionNextAction, Task,
+  AgentPlan, Artifact, CommandExecutionRecord, CommandRequest, PatchChangeStats, PatchProposal, PatchProposalStatus,
+  PreviewRecommendation, RunMode, RunSummary, RuntimeExecutionMode, SessionNextAction, Task,
 } from "@hivo/protocol";
 import { declaredAccessPolicyForProfile, trustProfileFromAccessProfile } from "@hivo/protocol";
 import type { ChatMessage, FileDiffRecord, RoutingMode } from "../../protocol/types";
 import { isTerminalRunStatus } from "../../store/studioStore";
 import {
   AGENT_NAME, MAX_REASONING_SUMMARIES, NONE, buildContext, checkStatusOf, isFailedStatus, needsUser, plural, projectVerification,
-  summaryText, taskPhase, unique,
+  runTokenUsage, summaryText, taskPhase, unique,
 } from "./core";
 import { projectAgents, projectOrchestration, projectSwarm } from "./swarmGraph";
 import {
   lifecycleStageFor, projectDecisionPipeline, projectProgress, projectRunPhases, projectTaskState, projectToolCalls,
   projectUnderstanding,
 } from "./timelineAndPipeline";
-import type { ProjectedOrchCodeSession, ProjectionContext, ProjectionInput, ProjectionState, StreamingDraft } from "./types";
+import type {
+  ProjectedMessage, ProjectedOrchCodeSession, ProjectedSession, ProjectionContext, ProjectionInput, ProjectionState, StreamingDraft,
+} from "./types";
 
 const NO_STREAM: StreamingDraft = Object.freeze({ streamingMessageId: null, streamingText: "" });
 
 export function selectProjectionInput(state: ProjectionState): ProjectionInput | null {
   if (!state.activeSessionId) return null;
+  const terminalMatchesSession = state.terminalSessionId === undefined || state.terminalSessionId === state.activeSessionId;
   return {
     sessionId: state.activeSessionId,
     workspace: state.workspace ?? null,
@@ -27,6 +30,7 @@ export function selectProjectionInput(state: ProjectionState): ProjectionInput |
     messages: state.messages ?? NONE,
     plan: state.plan ?? null,
     diffs: state.diffs ?? NONE,
+    runModifiedFiles: state.runModifiedFiles ?? null,
     approvals: state.approvals ?? NONE,
     clarifications: state.clarifications ?? NONE,
     checkpoints: state.checkpoints ?? NONE,
@@ -40,6 +44,7 @@ export function selectProjectionInput(state: ProjectionState): ProjectionInput |
     runId: state.runId ?? null,
     routingMode: state.routingMode ?? "auto",
     approvalPolicy: state.approvalPolicy ?? "auto_safe",
+    terminalResult: terminalMatchesSession ? (state.terminalResult ?? null) : null,
   };
 }
 
@@ -85,9 +90,38 @@ function projectTasks(ctx: ProjectionContext): Task[] {
   });
 }
 
-function projectMessages(messages: readonly ChatMessage[]): RuntimeMessage[] {
-  return messages.flatMap((message): RuntimeMessage[] => message.role === "user" || message.role === "assistant"
-    ? [{ id: message.message_id, role: message.role, content: message.content, createdAt: message.created_at }] : []);
+function projectMessages(messages: readonly ChatMessage[]): ProjectedMessage[] {
+  return messages.flatMap((message): ProjectedMessage[] => message.role === "user" || message.role === "assistant"
+    ? [{
+      id: message.message_id, role: message.role, content: message.content, createdAt: message.created_at,
+      // Only what the provider reported; a message without a usage record stays without one.
+      ...(message.token_usage ? { tokenUsage: message.token_usage } : {}),
+    }] : []);
+}
+
+/** The command the user last ran from this workspace's terminal. The runtime stamps no time on it, so it takes the session's. */
+function projectCommandExecutions(ctx: ProjectionContext): CommandExecutionRecord[] {
+  const result = ctx.input.terminalResult;
+  if (!result) return [];
+  const blocked = result.status === "blocked";
+  return [{
+    id: `terminal:${ctx.sessionId}`,
+    sessionId: ctx.sessionId,
+    autoRun: false,
+    command: result.command,
+    cwd: result.cwd,
+    risk: result.risk,
+    status: result.status,
+    ...(result.exit_code === null ? {} : { exitCode: result.exit_code }),
+    stdout: result.stdout,
+    stderr: result.stderr,
+    ...(result.message ? { message: result.message } : {}),
+    provenance: {
+      source: "user", trigger: "manual", requestedBy: "user", executionAuthority: "runtime", detectionSource: "policy",
+      approvalSource: blocked ? "denied" : "manual", policyDecision: blocked ? "deny" : "allow",
+    },
+    createdAt: ctx.updatedAt,
+  }];
 }
 
 function projectArtifacts(ctx: ProjectionContext): Artifact[] {
@@ -247,13 +281,13 @@ const EXECUTION_MODES: Record<RoutingMode, RuntimeExecutionMode> = {
 };
 
 /** Projects a session view (from the store or a snapshot) into a complete OrchCode runtime session. */
-export function projectSessionViewToOrchCodeSession(input: ProjectionInput): AgentRuntimeSession {
+export function projectSessionViewToOrchCodeSession(input: ProjectionInput): ProjectedSession {
   const ctx = buildContext(input);
   const understanding = projectUnderstanding(ctx);
   const proposals = projectPatchProposals(ctx);
   const { nextAction, preview } = projectNextAction(ctx);
   const runSummary = projectRunSummary(ctx, proposals, nextAction);
-  const swarm = projectSwarm(ctx, runSummary);
+  const swarm = projectSwarm(ctx);
   const lifecycleStage = lifecycleStageFor(ctx);
   const { agentRuns, statuses } = projectAgents(ctx, swarm, lifecycleStage);
   const orchestration = projectOrchestration(ctx, agentRuns);
@@ -265,6 +299,7 @@ export function projectSessionViewToOrchCodeSession(input: ProjectionInput): Age
   const commandRequests: CommandRequest[] = [];
   const phases = projectRunPhases(ctx, runSummary);
   const trust = trustProfileFromAccessProfile(ctx.accessProfile);
+  const tokenUsage = runTokenUsage(input.messages, input.runId);
   return {
     id: ctx.sessionId,
     workspacePath: input.workspace?.path ?? "",
@@ -293,7 +328,7 @@ export function projectSessionViewToOrchCodeSession(input: ProjectionInput): Age
     artifacts: projectArtifacts(ctx),
     patchProposals: proposals,
     commandRequests,
-    commandExecutions: [],
+    commandExecutions: projectCommandExecutions(ctx),
     backgroundJobs: [],
     reasoningSummaries: summaries,
     progressEvents: projectProgress(ctx),
@@ -304,13 +339,14 @@ export function projectSessionViewToOrchCodeSession(input: ProjectionInput): Age
     ...(nextAction ? { nextAction } : {}),
     ...(preview ? { previewRecommendation: preview } : {}),
     ...(orchestration ? { orchestration } : {}),
+    ...(tokenUsage ? { tokenUsage } : {}),
     createdAt: ctx.createdAt,
     updatedAt: ctx.updatedAt,
   };
 }
 
 let cachedInput: readonly unknown[] | null = null;
-let cachedSession: AgentRuntimeSession | null = null;
+let cachedSession: ProjectedSession | null = null;
 let cachedResult: ProjectedOrchCodeSession | null = null;
 
 /**

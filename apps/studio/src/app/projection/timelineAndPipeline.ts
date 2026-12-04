@@ -182,6 +182,8 @@ export function projectDecisionPipeline(
   if (!ctx.userPrompt) return undefined;
   const route = understanding.route;
   const done = isFinishedStatus(ctx.status);
+  // The assistant's reply already carries the answer, so repeating the run summary here would only echo it.
+  const answerNote = ctx.status === "completed" && ctx.answered ? "Answered in the assistant's reply." : undefined;
   const stage = (name: DecisionPipelineStageRecord["stage"], status: DecisionPipelineStageRecord["status"], detail: string): DecisionPipelineStageRecord =>
     ({ stage: name, status, source: "deterministic", detail, updatedAt: ctx.updatedAt });
   const stages = [
@@ -189,7 +191,7 @@ export function projectDecisionPipeline(
     stage("reason", ctx.status === "created" ? "pending" : done ? "completed" : needsUser(ctx.status) ? "blocked" : "running",
       ctx.input.rationaleSteps.at(-1)?.summary ?? "Working on the request."),
     ...(ctx.checks.length ? [stage("verify", ctx.overall === "running" ? "running" : "completed", `Verification: ${ctx.overall ?? "not run"}.`)] : []),
-    ...(done ? [stage("decide", "completed", runSummary?.summary ?? "The run finished.")] : []),
+    ...(done ? [stage("decide", "completed", answerNote ?? runSummary?.summary ?? "The run finished.")] : []),
   ];
   const query: QueryUnderstanding = {
     originalRequest: understanding.originalRequest,
@@ -206,7 +208,7 @@ export function projectDecisionPipeline(
   };
   const trace = projectReasoningTrace(ctx, understanding);
   const outcome: DecisionPipelineState["outcome"] = ctx.status === "completed" && runSummary
-    ? { action: "ANSWER", reason: runSummary.summary, confidence: "high", createdAt: ctx.updatedAt }
+    ? { action: "ANSWER", reason: answerNote ?? runSummary.summary, confidence: "high", createdAt: ctx.updatedAt }
     : ctx.pendingClarification
       ? { action: "FOLLOW_UP", reason: ctx.pendingClarification.question ?? "More information is needed.", confidence: "medium", createdAt: ctx.updatedAt }
       : undefined;

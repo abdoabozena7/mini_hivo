@@ -1,3 +1,4 @@
+import { X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { ReactElement } from "react";
 import { APPROVAL_POLICIES } from "../../protocol/types";
@@ -513,36 +514,31 @@ function MemoryPanel(props: SettingsAndMemoryModalProps): ReactElement {
 }
 
 const STYLES = `
-.smm-backdrop{position:fixed;inset:0;background:#0006;display:flex;align-items:center;justify-content:center;z-index:50}
-.smm-dialog{width:min(720px,96vw);max-height:90vh;display:flex;flex-direction:column;background:var(--surface,Canvas);color:var(--text,CanvasText);border:1px solid var(--border,#8886);border-radius:10px;box-shadow:0 12px 40px #0006;font-size:13px}
-.smm-head{display:flex;align-items:center;gap:8px;padding:10px 14px;border-block-end:1px solid var(--border,#8884)}
-.smm-head h2{margin:0;font-size:15px;flex:1}
-.smm-tabs{display:flex;gap:4px;padding:6px 14px;border-block-end:1px solid var(--border,#8884)}
-.smm-tab{padding:4px 12px;border:1px solid transparent;border-radius:6px;background:none;color:inherit;cursor:pointer}
-.smm-tab[aria-selected=true]{border-color:var(--accent,#3b82f6);background:#3b82f622}
-.smm-body{padding:14px;overflow:auto}
+.smm-backdrop{position:fixed;inset:0;background:var(--overlay);display:flex;align-items:center;justify-content:center;z-index:50}
+.smm-dialog{width:min(780px,calc(100vw - 24px));max-height:90vh;display:flex;flex-direction:column;background:var(--bg-panel);color:var(--text);border:1px solid var(--line);border-radius:var(--radius-modal);box-shadow:var(--shadow);font:13px var(--font-primary)}
+.smm-head{display:flex;align-items:center;gap:8px;padding:10px 14px;border-block-end:1px solid var(--line)}
+.smm-head h2{margin:0;font-size:16px;flex:1}
+.smm-tabs{display:flex;flex-wrap:wrap;gap:4px;padding:6px 14px;border-block-end:1px solid var(--line);background:var(--bg-soft)}
+.smm-body{padding:14px;overflow:auto;overscroll-behavior:contain}
 .smm-panel{display:flex;flex-direction:column;gap:14px}
 .smm-row{display:flex;gap:8px;align-items:center;justify-content:space-between;flex-wrap:wrap}
 .smm-h3{margin:0 0 6px;font-size:13px}
-.smm-field{display:flex;flex-direction:column;gap:4px;margin-block-end:8px}
-.smm-field input,.smm-field select,.smm-field textarea{padding:5px 8px;background:var(--surface,Canvas);color:inherit;border:1px solid var(--border,#8886);border-radius:6px}
-.smm-btn{padding:4px 12px;border:1px solid var(--border,#8886);border-radius:6px;background:none;color:inherit;cursor:pointer;align-self:flex-start}
-.smm-btn:hover:not(:disabled){background:#8882}
-.smm-btn:disabled{opacity:.5;cursor:not-allowed}
-.smm-btn-primary{border-color:var(--accent,#3b82f6);color:var(--accent,#3b82f6)}
-.smm-btn-danger{border-color:#dc2626;color:#dc2626}
-.smm-btn:focus-visible,.smm-tab:focus-visible,.smm-field input:focus-visible,.smm-field select:focus-visible,.smm-field textarea:focus-visible{outline:2px solid var(--accent,#3b82f6);outline-offset:1px}
-.smm-muted{margin:0;opacity:.75}
-.smm-error{margin:0;color:#dc2626}
-.smm-action{margin:4px 0 0;padding:4px 8px;border-radius:6px;background:#f59e0b22;border:1px solid #f59e0b}
+.smm-field{display:flex;flex-direction:column;gap:4px;min-width:0;margin-block-end:8px}
+.smm-field :is(input,select,textarea):not([type=checkbox]){min-width:0;min-height:34px;padding:6px 10px}
+.smm-field textarea{min-height:0;resize:vertical}
+.smm-field [aria-invalid=true]{border-color:var(--danger)}
+.smm-btn{align-self:flex-start}
+.smm-muted{margin:0;color:var(--muted)}
+.smm-error{margin:0;color:var(--danger-text)}
+.smm-action{margin:4px 0 0;padding:6px 8px;border-radius:var(--radius-field);background:color-mix(in srgb,var(--warning) 12%,transparent);border:1px solid color-mix(in srgb,var(--warning) 50%,transparent);color:var(--warning-text)}
 .smm-probes,.smm-memory{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:8px}
-.smm-probe,.smm-mem-item{border:1px solid var(--border,#8884);border-radius:8px;padding:8px 10px;display:flex;flex-direction:column;gap:4px}
+.smm-probe,.smm-mem-item{background:var(--bg-soft);border:1px solid var(--line);border-radius:var(--radius-field);padding:8px 10px;display:flex;flex-direction:column;gap:4px}
 .smm-badge{display:inline-block;padding:1px 8px;border-radius:999px;font-size:11px;border:1px solid currentColor;white-space:nowrap}
-.smm-badges{display:inline-flex;gap:6px}
-.smm-tone-ok{color:#15803d}.smm-tone-warn{color:#b45309}.smm-tone-error{color:#dc2626}.smm-tone-unconfigured{color:#6b7280}
-.smm-mem-content{margin:0;white-space:pre-wrap}
-.smm-clear{border-block-start:1px solid var(--border,#8884);padding-block-start:10px}
-.smm-confirm{display:flex;flex-direction:column;gap:6px;padding:8px;border:1px solid #dc2626;border-radius:6px}
+.smm-badges{display:inline-flex;gap:6px;flex-wrap:wrap}
+.smm-tone-ok{color:var(--success-text)}.smm-tone-warn{color:var(--warning-text)}.smm-tone-error{color:var(--danger-text)}.smm-tone-unconfigured{color:var(--muted)}
+.smm-mem-content{margin:0;white-space:pre-wrap;overflow-wrap:anywhere}
+.smm-clear{border-block-start:1px solid var(--line);padding-block-start:10px}
+.smm-confirm{display:flex;flex-direction:column;gap:6px;padding:8px;border:1px solid color-mix(in srgb,var(--danger) 50%,transparent);border-radius:var(--radius-field);background:var(--bg-soft)}
 `;
 
 const TAB_LABEL: Record<SettingsTab, string> = {
@@ -595,7 +591,7 @@ export function SettingsAndMemoryModal(props: SettingsAndMemoryModalProps): Reac
       <div ref={dialogRef} className="smm-dialog" role="dialog" aria-modal="true" aria-labelledby="smm-title">
         <div className="smm-head">
           <h2 id="smm-title">Settings & Project Memory</h2>
-          <button type="button" className="smm-btn" onClick={onClose} aria-label="Close settings">✕</button>
+          <button type="button" className="frame-icon-button" onClick={onClose} aria-label="Close settings"><X size={16} aria-hidden="true" /></button>
         </div>
         <div className="smm-tabs" role="tablist" aria-label="Settings sections">
           {(Object.keys(TAB_LABEL) as SettingsTab[]).map((id) => (
