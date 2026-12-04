@@ -1,5 +1,5 @@
 import { AlertTriangle, MessageSquarePlus } from "lucide-react";
-import { useEffect, useMemo, useState, type CSSProperties } from "react";
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import type {
   AgentRuntimeSession,
   AgentRuntimeSwarmMessage,
@@ -50,7 +50,7 @@ export function SwarmOverview({
           </div>
           {attention.errors.length ? (
             <ul>
-              {attention.errors.slice(0, 3).map((error) => <li key={error}>{error}</li>)}
+              {attention.errors.slice(0, 3).map((error, idx) => <li key={`${idx}-${error}`}>{error}</li>)}
             </ul>
           ) : null}
           <div className="swarm-attention-actions">
@@ -60,7 +60,7 @@ export function SwarmOverview({
             {attention.errors.length > 3 ? (
               <details>
                 <summary>Show all {attention.errors.length} errors</summary>
-                <ul>{attention.errors.slice(3).map((error) => <li key={error}>{error}</li>)}</ul>
+                <ul>{attention.errors.slice(3).map((error, idx) => <li key={`${idx + 3}-${error}`}>{error}</li>)}</ul>
               </details>
             ) : null}
           </div>
@@ -154,14 +154,27 @@ export function VirtualizedSwarmList({
   const rowHeight = 42;
   const viewportHeight = 168;
   const [scrollTop, setScrollTop] = useState(0);
-  const start = Math.max(0, Math.floor(scrollTop / rowHeight) - 2);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const maxScrollTop = Math.max(0, nodes.length * rowHeight - viewportHeight);
+  const effectiveScrollTop = Math.min(scrollTop, maxScrollTop);
+
+  useEffect(() => {
+    if (scrollTop > maxScrollTop) {
+      setScrollTop(maxScrollTop);
+      if (scrollRef.current) {
+        scrollRef.current.scrollTop = maxScrollTop;
+      }
+    }
+  }, [maxScrollTop, scrollTop]);
+
+  const start = Math.max(0, Math.floor(effectiveScrollTop / rowHeight) - 2);
   const visible = nodes.slice(start, start + Math.ceil(viewportHeight / rowHeight) + 4);
   return (
     <section className="swarm-agent-list" aria-label="Virtualized agent list">
       <header><strong>Agents</strong><span>{nodes.length} matching</span></header>
-      <div className="swarm-agent-list-scroll" onScroll={(event) => setScrollTop(event.currentTarget.scrollTop)}>
+      <div ref={scrollRef} className="swarm-agent-list-scroll" onScroll={(event) => setScrollTop(event.currentTarget.scrollTop)}>
         <div style={{ height: nodes.length * rowHeight, position: "relative" }}>
-          <div style={{ position: "absolute", inset: 0, transform: `translateY(${start * rowHeight}px)` }}>
+          <div style={{ position: "absolute", top: 0, left: 0, right: 0, transform: `translateY(${start * rowHeight}px)` }}>
             {visible.map((node) => (
               <button
                 className={`swarm-agent-list-row ${selectedId === node.id ? "selected" : ""}`}
@@ -170,9 +183,9 @@ export function VirtualizedSwarmList({
                 style={{ height: rowHeight }}
                 type="button"
               >
-                <span className="swarm-list-status" style={{ backgroundColor: STATUS_COLORS[node.status] }} />
+                <span className="swarm-list-status" style={{ backgroundColor: STATUS_COLORS[node.status] ?? "#8f8f8f" }} />
                 <span className="swarm-list-copy"><strong>{node.name}</strong><small>{node.role}</small></span>
-                <span className="swarm-list-state">{STATUS_LABELS[node.status]}</span>
+                <span className="swarm-list-state">{STATUS_LABELS[node.status] ?? node.status}</span>
               </button>
             ))}
           </div>
@@ -198,6 +211,9 @@ export function SwarmAgentInspector({
   const [draft, setDraft] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const sendInFlightRef = useRef(false);
+  const activeSessionIdRef = useRef(session.id);
+  activeSessionIdRef.current = session.id;
   const isRecursiveFactory = swarm.source === "recursive_factory";
   const canMessage = Boolean(isRecursiveFactory && node && isMessageableNode(node));
   const messages = useMemo(
@@ -209,7 +225,7 @@ export function SwarmAgentInspector({
   useEffect(() => {
     setDraft("");
     setError("");
-  }, [node?.id]);
+  }, [node?.id, session.id]);
 
   if (!node) {
     return (
@@ -222,16 +238,23 @@ export function SwarmAgentInspector({
 
   async function sendMessage() {
     const text = draft.trim();
-    if (!text || busy || !canMessage) return;
+    if (!text || busy || sendInFlightRef.current || !canMessage) return;
+    const targetSessionId = session.id;
+    const targetNodeId = selectedNode.id;
+    sendInFlightRef.current = true;
     setBusy(true);
     setError("");
     try {
-      const response = await sendRuntimeAgentMessage(session.id, selectedNode.id, text, sessionToken);
+      const response = await sendRuntimeAgentMessage(targetSessionId, targetNodeId, text, sessionToken);
+      if (activeSessionIdRef.current !== targetSessionId) return;
       onSessionUpdate(response.session);
       setDraft("");
     } catch (sendError) {
-      setError(sendError instanceof Error ? sendError.message : String(sendError));
+      if (activeSessionIdRef.current === targetSessionId) {
+        setError(sendError instanceof Error ? sendError.message : String(sendError));
+      }
     } finally {
+      sendInFlightRef.current = false;
       setBusy(false);
     }
   }
@@ -240,10 +263,10 @@ export function SwarmAgentInspector({
     <aside className="swarm-agent-inspector">
       <div className="swarm-inspector-scroll">
         <div className="swarm-agent-title">
-          <span style={{ "--swarm-node-color": STATUS_COLORS[node.status] } as CSSProperties} />
+          <span style={{ "--swarm-node-color": STATUS_COLORS[node.status] ?? "#8f8f8f" } as CSSProperties} />
           <div>
             <strong>{node.name}</strong>
-            <small>{node.role} | {node.kind.replaceAll("_", " ")} | {STATUS_LABELS[node.status]}</small>
+            <small>{node.role} | {node.kind.replaceAll("_", " ")} | {STATUS_LABELS[node.status] ?? node.status}</small>
           </div>
         </div>
         <div className="swarm-agent-summary">

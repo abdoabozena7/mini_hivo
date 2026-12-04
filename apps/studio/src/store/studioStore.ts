@@ -150,6 +150,7 @@ export interface StudioStore extends StudioActions {
 }
 
 const activeRunStatuses = new Set<RunStatus>(["running", "pausing", "paused", "waiting_clarification", "waiting_approval"]);
+const terminalRunStatuses = new Set<RunStatus>(["completed", "verified", "already_verified", "failed", "failed_provider", "cancelled"]);
 const roles = new Set<MessageRole>(["user", "assistant", "system", "tool"]);
 const agentStates = new Set(["active", "waiting", "completed", "failed", "cancelled"]);
 const workspaceKey = (workspaceId: string, sessionId: string) => JSON.stringify([workspaceId, sessionId]);
@@ -159,6 +160,10 @@ const isTraceEvent = (event: ServerEventEnvelope) => !event.type.startsWith("mes
 
 export function isActiveRunStatus(status: RunStatus | undefined): boolean {
   return status !== undefined && activeRunStatuses.has(status);
+}
+
+export function isTerminalRunStatus(status: RunStatus | undefined): boolean {
+  return status !== undefined && terminalRunStatuses.has(status);
 }
 
 export function studioCommandAvailability(
@@ -172,6 +177,9 @@ export function studioCommandAvailability(
   });
   if (availability.enabled && spec.command === "/pause" && state.runStatus !== "running") {
     return { enabled: false, disabledReason: "Only a running run can be paused." };
+  }
+  if (availability.enabled && spec.command === "/resume" && state.runStatus !== "paused") {
+    return { enabled: false, disabledReason: "Only a paused run can be resumed." };
   }
   return availability;
 }
@@ -232,6 +240,11 @@ function setDraft(view: SessionView, draft: ChatMessage | null): void {
   view.streamingDraft = draft ? { messageId: draft.message_id, content: draft.content } : null;
 }
 
+function setRunStatus(view: SessionView, status: RunStatus): void {
+  view.runStatus = status;
+  if (isTerminalRunStatus(status)) setDraft(view, null);
+}
+
 function applyMessages(view: SessionView, event: ServerEventEnvelope): void {
   const payload = event.payload;
   const raw = recordOf(payload.message) ?? payload;
@@ -241,9 +254,10 @@ function applyMessages(view: SessionView, event: ServerEventEnvelope): void {
   const sameDraft = draft && (!event.run_id || !draft.run_id || event.run_id === draft.run_id) &&
     (!messageId || draft.message_id === messageId || draft.message_id.startsWith("draft:"));
   const finalMessage = messageId && view.messages.find((message) => message.message_id === messageId);
+  const finishedRun = isTerminalRunStatus(view.runStatus) && eventBelongsToRun(view, event);
 
   if (event.type === "message.delta") {
-    if (finalMessage || (draft && !sameDraft)) return;
+    if (finishedRun || finalMessage || (draft && !sameDraft)) return;
     if (!draft && !messageId && event.run_id && view.messages.some((message) =>
       message.role === "assistant" && message.run_id === event.run_id)) return;
     const delta = text(payload.delta ?? payload.text ?? payload.content ?? payload.token ?? raw.delta ?? raw.content);
@@ -260,7 +274,7 @@ function applyMessages(view: SessionView, event: ServerEventEnvelope): void {
   const message = messageFrom(event, raw, sameDraft && raw.role !== "user" ? draft : null);
   if (!message) return;
   if (event.type === "message.created" && message.role === "assistant" && !finalMessage) {
-    setDraft(view, { ...message, content: message.content || (sameDraft ? draft.content : "") });
+    if (!finishedRun) setDraft(view, { ...message, content: message.content || (sameDraft ? draft.content : "") });
     return;
   }
   view.messages = upsert(view.messages, message, "message_id");
@@ -385,7 +399,7 @@ function reduceEvent(previous: SessionView, event: ServerEventEnvelope): Session
       const status = statusOf(payload.status ?? payload.run_status);
       if (status) {
         setRunId(view, eventRunId ?? view.runId);
-        view.runStatus = status;
+        setRunStatus(view, status);
         view.verificationStatus = verificationStatusOf(payload.verification_status) ?? view.verificationStatus;
       }
       break;
@@ -498,8 +512,9 @@ export function viewFromSnapshot(
     runStatus: statusOf(snapshot.run?.status ?? snapshot.run_status ?? snapshot.status ?? summary?.run_status ?? summary?.status) ?? previous.runStatus,
     lastSeq: cursor ?? previous.lastSeq,
   };
-  if (next.draftMessage && messages?.some((message) => message.message_id === next.draftMessage?.message_id ||
-    (next.draftMessage?.message_id.startsWith("draft:") && message.role === "assistant" && message.run_id === next.draftMessage.run_id))) {
+  const draft = next.draftMessage;
+  if (isTerminalRunStatus(next.runStatus) || (draft && messages?.some((message) => message.message_id === draft.message_id ||
+    (draft.message_id.startsWith("draft:") && message.role === "assistant" && message.run_id === draft.run_id)))) {
     setDraft(next, null);
   }
   if (snapshot.trace_events) {
@@ -551,13 +566,15 @@ export function createStudioStore(initialApi?: HivoApiClient): StudioStore {
   let runtimeError: string | null = null;
   const listeners = new Set<() => void>();
   const views = new Map<string, SessionView>();
-  const streams = new Map<string, SessionStreamHandle>();
+  const streams = new Map<string, { handle?: SessionStreamHandle }>();
   const streamStatuses = new Map<string, StreamStatus>();
   const streamErrors = new Map<string, string>();
   const streamObservers = new Map<string, Set<() => void>>();
   const hydrating = new Map<string, Promise<void>>();
   const sessionListRequests = new Map<string, Promise<SessionSummary[]>>();
   const submitting = new Set<string>();
+  const resolvingApprovals = new Set<string>();
+  const resolvingClarifications = new Set<string>();
   const flags = loadSessionFlags();
   /**
    * Workspace-generation guards discard stale Git and terminal results across workspace
@@ -697,10 +714,11 @@ export function createStudioStore(initialApi?: HivoApiClient): StudioStore {
   }
 
   function closeStream(key: string): void {
-    streams.get(key)?.close();
+    const stream = streams.get(key);
     streams.delete(key);
     streamStatuses.delete(key);
     streamErrors.delete(key);
+    stream?.handle?.close();
   }
 
   function pruneStreams(): void {
@@ -727,29 +745,39 @@ export function createStudioStore(initialApi?: HivoApiClient): StudioStore {
       if (epoch !== connectionEpoch) return;
       applySnapshot(snapshot, workspaceId, sessionId);
       if (!keyIsActive(key) && !submitting.has(key) && !isActiveRunStatus(views.get(key)?.runStatus)) return;
-      const handle = client.connectSessionStream(sessionId, {
-        workspaceId,
-        lastSeq: resumeSeq,
-        onEvent: (event) => {
-          if (epoch !== connectionEpoch || event.workspace_id !== workspaceId || event.session_id !== sessionId) return;
-          applyEvent(event);
-        },
-        onStatus: (status) => {
-          if (epoch !== connectionEpoch) return;
-          if (status === "disconnected" && !streams.has(key)) return;
-          if (status === "connected") streamErrors.delete(key);
-          if (status === "error") streams.delete(key);
-          streamStatuses.set(key, status);
-          for (const listener of streamObservers.get(key) ?? []) listener();
-          if (keyIsActive(key)) publish();
-        },
-        onError: (error) => {
-          if (epoch !== connectionEpoch) return;
-          streamErrors.set(key, errorText(error));
-          if (keyIsActive(key)) publish();
-        },
-      });
-      streams.set(key, handle);
+      // The client can report status synchronously, before it returns the handle.
+      const stream: { handle?: SessionStreamHandle } = {};
+      streams.set(key, stream);
+      const isCurrentStream = () => epoch === connectionEpoch && streams.get(key) === stream;
+      try {
+        const handle = client.connectSessionStream(sessionId, {
+          workspaceId,
+          lastSeq: resumeSeq,
+          onEvent: (event) => {
+            if (!isCurrentStream() || event.workspace_id !== workspaceId || event.session_id !== sessionId) return;
+            applyEvent(event);
+          },
+          onStatus: (status) => {
+            if (!isCurrentStream()) return;
+            if (status === "connected") streamErrors.delete(key);
+            if (status === "error") streams.delete(key);
+            streamStatuses.set(key, status);
+            for (const listener of streamObservers.get(key) ?? []) listener();
+            if (keyIsActive(key)) publish();
+          },
+          onError: (error) => {
+            if (!isCurrentStream()) return;
+            streamErrors.set(key, errorText(error));
+            if (keyIsActive(key)) publish();
+          },
+        });
+        if (isCurrentStream()) stream.handle = handle;
+        else handle.close();
+      } catch (error) {
+        if (!isCurrentStream()) return;
+        streams.delete(key);
+        throw error;
+      }
     })().catch((error: unknown) => {
       if (epoch !== connectionEpoch) return;
       streamStatuses.set(key, "error");
@@ -944,7 +972,7 @@ export function createStudioStore(initialApi?: HivoApiClient): StudioStore {
       }
       if (!accepted.deduplicated && view.runId === initial.runId && view.runStatus === initial.runStatus) {
         setRunId(next, accepted.run_id);
-        next.runStatus = statusOf(accepted.run_status ?? accepted.status) ?? "running";
+        setRunStatus(next, statusOf(accepted.run_status ?? accepted.status) ?? "running");
       }
       changeView(ids.workspaceId, ids.sessionId, next);
       if (!streams.has(ids.key)) void hydrate(ids.workspaceId, ids.sessionId);
@@ -985,15 +1013,24 @@ export function createStudioStore(initialApi?: HivoApiClient): StudioStore {
       const view = getView(ids.workspaceId, ids.sessionId);
       const status = statusOf(result?.run_status ?? result?.status);
       if (status && view.runStatus === initial.runStatus && view.runId === runId) {
-        changeView(ids.workspaceId, ids.sessionId, { ...view, runStatus: status });
+        const next = { ...view };
+        setRunStatus(next, status);
+        changeView(ids.workspaceId, ids.sessionId, next);
       }
     });
+  }
+
+  function resolveOnce(inFlight: Set<string>, id: string, run: Parameters<typeof inActiveSession>[0]): Promise<boolean> {
+    const key = JSON.stringify([state.workspace_id, state.session_id, id]);
+    if (inFlight.has(key)) return Promise.resolve(false);
+    inFlight.add(key);
+    return inActiveSession(run).finally(() => { inFlight.delete(key); });
   }
 
   function resolveApproval(approvalId: string, decision: ApprovalResolution | ApprovalDecision): Promise<boolean> {
     const approval = state.approvals.find((record) => record.approval_id === approvalId);
     if (!approval) return Promise.resolve(false);
-    return inActiveSession(async (client, ids) => {
+    return resolveOnce(resolvingApprovals, approvalId, async (client, ids) => {
       await client.resolveApproval(ids.sessionId, approvalId, typeof decision === "string" ? {
         decision, plan_hash: approval.plan_hash, workspace_state_hash: approval.workspace_state_hash,
       } : decision);
@@ -1002,7 +1039,9 @@ export function createStudioStore(initialApi?: HivoApiClient): StudioStore {
 
   function submitClarification(clarificationId: string, submission: ClarificationSubmission | string): Promise<boolean> {
     if (!state.clarifications.some((entry) => entry.clarification_id === clarificationId)) return Promise.resolve(false);
-    return inActiveSession(async (client, ids) => { await client.submitClarification(ids.sessionId, clarificationId, submission); });
+    return resolveOnce(resolvingClarifications, clarificationId, async (client, ids) => {
+      await client.submitClarification(ids.sessionId, clarificationId, submission);
+    });
   }
 
   function rollbackCheckpoint(checkpointId: string, confirmed = false): Promise<boolean> {
@@ -1040,7 +1079,12 @@ export function createStudioStore(initialApi?: HivoApiClient): StudioStore {
       case "/mode": {
         const mode = ROUTING_MODES.find((entry) => entry === argument);
         if (mode) actions.setRoutingMode(mode);
-        else actions.setComposerMenu("mode");
+        else if (!argument) publish({ composerMenu: "mode", error: null });
+        else {
+          const error = "Unknown routing mode.";
+          publish({ error });
+          return { handled: true, ok: false, disabledReason: error };
+        }
         break;
       }
       case "/access": actions.setSettingsModalOpen("providers"); break;
@@ -1136,7 +1180,7 @@ export function createStudioStore(initialApi?: HivoApiClient): StudioStore {
     setRightDrawerOpen: (rightDrawerOpen) => publish({ rightDrawerOpen }),
     setActiveBottomTab: (activeBottomTab) => publish({ activeBottomTab }),
     setSettingsModalOpen: (settingsModalOpen) => publish({ settingsModalOpen, confirmClearMemory: false }),
-    setRoutingMode: (routingMode) => publish({ routingMode, composerMenu: null }),
+    setRoutingMode: (routingMode) => publish({ routingMode, composerMenu: null, error: null }),
     setApprovalPolicy: (approvalPolicy) => publish({ approvalPolicy, composerMenu: null }),
     setComposerMenu: (composerMenu) => publish({ composerMenu }),
     setTerminalCommand: (terminalCommand) => publish({ terminalCommand }),

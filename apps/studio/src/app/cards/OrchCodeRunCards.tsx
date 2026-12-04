@@ -538,11 +538,12 @@ export function CompactOutcomeCallout({
     );
   }
 
-  if ((session.status === "blocked" || session.status === "failed") && session.runSummary?.summary) {
+  const failed = session.status === "failed" || session.status === "failed_provider";
+  if ((session.status === "blocked" || failed) && session.runSummary?.summary) {
     return (
-      <section className={`thread-callout ${session.status === "failed" ? "failed" : "blocked"}`}>
+      <section className={`thread-callout ${failed ? "failed" : "blocked"}`}>
         <div className="thread-callout-header">
-          <strong>{session.status === "failed" ? "Needs review" : "Needs attention"}</strong>
+          <strong>{failed ? "Needs review" : "Needs attention"}</strong>
           <span>{humanizeRuntimeStatus(session.status)}</span>
         </div>
         <p>{session.runSummary.summary}</p>

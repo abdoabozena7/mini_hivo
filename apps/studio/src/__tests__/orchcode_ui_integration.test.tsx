@@ -133,15 +133,15 @@ describe("OrchCode shell with a hydrated 5-layer swarm", () => {
     expect(chip).toBeEnabled();
     expect(chip).toHaveTextContent("6 agents");
     expect(chip).toHaveTextContent("1 active");
-    expect(screen.queryByRole("region", { name: "Swarm dock" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("dialog", { name: "Swarm dock" })).not.toBeInTheDocument();
     fireEvent.click(chip);
-    expect(screen.getByRole("region", { name: "Swarm dock" })).toBeVisible();
+    expect(screen.getByRole("dialog", { name: "Swarm dock" })).toBeVisible();
 
     // Another workspace's chat has no swarm check, so the stale dock chip must not leak into it.
     fireEvent.click(within(screen.getByTestId("project-sidebar")).getByRole("button", { name: "ws-2" }));
     await waitFor(() => expect(store.getState().activeWorkspaceId).toBe("ws-2"));
     expect(screen.queryByTitle("Open swarm dock")).not.toBeInTheDocument();
-    expect(screen.queryByRole("region", { name: "Swarm dock" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("dialog", { name: "Swarm dock" })).not.toBeInTheDocument();
   });
 });
 
@@ -151,7 +151,7 @@ describe("Swarm dock modal", () => {
     const studio = await mountStudio();
     hydrate(studio.store, { run_id: "run-1", verifications: [swarmCheck] });
     fireEvent.click(await screen.findByTitle("Open swarm dock"));
-    return { ...studio, dock: within(screen.getByRole("region", { name: "Swarm dock" })) };
+    return { ...studio, dock: within(screen.getByRole("dialog", { name: "Swarm dock" })) };
   }
 
   it("shows overview stats, maps the graph and inspects a fenced worker as read-only without any network call", async () => {
@@ -211,12 +211,12 @@ describe("Swarm dock modal", () => {
     const { store } = await mountStudio(api);
     hydrate(store, { verifications: [swarmCheck] });
     fireEvent.click(await screen.findByTitle("Open swarm dock"));
-    const dock = within(screen.getByRole("region", { name: "Swarm dock" }));
+    const dock = within(screen.getByRole("dialog", { name: "Swarm dock" }));
 
     fireEvent.click(dock.getByTitle("Pause run"));
     await waitFor(() => expect(store.getState().error).toBe("pause refused"));
     expect(store.getState().runStatus).toBe("running");
-    expect(screen.getByRole("region", { name: "Swarm dock" })).toBeVisible();
+    expect(screen.getByRole("dialog", { name: "Swarm dock" })).toBeVisible();
     await waitFor(() => expect(dock.getByTitle("Pause run")).toBeEnabled());
     expect(dock.queryByTitle("Resume run")).not.toBeInTheDocument();
   });

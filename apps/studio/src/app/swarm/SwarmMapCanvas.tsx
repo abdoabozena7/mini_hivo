@@ -18,6 +18,10 @@ import {
   type Viewport
 } from "./swarmLayout";
 
+const MAX_CANVAS_DIM = 8192;
+const MINIMAP_WIDTH = 172;
+const MINIMAP_HEIGHT = 110;
+
 export function SwarmEdgeCanvas({
   layout,
   viewport,
@@ -36,57 +40,70 @@ export function SwarmEdgeCanvas({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const stateRef = useRef({ layout, viewport, selectedId, hoverId, pathIds, zoom });
   stateRef.current = { layout, viewport, selectedId, hoverId, pathIds, zoom };
+  const prefersReduced = typeof window !== "undefined"
+    && Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)").matches);
+  const denseLayout = layout.edges.length > 420;
+  const shouldAnimate = !prefersReduced && !denseLayout && zoom > 0.44 && layout.edges.length > 0;
+
+  const drawFrame = (canvas: HTMLCanvasElement, elapsed: number, animateParticles: boolean) => {
+    const current = stateRef.current;
+    if (current.layout.width <= 0 || current.layout.height <= 0) return;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const backingWidth = Math.max(1, Math.min(MAX_CANVAS_DIM, Math.floor(current.layout.width * dpr)));
+    const backingHeight = Math.max(1, Math.min(MAX_CANVAS_DIM, Math.floor(current.layout.height * dpr)));
+    if (canvas.width !== backingWidth) canvas.width = backingWidth;
+    if (canvas.height !== backingHeight) canvas.height = backingHeight;
+    canvas.style.width = `${current.layout.width}px`;
+    canvas.style.height = `${current.layout.height}px`;
+    const context = canvas.getContext("2d", { alpha: true });
+    if (!context) return;
+    const scaleX = backingWidth / current.layout.width;
+    const scaleY = backingHeight / current.layout.height;
+    context.setTransform(scaleX, 0, 0, scaleY, 0, 0);
+    context.clearRect(0, 0, current.layout.width, current.layout.height);
+    drawRadialGrid(context, current.layout);
+    for (const edge of current.layout.edges) {
+      if (!isEdgeVisible(edge, current.viewport)) continue;
+      const onPath = current.pathIds.has(edge.fromId) && current.pathIds.has(edge.toId);
+      const dimmed = (current.selectedId || current.hoverId) && !onPath;
+      const color = STATUS_COLORS[edge.status];
+      const controls = radialControls(current.layout, edge);
+      context.lineCap = "round";
+      context.strokeStyle = withAlpha(color, onPath ? 0.74 : dimmed ? 0.08 : 0.24);
+      context.lineWidth = onPath ? 2.1 : 1.15;
+      context.beginPath();
+      context.moveTo(edge.fromX, edge.fromY);
+      context.bezierCurveTo(controls.c1.x, controls.c1.y, controls.c2.x, controls.c2.y, edge.toX, edge.toY);
+      context.stroke();
+      if (animateParticles && !dimmed) {
+        const phase = (elapsed * 0.42 + edge.toRadius / Math.max(current.layout.outerRadius, 1)) % 1;
+        const point = sampleBezier(edge.fromX, edge.fromY, controls.c1.x, controls.c1.y, controls.c2.x, controls.c2.y, edge.toX, edge.toY, phase);
+        context.fillStyle = withAlpha(color, onPath ? 0.9 : 0.48);
+        context.beginPath();
+        context.arc(point.x, point.y, onPath ? 3.2 : 2.2, 0, Math.PI * 2);
+        context.fill();
+      }
+    }
+  };
 
   useEffect(() => {
     const canvas = canvasRef.current;
-    if (!canvas) return;
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    canvas.width = Math.max(1, Math.floor(layout.width * dpr));
-    canvas.height = Math.max(1, Math.floor(layout.height * dpr));
-    canvas.style.width = `${layout.width}px`;
-    canvas.style.height = `${layout.height}px`;
-    const context = canvas.getContext("2d", { alpha: true });
-    if (!context) return;
-    let frame = 0;
+    if (!canvas || !shouldAnimate) return;
     let animation = 0;
     const startedAt = performance.now();
-    const prefersReduced = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
-
-    const draw = (time: number) => {
-      const current = stateRef.current;
-      context.setTransform(dpr, 0, 0, dpr, 0, 0);
-      context.clearRect(0, 0, current.layout.width, current.layout.height);
-      drawRadialGrid(context, current.layout);
-      const elapsed = (time - startedAt) / 1000;
-      for (const edge of current.layout.edges) {
-        if (!isEdgeVisible(edge, current.viewport)) continue;
-        const onPath = current.pathIds.has(edge.fromId) && current.pathIds.has(edge.toId);
-        const dimmed = (current.selectedId || current.hoverId) && !onPath;
-        const denseLayout = current.layout.edges.length > 420;
-        const color = STATUS_COLORS[edge.status];
-        const controls = radialControls(current.layout, edge);
-        context.lineCap = "round";
-        context.strokeStyle = withAlpha(color, onPath ? 0.74 : dimmed ? 0.08 : 0.24);
-        context.lineWidth = onPath ? 2.1 : 1.15;
-        context.beginPath();
-        context.moveTo(edge.fromX, edge.fromY);
-        context.bezierCurveTo(controls.c1.x, controls.c1.y, controls.c2.x, controls.c2.y, edge.toX, edge.toY);
-        context.stroke();
-        if (!prefersReduced && !denseLayout && !dimmed && current.zoom > 0.44 && frame % 2 === 0) {
-          const phase = (elapsed * 0.42 + edge.toRadius / Math.max(current.layout.outerRadius, 1)) % 1;
-          const point = sampleBezier(edge.fromX, edge.fromY, controls.c1.x, controls.c1.y, controls.c2.x, controls.c2.y, edge.toX, edge.toY, phase);
-          context.fillStyle = withAlpha(color, onPath ? 0.9 : 0.48);
-          context.beginPath();
-          context.arc(point.x, point.y, onPath ? 3.2 : 2.2, 0, Math.PI * 2);
-          context.fill();
-        }
-      }
-      frame += 1;
-      animation = requestAnimationFrame(draw);
+    const tick = (time: number) => {
+      drawFrame(canvas, (time - startedAt) / 1000, true);
+      animation = requestAnimationFrame(tick);
     };
-    animation = requestAnimationFrame(draw);
+    animation = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(animation);
-  }, [layout.height, layout.width]);
+  }, [layout.height, layout.width, shouldAnimate]);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas || shouldAnimate) return;
+    drawFrame(canvas, 0, false);
+  }, [hoverId, layout, pathIds, selectedId, shouldAnimate, viewport, zoom]);
 
   return <canvas ref={canvasRef} className="swarm-edge-canvas" aria-hidden="true" />;
 }
@@ -114,10 +131,11 @@ export const SwarmRadialNode = memo(function SwarmRadialNode({
   const goalColor = node.goalAligned === false ? GOAL_DRIFT_COLOR
     : node.goalAligned === true ? GOAL_ALIGNED_COLOR
     : GOAL_UNKNOWN_COLOR;
+  const statusLabel = STATUS_LABELS[node.status] ?? node.status;
   const style = {
     left: layoutNode.x,
     top: layoutNode.y,
-    "--swarm-node-color": STATUS_COLORS[node.status],
+    "--swarm-node-color": STATUS_COLORS[node.status] ?? "#8f8f8f",
     "--swarm-node-depth-color": dColor,
     "--swarm-goal-color": goalColor,
     "--swarm-node-delay": `${Math.min(layoutNode.order * 18, 900)}ms`
@@ -134,7 +152,7 @@ export const SwarmRadialNode = memo(function SwarmRadialNode({
         onClick={onSelect}
         onMouseEnter={() => onHover(layoutNode.sourceId)}
         onMouseLeave={() => onHover(null)}
-        title={`${node.name} | ${node.role} | ${STATUS_LABELS[node.status]} | ${taskPreview}`}
+        title={`${node.name} | ${node.role} | ${statusLabel} | ${taskPreview}`}
         type="button"
       />
     );
@@ -146,7 +164,7 @@ export const SwarmRadialNode = memo(function SwarmRadialNode({
       onClick={onSelect}
       onMouseEnter={() => onHover(layoutNode.sourceId)}
       onMouseLeave={() => onHover(null)}
-      title={`${node.name} | ${node.role} | ${STATUS_LABELS[node.status]} | ${taskPreview}`}
+      title={`${node.name} | ${node.role} | ${statusLabel} | ${taskPreview}`}
       type="button"
     >
       <span className="swarm-node-avatar">{icon}</span>
@@ -163,9 +181,20 @@ export const SwarmRadialNode = memo(function SwarmRadialNode({
       {layoutNode.hasChildren ? (
         <span
           className="swarm-collapse-hit"
+          role="button"
+          tabIndex={0}
+          aria-label={layoutNode.collapsed ? "Expand children" : "Collapse children"}
+          aria-expanded={!layoutNode.collapsed}
           onClick={(event) => {
             event.stopPropagation();
             onToggleCollapse(layoutNode.sourceId);
+          }}
+          onKeyDown={(event) => {
+            if (event.key === "Enter" || event.key === " ") {
+              event.preventDefault();
+              event.stopPropagation();
+              onToggleCollapse(layoutNode.sourceId);
+            }
           }}
           title={layoutNode.collapsed ? "Expand" : "Collapse"}
         >
@@ -191,16 +220,19 @@ export function SwarmMinimap({
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
-    const width = 172;
-    const height = 110;
+    const width = MINIMAP_WIDTH;
+    const height = MINIMAP_HEIGHT;
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    canvas.width = width * dpr;
-    canvas.height = height * dpr;
+    const backingWidth = Math.round(width * dpr);
+    const backingHeight = Math.round(height * dpr);
+    if (canvas.width !== backingWidth) canvas.width = backingWidth;
+    if (canvas.height !== backingHeight) canvas.height = backingHeight;
     const context = canvas.getContext("2d");
     if (!context) return;
     context.setTransform(dpr, 0, 0, dpr, 0, 0);
     context.clearRect(0, 0, width, height);
-    const scale = Math.min(width / Math.max(layout.width, 1), height / Math.max(layout.height, 1));
+    if (layout.width <= 0 || layout.height <= 0) return;
+    const scale = Math.min(width / layout.width, height / layout.height);
     const offsetX = (width - layout.width * scale) / 2;
     const offsetY = (height - layout.height * scale) / 2;
     context.strokeStyle = "rgba(255,255,255,0.12)";
@@ -217,7 +249,7 @@ export function SwarmMinimap({
       context.stroke();
     }
     for (const node of layout.nodes) {
-      context.fillStyle = STATUS_COLORS[node.node.status];
+      context.fillStyle = STATUS_COLORS[node.node.status] ?? "#8f8f8f";
       context.globalAlpha = pathIds.has(node.id) ? 1 : 0.48;
       context.beginPath();
       context.arc(offsetX + node.x * scale, offsetY + node.y * scale, pathIds.has(node.id) ? 2.6 : 1.8, 0, Math.PI * 2);
@@ -232,13 +264,17 @@ export function SwarmMinimap({
     <canvas
       ref={canvasRef}
       className="swarm-minimap"
-      width={172}
-      height={110}
+      width={MINIMAP_WIDTH}
+      height={MINIMAP_HEIGHT}
+      style={{ width: `${MINIMAP_WIDTH}px`, height: `${MINIMAP_HEIGHT}px` }}
       onClick={(event) => {
+        if (layout.width <= 0 || layout.height <= 0) return;
         const rect = event.currentTarget.getBoundingClientRect();
-        const scale = Math.min(172 / Math.max(layout.width, 1), 110 / Math.max(layout.height, 1));
-        const offsetX = (172 - layout.width * scale) / 2;
-        const offsetY = (110 - layout.height * scale) / 2;
+        if (rect.width <= 0 || rect.height <= 0) return;
+        const scale = Math.min(rect.width / layout.width, rect.height / layout.height);
+        if (scale <= 0) return;
+        const offsetX = (rect.width - layout.width * scale) / 2;
+        const offsetY = (rect.height - layout.height * scale) / 2;
         onJump((event.clientX - rect.left - offsetX) / scale, (event.clientY - rect.top - offsetY) / scale);
       }}
     />
@@ -264,14 +300,16 @@ function drawRadialGrid(context: CanvasRenderingContext2D, layout: SwarmLayout) 
     context.arc(layout.centerX, layout.centerY, ring, 0, Math.PI * 2);
     context.stroke();
   }
-  context.strokeStyle = "rgba(73,182,229,0.08)";
-  for (let angle = 0; angle < 360; angle += 15) {
-    const inner = polarPoint(layout.centerX, layout.centerY, angle, Math.max(52, layout.rings[0] ?? 72));
-    const outer = polarPoint(layout.centerX, layout.centerY, angle, layout.outerRadius + 18);
-    context.beginPath();
-    context.moveTo(inner.x, inner.y);
-    context.lineTo(outer.x, outer.y);
-    context.stroke();
+  if (layout.outerRadius > 0) {
+    context.strokeStyle = "rgba(73,182,229,0.08)";
+    for (let angle = 0; angle < 360; angle += 15) {
+      const inner = polarPoint(layout.centerX, layout.centerY, angle, Math.max(52, layout.rings[0] ?? 72));
+      const outer = polarPoint(layout.centerX, layout.centerY, angle, layout.outerRadius + 18);
+      context.beginPath();
+      context.moveTo(inner.x, inner.y);
+      context.lineTo(outer.x, outer.y);
+      context.stroke();
+    }
   }
   context.restore();
 }

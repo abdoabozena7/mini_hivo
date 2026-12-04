@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ReactElement } from "react";
 import type {
   DiffFileState,
@@ -207,19 +207,18 @@ function FilePane(props: FileAndDiffDrawerProps): ReactElement {
   const [previewPath, setPreviewPath] = useState<string | null>(null);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [previewError, setPreviewError] = useState<string | null>(null);
-  const currentPreview = useRef<string | null>(null);
+  const previewScope = useRef({ sequence: 0 });
 
   useEffect(() => {
     if (selectedPath) setExpanded((prev) => new Set([...prev, ...ancestorsOf(selectedPath)]));
   }, [selectedPath]);
 
-  useEffect(() => {
-    // A preview belongs to one workspace; never carry it across workspaces.
-    currentPreview.current = null;
+  useLayoutEffect(() => {
     setPreviewPath(null);
     setPreviewUrl(null);
     setPreviewError(null);
-  }, [workspaceId]);
+    return () => { previewScope.current = { sequence: 0 }; };
+  }, [workspaceId, selectedPath]);
 
   const toggle = (path: string) =>
     setExpanded((prev) => {
@@ -240,32 +239,36 @@ function FilePane(props: FileAndDiffDrawerProps): ReactElement {
   };
 
   const openPreview = async (path: string) => {
-    currentPreview.current = path;
+    const scope = previewScope.current;
+    const sequence = ++scope.sequence;
+    const isCurrent = () => previewScope.current === scope && scope.sequence === sequence;
     setPreviewPath(path);
     setPreviewUrl(null);
     setPreviewError(null);
     try {
       const url = await resolveUrl(path);
-      if (currentPreview.current === path) setPreviewUrl(url);
+      if (isCurrent()) setPreviewUrl(url);
     } catch (err) {
-      if (currentPreview.current === path) setPreviewError(err instanceof Error ? err.message : String(err));
+      if (isCurrent()) setPreviewError(err instanceof Error ? err.message : String(err));
     }
   };
 
   const closePreview = () => {
-    currentPreview.current = null;
+    previewScope.current.sequence += 1;
     setPreviewPath(null);
     setPreviewUrl(null);
     setPreviewError(null);
   };
 
   const openExternal = async (path: string) => {
+    const scope = previewScope.current;
     try {
       const url = await resolveUrl(path);
+      if (previewScope.current !== scope) return;
       if (onOpenExternal && !url.startsWith("blob:")) onOpenExternal(url);
       else window.open(url, "_blank", "noopener,noreferrer");
     } catch (err) {
-      setPreviewError(err instanceof Error ? err.message : String(err));
+      if (previewScope.current === scope) setPreviewError(err instanceof Error ? err.message : String(err));
     }
   };
 
@@ -305,7 +308,7 @@ function FilePane(props: FileAndDiffDrawerProps): ReactElement {
                 className="fdd-preview"
                 title={`Preview of ${previewPath}`}
                 src={previewUrl}
-                sandbox="allow-scripts allow-forms"
+                sandbox=""
                 referrerPolicy="no-referrer"
               />
             ) : fileContent && fileContent.path === selectedPath ? (

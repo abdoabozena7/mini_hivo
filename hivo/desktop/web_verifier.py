@@ -181,6 +181,7 @@ def _serve_workspace(root: Path):
     except OSError as exc:
         raise _Unavailable("Could not start the loopback web server.") from exc
     with server:
+        server.daemon_threads = True
         thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
         thread.start()
         try:
@@ -233,7 +234,14 @@ def _headless_chromium(timeout_ms: int):
             browser = playwright.chromium.launch(headless=True, timeout=max(timeout_ms, 15_000))
         except Exception as exc:
             raise _Unavailable(f"Playwright Chromium could not start ({type(exc).__name__}).") from exc
-        stack.callback(browser.close)
+        def close_browser() -> None:
+            # A teardown error must never replace the verification outcome being propagated.
+            try:
+                browser.close()
+            except Exception:
+                pass
+
+        stack.callback(close_browser)
         yield browser
 
 
@@ -585,7 +593,7 @@ class WebBehavioralVerifier:
             root = self.workspace_root.resolve(strict=True)
             _assert_html_file(root, relative)
             checks.append("entry_html")
-            with _headless_chromium(self.timeout_ms) as browser, _serve_workspace(root) as origin:
+            with _serve_workspace(root) as origin, _headless_chromium(self.timeout_ms) as browser:
                 evidence.origin = origin
                 self._run(browser, origin + "/" + quote(relative), spec, evidence, checks)
             status, summary = "verified_passed", "Required web behaviors passed in headless Chromium."

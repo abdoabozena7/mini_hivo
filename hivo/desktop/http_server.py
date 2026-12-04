@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import sys
 import threading
 import time
 from urllib.parse import SplitResult, parse_qs, unquote, urlsplit
@@ -114,6 +115,12 @@ class DesktopHTTPServer(ThreadingHTTPServer):
         with self._token_lock:
             entry = self._stream_tokens.get(token)
             return entry is not None and entry[0] == session_id and entry[1] > time.monotonic()
+
+    def handle_error(self, request: object, client_address: object) -> None:
+        # A client that vanishes mid-response is routine and must not print a traceback.
+        if isinstance(sys.exc_info()[1], (ConnectionError, TimeoutError)):
+            return
+        super().handle_error(request, client_address)
 
     def server_close(self) -> None:
         self.stopping.set()
@@ -247,7 +254,7 @@ class _Handler(BaseHTTPRequestHandler):
                 return self._studio(url)
             body = self._read_json() if self.command in {"POST", "PUT"} else {}
             self._dispatch(parts, query, body)
-        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+        except (ConnectionError, TimeoutError):
             self.close_connection = True
         except (ServiceError, ValueError, UnicodeError) as exc:
             self.close_connection = True
@@ -361,8 +368,8 @@ class _Handler(BaseHTTPRequestHandler):
         self._headers(200, "text/event-stream; charset=utf-8")
         self.send_header("Connection", "close")
         self.send_header("X-Accel-Buffering", "no")
-        self.end_headers()
         try:
+            self.end_headers()
             self.wfile.write(b": connected\n\n")
             self.wfile.flush()
             for batch in self.server.service.event_batches(

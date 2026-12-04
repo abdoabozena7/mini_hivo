@@ -13,6 +13,7 @@ from pathlib import Path
 import secrets
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -22,6 +23,24 @@ from .protocol import HandshakeInfo
 
 _LOOPBACK = "127.0.0.1"
 _POLL_SEC = 0.05
+
+
+def _remove_tree(path: Path) -> None:
+    """Remove a private directory, clearing read-only bits and tolerating a transient lock."""
+    def clear_and_retry(func, target, *_):
+        try:
+            os.chmod(target, stat.S_IWRITE)
+            func(target)
+        except OSError:
+            pass
+
+    try:
+        if sys.version_info >= (3, 12):
+            shutil.rmtree(path, onexc=clear_and_retry)
+        else:
+            shutil.rmtree(path, onerror=clear_and_retry)
+    except OSError:
+        pass
 _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
 _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
 _CREATE_SUSPENDED = 0x4
@@ -444,8 +463,11 @@ class ManagedServiceProcess:
             self._proc = self._job = None
         self.handshake = None
         if self._handshake_dir is not None:
-            shutil.rmtree(self._handshake_dir)
+            _remove_tree(self._handshake_dir)
             self._handshake_dir = None
         elif self._owns_handshake and self.handshake_path is not None:
-            self.handshake_path.unlink(missing_ok=True)
+            try:
+                self.handshake_path.unlink(missing_ok=True)
+            except PermissionError:
+                pass
         self._owns_handshake = False

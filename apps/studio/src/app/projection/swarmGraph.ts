@@ -35,22 +35,21 @@ interface SwarmStage {
   label: string;
   kind: AgentRuntimeSwarmNodeKind;
   parent: string;
-  depth: number;
   roles: readonly string[];
   layers: readonly string[];
 }
 
 // Mirrors the stage nodes the local swarm reports live, so a recorded run without them can be rebuilt from its check.
 const SWARM_STAGES: readonly SwarmStage[] = [
-  { id: "swarm:planner", label: "Layer 1 · Decomposer", kind: "specialist", parent: ORCHESTRATOR_NODE_ID, depth: 1,
+  { id: "swarm:planner", label: "Layer 1 · Decomposer", kind: "specialist", parent: ORCHESTRATOR_NODE_ID,
     roles: ["topology_planner", "interface_architect", "spec_checklist"], layers: [] },
-  { id: "swarm:worker", label: "Layer 2 · Worker", kind: "worker", parent: "swarm:planner", depth: 2,
+  { id: "swarm:worker", label: "Layer 2 · Worker", kind: "worker", parent: "swarm:planner",
     roles: ["leaf_builder", "diagnostic_repair"], layers: ["layer1_syntax", "layer2_linker"] },
-  { id: "swarm:falsifier", label: "Layer 3 · Falsifier", kind: "specialist", parent: ORCHESTRATOR_NODE_ID, depth: 1,
+  { id: "swarm:falsifier", label: "Layer 3 · Falsifier", kind: "specialist", parent: ORCHESTRATOR_NODE_ID,
     roles: ["adversarial_falsifier", "function_falsifier", "failure_arbitrator", "root_cause_diagnostician"], layers: ["layer4_falsifier"] },
-  { id: "swarm:integration", label: "Layer 4.5 · Integration", kind: "gate", parent: ORCHESTRATOR_NODE_ID, depth: 1,
+  { id: "swarm:integration", label: "Layer 4.5 · Integration", kind: "gate", parent: ORCHESTRATOR_NODE_ID,
     roles: ["integration_verifier"], layers: ["layer4_5_integration"] },
-  { id: "swarm:verifier", label: "Layer 5 · Verifier", kind: "gate", parent: ORCHESTRATOR_NODE_ID, depth: 1,
+  { id: "swarm:verifier", label: "Layer 5 · Verifier", kind: "gate", parent: ORCHESTRATOR_NODE_ID,
     roles: ["browser_interaction_author"], layers: ["layer3_sandbox", "layer5_browser"] },
 ];
 
@@ -150,35 +149,13 @@ export function projectSwarm(ctx: ProjectionContext, runSummary: RunSummary | un
   });
 
   const reported = agents.filter((agent) => agent.agent_id !== ORCHESTRATOR_NODE_ID);
-  const ids = new Set([ORCHESTRATOR_NODE_ID, ...reported.map((agent) => agent.agent_id)]);
-  const parents = new Map(reported.map((agent) => [
-    agent.agent_id,
-    agent.parent_id && agent.parent_id !== agent.agent_id && ids.has(agent.parent_id) ? agent.parent_id : ORCHESTRATOR_NODE_ID,
-  ]));
-  // A malformed report must not produce a cycle the dock could never reach from the root.
-  for (const agent of reported) {
-    const seen = new Set([agent.agent_id]);
-    for (let cursor = parents.get(agent.agent_id); cursor && cursor !== ORCHESTRATOR_NODE_ID; cursor = parents.get(cursor)) {
-      if (seen.has(cursor)) { parents.set(agent.agent_id, ORCHESTRATOR_NODE_ID); break; }
-      seen.add(cursor);
-    }
-  }
-  const depths = new Map<string, number>([[ORCHESTRATOR_NODE_ID, 0]]);
-  const depthOf = (id: string): number => {
-    const known = depths.get(id);
-    if (known !== undefined) return known;
-    const agent = reported.find((entry) => entry.agent_id === id);
-    const depth = agent?.depth ?? depthOf(parents.get(id) ?? ORCHESTRATOR_NODE_ID) + 1;
-    depths.set(id, depth);
-    return depth;
-  };
   const nodes: AgentRuntimeSwarmNode[] = [root, ...reported.map((agent) => {
     const { kind, nodeKind } = nodeKindOf(agent);
     const action = agent.current_action ?? currentAction(agent.agent_id);
     const metrics = metricsFor(agent.agent_id);
     return makeNode({
       id: agent.agent_id,
-      parentId: parents.get(agent.agent_id) ?? ORCHESTRATOR_NODE_ID,
+      parentId: agent.parent_id ?? undefined,
       kind,
       ...(nodeKind ? { nodeKind } : {}),
       name: agent.name ?? agent.label ?? agent.agent_id,
@@ -187,7 +164,7 @@ export function projectSwarm(ctx: ProjectionContext, runSummary: RunSummary | un
       objective: agent.summary ?? agent.current_action ?? agent.detail ?? agent.label ?? agent.agent_id,
       ...(action ? { currentAction: action } : {}),
       ...(agent.summary ? { summary: agent.summary } : {}),
-      depth: depthOf(agent.agent_id),
+      depth: agent.depth,
       targetFiles: agent.target_files ?? [],
       evidenceRefs: (toolsByAgent.get(agent.agent_id) ?? []).map((tool) => tool.tool_call_id),
       ...(metrics ? { metrics } : {}),
@@ -195,6 +172,30 @@ export function projectSwarm(ctx: ProjectionContext, runSummary: RunSummary | un
     });
   })];
   if (ctx.swarmCheck) addSwarmStages(ctx, nodes);
+
+  const children = nodes.slice(1);
+  const byId = new Map(nodes.map((node) => [node.id, node]));
+  const parents = new Map(children.map(({ id, parentId }) => [id, parentId && parentId !== id && byId.has(parentId) ? parentId : root.id]));
+  // Repair cycles before inferring depths, including links to synthesized stages.
+  for (const { id } of children) {
+    const seen = new Set([id]);
+    for (let cursor = parents.get(id); cursor && cursor !== root.id; cursor = parents.get(cursor)) {
+      if (seen.has(cursor)) { parents.set(id, root.id); break; }
+      seen.add(cursor);
+    }
+  }
+  const depths = new Map<string, number>([[root.id, 0]]);
+  function depthOf(id: string): number {
+    const known = depths.get(id);
+    if (known !== undefined) return known;
+    const depth = byId.get(id)?.depth ?? depthOf(parents.get(id) ?? root.id) + 1;
+    depths.set(id, depth);
+    return depth;
+  }
+  for (const node of children) {
+    node.parentId = parents.get(node.id) ?? root.id;
+    node.depth = depthOf(node.id);
+  }
 
   const statusCounts: Record<NodeStatus, number> = { idle: 0, queued: 0, running: 0, completed: 0, blocked: 0, failed: 0 };
   for (const node of nodes) statusCounts[node.status] += 1;
@@ -243,18 +244,16 @@ function addSwarmStages(ctx: ProjectionContext, nodes: AgentRuntimeSwarmNode[]):
       const node = byId.get(stage.id);
       if (node) { node.metrics = { ...node.metrics, ...metrics }; continue; }
     } else if (existing.length) continue;
-    const parentId = byId.has(stage.parent) ? stage.parent : ORCHESTRATOR_NODE_ID;
-    const depth = parentId === ORCHESTRATOR_NODE_ID ? 1 : stage.depth;
     const created = stage.id === "swarm:worker" && modules.length
       ? modules.map((path) => ({ id: `swarm:worker:${path}`, targetFiles: [path] }))
       : [{ id: stage.id, targetFiles: [] as string[] }];
     for (const entry of created) {
       const node = makeNode({
-        id: entry.id, parentId, kind: stage.kind, nodeKind: stage.id.replace("swarm:", ""), name: stage.label,
+        id: entry.id, parentId: stage.parent, kind: stage.kind, nodeKind: stage.id.replace("swarm:", ""), name: stage.label,
         role: stage.kind === "worker" ? "worker" : stage.kind, status: "completed",
         objective: `${stage.label}: ${stage.roles.filter((role) => roleCalls[role]).map(humanize).join(", ") || "layer checks"}.`,
         summary: calls ? `${plural(calls, "role call")}${catches ? `, ${plural(catches, "defect")} caught` : ""}.` : `${plural(catches, "defect")} caught.`,
-        depth, targetFiles: entry.targetFiles, ...(created.length === 1 ? { metrics } : {}), updatedAt: ctx.updatedAt,
+        targetFiles: entry.targetFiles, ...(created.length === 1 ? { metrics } : {}), updatedAt: ctx.updatedAt,
       });
       nodes.push(node);
       byId.set(node.id, node);

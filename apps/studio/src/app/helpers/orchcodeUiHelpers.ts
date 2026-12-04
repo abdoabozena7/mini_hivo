@@ -13,9 +13,9 @@ import type { CloudPreset, StudioModelSettings } from "../../features/settings/S
 import { AGENT_ACTIVITY_STATES, VERIFICATION_STATUSES } from "../../protocol/types";
 import type {
   ApprovalRequestRecord, JsonObject, JsonValue, PlanSnapshot, PlanTaskItem, ServerEventEnvelope,
-  SlashCommandSpec, VerificationStatus,
+  VerificationStatus,
 } from "../../protocol/types";
-import { studioCommandAvailability } from "../../store/studioStore";
+import { isActiveRunStatus } from "../../store/studioStore";
 import type { StudioState } from "../../store/studioStore";
 import type { ReasoningTimelineItem } from "../reasoningTimeline";
 
@@ -135,20 +135,16 @@ export const EMPTY_FILES: ExplorerEntry[] = [];
 export const EMPTY_AGENT_PANEL: AgentSidePanelModel = { agents: [], backgroundJobs: [] };
 
 export function approvalIsCurrent(approval: ApprovalRequestRecord, state: StudioState) {
-  return approval.status === "pending" && (state.runId === null || state.runId === approval.run_id);
+  return isActiveRunStatus(state.runStatus) && approval.status === "pending" &&
+    (state.runId === null || state.runId === approval.run_id);
 }
 
 export function clarificationIsCurrent(clarification: PendingClarification, state: StudioState) {
-  return (!clarification.status || clarification.status === "pending") &&
+  return isActiveRunStatus(state.runStatus) && (!clarification.status || clarification.status === "pending") &&
     (state.runId === null || clarification.run_id === undefined || clarification.run_id === state.runId);
 }
 
-export function commandAvailability(spec: SlashCommandSpec, state: StudioState) {
-  const availability = studioCommandAvailability(spec, state);
-  return availability.enabled && spec.command === "/resume" && state.runStatus !== "paused"
-    ? { enabled: false as const, disabledReason: "The run is not paused." }
-    : availability;
-}
+export { studioCommandAvailability as commandAvailability } from "../../store/studioStore";
 
 export type FileReference = {
   path: string;

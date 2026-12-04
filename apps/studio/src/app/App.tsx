@@ -50,6 +50,8 @@ import { ACTIVITY_CSS, APP_COMPAT_CSS } from "./appCompatCss";
 export { isTerminalOrOperatorHeldSession } from "./helpers/orchcodeUiHelpers";
 
 const MAX_VISIBLE_PROJECT_SESSIONS = 5;
+const MAX_RECENT_TURNS = 8;
+const ACTIVE_RUN_PROMPT_ERROR = "Wait for the current step to finish, resolve the pending gate, or cancel/pause first.";
 const COMPOSER_SCALE_KEY = "hivo.composerScale";
 const RTL_TEXT_MODE_KEY = "hivo.rtlTextMode";
 const SIDEBAR_WIDTH_KEY = "hivo.sidebarWidth";
@@ -74,6 +76,12 @@ const ROUTING_LABEL: Record<RoutingMode, string> = {
   auto: "Auto", chat: "Chat", inspect: "Inspect", single_file: "Single file",
   hybrid: "Hybrid", swarm: "Swarm", plan_first: "Plan first",
 };
+
+function isComposerSlashCommand(draft: string): boolean {
+  if (!draft.startsWith("/")) return false;
+  const [firstToken] = draft.toLowerCase().split(/\s+/, 1);
+  return /^\/[\p{L}\p{M}\p{N}_-]+$/u.test(draft) || SLASH_COMMANDS.some(({ command }) => command === firstToken);
+}
 
 export interface AppProps {
   store?: StudioStore;
@@ -157,6 +165,8 @@ function ProjectNavigation({ store, state, workspacePath, onPathChange, pathInpu
               const sessions = (state.sessionsByWorkspace[id] ?? []).filter((entry) => !entry.archived)
                 .sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) || changedAt(b).localeCompare(changedAt(a)));
               const displayedSessions = sessionsExpanded ? sessions : sessions.slice(0, MAX_VISIBLE_PROJECT_SESSIONS);
+              const activeSession = isActive ? sessions.find((entry) => entry.session_id === state.activeSessionId) : undefined;
+              if (activeSession && !displayedSessions.includes(activeSession)) displayedSessions[MAX_VISIBLE_PROJECT_SESSIONS - 1] = activeSession;
               return (
                 <section key={id} className={`project-group ${isActive ? "active-project-group" : ""} ${isCollapsed ? "collapsed-project-group" : ""}`}>
                   <div className="project-group-header" title={project.path}>
@@ -276,8 +286,12 @@ const ThreadEntry = memo(function ThreadEntry({ id, role, content, createdAt, ag
   );
 });
 
+function threadScrollPosition(feed: HTMLDivElement) {
+  return { top: feed.scrollTop, nearBottom: feed.scrollHeight - feed.scrollTop - feed.clientHeight < 140 };
+}
+
 function ThreadFeed({ session, streamStatus, connectionState, lastEventAt, onOpenActivity, onOpenDiff, onOpenFiles, onOpenApprovals,
-  onOpenPreview, onOpenFileReference, rtlTextMode, agentPanel, approvalProps, showInlineApprovals, visible }: {
+  onOpenPreview, onOpenFileReference, rtlTextMode, agentPanel, approvalProps, showInlineApprovals, visible, submissionCount }: {
   session: ProjectedOrchCodeSession | null;
   streamStatus: StreamStatus;
   connectionState: "connected" | "disconnected";
@@ -293,17 +307,30 @@ function ThreadFeed({ session, streamStatus, connectionState, lastEventAt, onOpe
   approvalProps: DecisionCardsProps;
   showInlineApprovals: boolean;
   visible: boolean;
+  submissionCount: number;
 }) {
   const threadFeedRef = useRef<HTMLDivElement>(null);
-  const scrollToLatest = useCallback(() => {
+  const previousSubmission = useRef(submissionCount);
+  const previousScroll = useRef({ top: 0, nearBottom: true });
+  const scrollToLatest = useCallback((force = false) => {
     const feed = threadFeedRef.current;
-    if (feed) feed.scrollTop = feed.scrollHeight;
+    if (!feed || feed.hidden) return;
+    const current = threadScrollPosition(feed);
+    // Content can grow before this callback runs; keep following if the user hasn't moved away.
+    if (force || current.nearBottom || (previousScroll.current.nearBottom && previousScroll.current.top === current.top)) {
+      feed.scrollTop = feed.scrollHeight;
+    }
+    previousScroll.current = threadScrollPosition(feed);
   }, []);
-  useLayoutEffect(scrollToLatest, [scrollToLatest, session?.messages, session?.streamingText, session?.streamingMessageId]);
+  useLayoutEffect(() => {
+    const newTurn = previousSubmission.current !== submissionCount;
+    previousSubmission.current = submissionCount;
+    scrollToLatest(newTurn);
+  }, [scrollToLatest, session?.messages, session?.streamingText, session?.streamingMessageId, submissionCount, visible]);
   useEffect(() => {
     const feed = threadFeedRef.current;
     if (!feed || typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(scrollToLatest);
+    const observer = new ResizeObserver(() => scrollToLatest());
     observer.observe(feed);
     return () => observer.disconnect();
   }, [scrollToLatest]);
@@ -350,7 +377,8 @@ function ThreadFeed({ session, streamStatus, connectionState, lastEventAt, onOpe
 
   return (
     <div ref={threadFeedRef} className={`thread-feed ${rtlTextMode ? "rtl-text-mode" : ""}`} data-testid="thread-scroll"
-      role="log" aria-label="Conversation" aria-relevant="additions text" hidden={!visible}>
+      role="log" aria-label="Conversation" aria-relevant="additions text" hidden={!visible}
+      onScroll={(event) => { previousScroll.current = threadScrollPosition(event.currentTarget); }}>
       {session && <SessionTruthStrip session={session} connectionState={connectionState} sseState={streamStatus} lastEventAt={lastEventAt} />}
       {entries}
     </div>
@@ -403,13 +431,14 @@ function OrchCodeStudioInner() {
   const resizeCleanup = useRef<(() => void) | null>(null);
   const progressRailCloseTimerRef = useRef<number | null>(null);
   const inFlight = useRef(false);
-  const pendingTurn = useRef<{ workspaceId: string; sessionId: string | null; request: SubmitTurnRequest } | null>(null);
+  const pendingTurn = useRef(new Map<string, string>());
 
   const [workspacePathInput, setWorkspacePathInput] = useState<string | null>(null);
   const [openingWorkspace, setOpeningWorkspace] = useState(false);
   const [prompt, setPrompt] = useState("");
   const [localError, setLocalError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [submissionCount, setSubmissionCount] = useState(0);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [sidebarWidth, setSidebarWidth] = usePreference(SIDEBAR_WIDTH_KEY, DEFAULT_SIDEBAR_WIDTH);
   const [composerScale, setComposerScale] = usePreference(COMPOSER_SCALE_KEY, DEFAULT_COMPOSER_SCALE);
@@ -463,12 +492,22 @@ function OrchCodeStudioInner() {
   const approvals = state.approvals.filter((approval) => approvalIsCurrent(approval, state));
   const clarifications = state.clarifications.filter((entry) => clarificationIsCurrent(entry, state));
   const rollbackPreview = bottomView === "diff" && state.rollbackPreview !== dismissedRollback ? state.rollbackPreview : null;
-  const error = state.error ?? localError;
+  const error = localError ?? (rollbackPreview ? null : state.error);
 
   useEffect(() => {
     void store.initialize();
     return () => { store.disconnect(); };
   }, [store]);
+
+  useLayoutEffect(() => {
+    if (state.routingMode !== "plan_first") restoreRoutingMode.current = state.routingMode;
+  }, [state.routingMode]);
+
+  useEffect(() => {
+    if (localError !== ACTIVE_RUN_PROMPT_ERROR) return;
+    const timer = window.setTimeout(() => setLocalError((current) => current === ACTIVE_RUN_PROMPT_ERROR ? null : current), 4200);
+    return () => window.clearTimeout(timer);
+  }, [localError]);
 
   useEffect(() => {
     const textarea = promptTextareaRef.current;
@@ -525,7 +564,9 @@ function OrchCodeStudioInner() {
     return store.executeSlashCommand(value);
   }, [store]);
   const paletteId = useId();
-  const paletteOpen = isSlashPaletteQuery(prompt) && !paletteDismissed;
+  const slashDraft = isComposerSlashCommand(prompt.trim());
+  const paletteOpen = isSlashPaletteQuery(prompt) && (prompt === "/" || slashDraft) && !paletteDismissed;
+  const commandDraft = slashDraft || paletteOpen;
   const paletteItems = paletteOpen ? filterSlashCommands(prompt).map((spec) => ({ spec, availability: commandAvailability(spec, state) })) : [];
   const activePaletteIndex = Math.min(paletteIndex, Math.max(0, paletteItems.length - 1));
   const activePaletteItem = paletteItems[activePaletteIndex];
@@ -533,10 +574,8 @@ function OrchCodeStudioInner() {
   useEffect(() => { activePaletteRef.current?.scrollIntoView?.({ block: "nearest" }); }, [prompt, activePaletteIndex, paletteOpen]);
 
   async function executeComposerCommand(command: string) {
-    const name = command.trim().toLowerCase().split(/\s+/, 1)[0];
-    const spec = SLASH_COMMANDS.find((entry) => entry.command === name);
-    if (spec && !commandAvailability(spec, store.getState()).enabled) return;
     const expected = prompt;
+    setLocalError(null);
     const result = await runCommand(command);
     if (result.ok) {
       setPrompt((current) => current === expected ? "" : current);
@@ -550,41 +589,50 @@ function OrchCodeStudioInner() {
   async function sendPrompt() {
     const message = prompt.trim();
     if (!message) return;
-    if (message.startsWith("/")) {
+    if (commandDraft) {
       if (!paletteOpen) await executeComposerCommand(message);
       else if (activePaletteItem?.availability.enabled) await executeComposerCommand(activePaletteItem.spec.command);
       return;
     }
     const current = store.getState();
-    if (!current.activeWorkspaceId || inFlight.current || current.submitting || isActiveRunStatus(current.runStatus)) return;
+    if (isActiveRunStatus(current.runStatus)) { setLocalError(ACTIVE_RUN_PROMPT_ERROR); return; }
+    if (!current.activeWorkspaceId || inFlight.current || current.submitting) return;
     const { activeWorkspaceId: wid, activeSessionId: sid, routingMode: mode, approvalPolicy: approval_policy } = current;
-    const prior = pendingTurn.current;
-    const retry = prior?.workspaceId === wid && prior.sessionId === sid && prior.request.message === message &&
-      prior.request.mode === mode && prior.request.approval_policy === approval_policy;
-    const request = retry ? prior.request : { client_message_id: defaultClientMessageId(), message, mode, approval_policy };
-    pendingTurn.current = { workspaceId: wid, sessionId: sid, request };
+    const signatureFor = (sessionId: string | null) => JSON.stringify([wid, sessionId, message, mode, approval_policy]);
+    const signature = signatureFor(sid);
+    const recent = pendingTurn.current;
+    const client_message_id = recent.get(signature) ?? defaultClientMessageId();
+    recent.delete(signature);
+    recent.set(signature, client_message_id);
+    const oldest = recent.keys().next().value;
+    if (recent.size > MAX_RECENT_TURNS && oldest !== undefined) recent.delete(oldest);
+    const request: SubmitTurnRequest = { client_message_id, message, mode, approval_policy };
     inFlight.current = true;
     setSubmitting(true);
+    setSubmissionCount((count) => count + 1);
     setLocalError(null);
     const sameChat = () => {
       const next = store.getState();
       return next.activeWorkspaceId === wid && (sid === null || next.activeSessionId === sid);
     };
+    let accepted = false;
     try {
-      if (await store.submitTurn(request)) {
-        pendingTurn.current = null;
+      accepted = await store.submitTurn(request);
+      if (accepted) {
+        recent.clear();
         if (sameChat()) setPrompt((value) => value === prompt ? "" : value);
-      } else if (sameChat()) {
-        // Opening an empty workspace may have created its first chat before the request failed.
-        pendingTurn.current = { workspaceId: wid, sessionId: store.getState().activeSessionId, request };
-        if (!store.getState().error) setLocalError("Message was not accepted. You can retry.");
+      } else if (sameChat() && !store.getState().error) {
+        setLocalError("Message was not accepted. You can retry.");
       }
     } catch (error) {
-      if (sameChat()) {
-        pendingTurn.current = { workspaceId: wid, sessionId: store.getState().activeSessionId, request };
-        setLocalError(errorText(error));
-      }
+      if (sameChat()) setLocalError(errorText(error));
     } finally {
+      const createdSessionId = store.getState().activeSessionId;
+      if (!accepted && sid === null && createdSessionId && sameChat()) {
+        // The store may have created the chat before the first turn failed.
+        recent.delete(signature);
+        recent.set(signatureFor(createdSessionId), client_message_id);
+      }
       inFlight.current = false;
       setSubmitting(false);
     }
@@ -669,12 +717,14 @@ function OrchCodeStudioInner() {
       window.removeEventListener("pointermove", move);
       window.removeEventListener("pointerup", stop);
       window.removeEventListener("pointercancel", stop);
+      window.removeEventListener("blur", stop);
       resizeCleanup.current = null;
     };
     resizeCleanup.current = stop;
     window.addEventListener("pointermove", move);
     window.addEventListener("pointerup", stop);
     window.addEventListener("pointercancel", stop);
+    window.addEventListener("blur", stop);
   }
 
   function handleOpenProjectExplorer(project: WorkspaceRecord) {
@@ -818,10 +868,7 @@ function OrchCodeStudioInner() {
     if (runtimeSession) setSelectedAgent({ sessionId: runtimeSession.id, agentId });
   }
   function setPlanMode(enabled: boolean) {
-    if (enabled) {
-      restoreRoutingMode.current = state.routingMode === "plan_first" ? "auto" : state.routingMode;
-      store.setRoutingMode("plan_first");
-    } else store.setRoutingMode(restoreRoutingMode.current);
+    store.setRoutingMode(enabled ? "plan_first" : restoreRoutingMode.current);
   }
   const requestApprovalPolicy = useCallback((policy: ApprovalPolicy) => {
     if (policy !== "autopilot" || store.getState().approvalPolicy === "autopilot") store.setApprovalPolicy(policy);
@@ -843,7 +890,6 @@ function OrchCodeStudioInner() {
   const errorRows = [state.connectionError && state.runtimeStatus === "error", error].filter(Boolean).length;
   const canvasStyle = { "--canvas-notes": errorRows ? `repeat(${errorRows}, auto)` : undefined, "--bottom-row": bottomView ? "auto" : undefined } as CSSProperties;
   const hasPromptDraft = Boolean(prompt.trim());
-  const commandDraft = prompt.trimStart().startsWith("/");
   const sendDisabled = !hasPromptDraft || (!commandDraft && (agentBusy || !workspaceId)) ||
     (paletteOpen && !activePaletteItem?.availability.enabled);
   const showWelcome = !runtimeSession?.messages.length && !state.runId && state.runStatus === "idle" && !agentBusy;
@@ -970,7 +1016,8 @@ function OrchCodeStudioInner() {
               connectionState={connectionState} streamStatus={state.connectionStatus} lastEventAt={state.traceEvents.at(-1)?.created_at}
               onOpenActivity={openActivity} onOpenDiff={openDiff} onOpenFiles={openFiles} onOpenApprovals={openApprovals}
               onOpenPreview={handleOpenPreview} onOpenFileReference={handleOpenFileReference} rtlTextMode={rtlTextMode}
-              agentPanel={agentPanel} approvalProps={approvalProps} showInlineApprovals={showInlineApprovals} visible={hasSessionView} />
+              agentPanel={agentPanel} approvalProps={approvalProps} showInlineApprovals={showInlineApprovals} visible={hasSessionView}
+              submissionCount={submissionCount} />
 
             <div className={`composer-shell ${rtlTextMode ? "rtl-text-mode" : ""}`} data-testid="composer" style={{ "--composer-scale": String(activeScale) } as CSSProperties}>
               <div className={`composer-input-frame ${agentBusy ? "is-thinking" : ""}`}>
@@ -1167,7 +1214,7 @@ function OrchCodeStudioInner() {
         </ConfirmationDialog>
       )}
       {rollbackPreview && (
-        <RollbackDialog key={`${state.activeSessionId}:${rollbackPreview.checkpoint_id}`} checkpoint={rollbackPreview} diffs={state.diffs}
+        <RollbackDialog key={`${state.activeSessionId}:${rollbackPreview.checkpoint_id}`} checkpoint={rollbackPreview} diffs={state.diffs} error={state.error}
           onClose={() => setDismissedRollback(rollbackPreview)} onConfirm={() => {
             const current = store.getState();
             return current.activeSessionId === state.activeSessionId && current.rollbackPreview === rollbackPreview

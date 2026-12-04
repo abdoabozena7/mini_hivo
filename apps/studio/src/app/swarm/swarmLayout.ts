@@ -78,7 +78,8 @@ export const DEPTH_PALETTE = [
 ];
 
 export function depthColor(depth: number): string {
-  return DEPTH_PALETTE[depth % DEPTH_PALETTE.length];
+  const normalized = Math.max(0, Math.floor(Number.isFinite(depth) ? depth : 0));
+  return DEPTH_PALETTE[normalized % DEPTH_PALETTE.length];
 }
 
 export const GOAL_ALIGNED_COLOR = "#22c55e";
@@ -89,6 +90,17 @@ export const ZOOM_MIN = 0.32;
 export const ZOOM_MAX = 1.7;
 export const RADIAL_MARGIN = 180;
 export const SWARM_GRAPH_CLUSTER_THRESHOLD = 220;
+
+export function dedupeNodes(nodes: AgentRuntimeSwarmNode[]): AgentRuntimeSwarmNode[] {
+  const seen = new Set<string>();
+  const deduped: AgentRuntimeSwarmNode[] = [];
+  for (const node of nodes) {
+    if (seen.has(node.id)) continue;
+    seen.add(node.id);
+    deduped.push(node);
+  }
+  return deduped;
+}
 
 export function emptySwarmLayout(): SwarmLayout {
   return {
@@ -109,16 +121,23 @@ export function prepareSwarmForGraph(
   query: string,
   statusFilter: AgentRuntimeSwarmNodeStatus | "all"
 ): AgentRuntimeSwarmState {
-  const sourceNodes = filterSourceNodes(swarm.nodes, swarm.rootId, query, statusFilter);
+  const deduped = dedupeNodes(swarm.nodes);
+  const sourceNodes = filterSourceNodes(deduped, swarm.rootId, query, statusFilter);
   if (sourceNodes.length <= SWARM_GRAPH_CLUSTER_THRESHOLD) {
-    return query.trim() || statusFilter !== "all" ? { ...swarm, nodes: sourceNodes } : swarm;
+    return query.trim() || statusFilter !== "all" || sourceNodes.length !== swarm.nodes.length
+      ? { ...swarm, nodes: sourceNodes }
+      : swarm;
   }
   const root = sourceNodes.find((node) => node.id === swarm.rootId) ?? sourceNodes[0];
-  if (!root) return swarm;
+  if (!root) return { ...swarm, nodes: sourceNodes };
   const byId = new Map(sourceNodes.map((node) => [node.id, node]));
   const keepIds = new Set<string>([root.id, selectedId]);
+  const visited = new Set<string>();
   let cursor = byId.get(selectedId);
-  while (cursor?.parentId) {
+  while (cursor && !visited.has(cursor.id)) {
+    visited.add(cursor.id);
+    keepIds.add(cursor.id);
+    if (!cursor.parentId) break;
     keepIds.add(cursor.parentId);
     cursor = byId.get(cursor.parentId);
   }
@@ -137,16 +156,17 @@ export function prepareSwarmForGraph(
     items.push(node);
     clusters.set(key, items);
   }
-  const clusterNodes: AgentRuntimeSwarmNode[] = [...clusters.entries()].map(([key, items], index) => {
+  const clusterNodes: AgentRuntimeSwarmNode[] = [...clusters.entries()].map(([key, items]) => {
     const [depth, _status, kind] = key.split(":");
     const sample = items[0]!;
-    const clusterId = `cluster:${swarm.swarmRunId ?? swarm.sessionId}:${index}:${key}`;
+    const clusterId = `cluster:${root.id}:${key}`;
+    const statusLabel = STATUS_LABELS[sample.status] ?? sample.status;
     return {
       id: clusterId,
       parentId: root.id,
       kind: "group",
       nodeKind: `cluster:${kind}`,
-      name: `${items.length} ${STATUS_LABELS[sample.status].toLowerCase()} ${kind?.replaceAll("_", " ") ?? "nodes"}`,
+      name: `${items.length} ${statusLabel.toLowerCase()} ${kind?.replaceAll("_", " ") ?? "nodes"}`,
       role: "Cluster",
       status: sample.status,
       objective: `${items.length} hidden node(s) grouped for graph performance.`,
@@ -180,34 +200,106 @@ export function layoutSwarm(
   swarm: AgentRuntimeSwarmState,
   collapsed: Set<string>,
   query: string,
-  statusFilter: AgentRuntimeSwarmNodeStatus | "all"
+  statusFilter: AgentRuntimeSwarmNodeStatus | "all",
+  options?: { skipFilter?: boolean }
 ): SwarmLayout {
-  const root = swarm.nodes.find((node) => node.id === swarm.rootId) ?? swarm.nodes[0];
+  const dedupedNodes = dedupeNodes(swarm.nodes);
+  const visibleSourceNodes = options?.skipFilter
+    ? dedupedNodes
+    : filterSourceNodes(dedupedNodes, swarm.rootId, query, statusFilter);
+  const root = visibleSourceNodes.find((node) => node.id === swarm.rootId) ?? visibleSourceNodes[0];
   if (!root) return { nodes: [], edges: [], width: 720, height: 520, centerX: 360, centerY: 260, rings: [], outerRadius: 0 };
-  const visibleSourceNodes = filterSourceNodes(swarm.nodes, root.id, query, statusFilter);
   const visibleIds = new Set(visibleSourceNodes.map((node) => node.id));
   const byParent = new Map<string, AgentRuntimeSwarmNode[]>();
+  const parentOf = new Map<string, string>();
+  const byId = new Map<string, AgentRuntimeSwarmNode>();
   for (const node of visibleSourceNodes) {
+    byId.set(node.id, node);
     if (node.id === root.id) continue;
-    const parentId = node.parentId && visibleIds.has(node.parentId) ? node.parentId : root.id;
+    const parentId = node.parentId && node.parentId !== node.id && visibleIds.has(node.parentId)
+      ? node.parentId
+      : root.id;
+    parentOf.set(node.id, parentId);
     const children = byParent.get(parentId) ?? [];
     children.push(node);
     byParent.set(parentId, children);
   }
+
+  // Ensure disconnected cycles are attached cleanly under root.id
+  const reachable = new Set<string>([root.id]);
+  const markReachable = (startId: string) => {
+    const queue = [startId];
+    while (queue.length) {
+      const currentId = queue.shift()!;
+      for (const child of byParent.get(currentId) ?? []) {
+        if (reachable.has(child.id)) continue;
+        reachable.add(child.id);
+        queue.push(child.id);
+      }
+    }
+  };
+  markReachable(root.id);
+
+  const unreachable = visibleSourceNodes.filter((node) => !reachable.has(node.id)).sort(compareSwarmNodes);
+  for (const node of unreachable) {
+    if (reachable.has(node.id)) continue;
+    // Walk parentOf until we land on a node in the cycle so breaking that edge connects the component cleanly
+    const chain = new Set<string>();
+    let entryId = node.id;
+    while (!chain.has(entryId)) {
+      chain.add(entryId);
+      const nextParent = parentOf.get(entryId);
+      if (!nextParent || reachable.has(nextParent)) break;
+      entryId = nextParent;
+    }
+    const entryNode = byId.get(entryId);
+    if (!entryNode) continue;
+    const oldParentId = parentOf.get(entryId);
+    if (oldParentId) {
+      const oldSiblings = byParent.get(oldParentId);
+      if (oldSiblings) {
+        const idx = oldSiblings.findIndex((item) => item.id === entryId);
+        if (idx >= 0) oldSiblings.splice(idx, 1);
+      }
+    }
+    parentOf.set(entryId, root.id);
+    const rootChildren = byParent.get(root.id) ?? [];
+    rootChildren.push(entryNode);
+    byParent.set(root.id, rootChildren);
+    reachable.add(entryId);
+    markReachable(entryId);
+  }
+
   for (const children of byParent.values()) {
     children.sort(compareSwarmNodes);
   }
 
-  const leafCount = (node: AgentRuntimeSwarmNode): number => {
-    const children = byParent.get(node.id) ?? [];
-    if (!children.length || collapsed.has(node.id)) return 1;
-    return children.reduce((sum, child) => sum + leafCount(child), 0);
+  const leafCount = (node: AgentRuntimeSwarmNode, visited = new Set<string>()): number => {
+    if (visited.has(node.id)) return 0;
+    visited.add(node.id);
+    const children = (byParent.get(node.id) ?? []).filter((child) => !visited.has(child.id));
+    let total: number;
+    if (!children.length || collapsed.has(node.id)) {
+      total = 1;
+    } else {
+      total = Math.max(1, children.reduce((sum, child) => sum + leafCount(child, visited), 0));
+    }
+    visited.delete(node.id);
+    return total;
   };
 
-  const maxDepthFor = (node: AgentRuntimeSwarmNode, depth: number): number => {
-    const children = byParent.get(node.id) ?? [];
-    if (!children.length || collapsed.has(node.id)) return depth;
-    return Math.max(depth, ...children.map((child) => maxDepthFor(child, depth + 1)));
+  const maxDepthFor = (node: AgentRuntimeSwarmNode, depth: number, visited = new Set<string>()): number => {
+    if (visited.has(node.id)) return depth;
+    visited.add(node.id);
+    const children = (byParent.get(node.id) ?? []).filter((child) => !visited.has(child.id));
+    let best = depth;
+    if (children.length && !collapsed.has(node.id)) {
+      for (const child of children) {
+        best = Math.max(best, maxDepthFor(child, depth + 1, visited));
+      }
+    }
+    visited.delete(node.id);
+    return best;
   };
 
   const leafTotal = Math.max(leafCount(root), 1);
@@ -221,13 +313,17 @@ export function layoutSwarm(
   const rings = Array.from({ length: maxDepth }, (_, index) => (index + 1) * ringGap);
   const nodes: LayoutNode[] = [];
   const positions = new Map<string, LayoutNode>();
+  const assignVisited = new Set<string>();
   let order = 0;
 
   const assign = (node: AgentRuntimeSwarmNode, depth: number, startAngle: number, endAngle: number) => {
+    if (assignVisited.has(node.id)) return;
+    assignVisited.add(node.id);
     const angle = depth === 0 ? -90 : (startAngle + endAngle) / 2;
     const radius = depth * ringGap;
     const point = polarPoint(centerX, centerY, angle, radius);
     const normalized = normalizeAngle(angle);
+    const children = (byParent.get(node.id) ?? []).filter((child) => !assignVisited.has(child.id));
     const layoutNode: LayoutNode = {
       id: node.id,
       sourceId: node.id,
@@ -238,18 +334,19 @@ export function layoutSwarm(
       radius,
       depth,
       labelSide: depth === 0 ? "center" : normalized > 90 && normalized < 270 ? "left" : "right",
-      hasChildren: (byParent.get(node.id) ?? []).length > 0,
+      hasChildren: children.length > 0,
       collapsed: collapsed.has(node.id),
       order: order++
     };
     nodes.push(layoutNode);
     positions.set(node.id, layoutNode);
-    const children = byParent.get(node.id) ?? [];
     if (!children.length || collapsed.has(node.id)) return;
-    const total = children.reduce((sum, child) => sum + leafCount(child), 0);
+    const childWeights = children.map((child) => leafCount(child, new Set(assignVisited)));
+    const total = childWeights.reduce((sum, weight) => sum + weight, 0);
     let cursor = startAngle;
-    for (const child of children) {
-      const span = (endAngle - startAngle) * (leafCount(child) / Math.max(total, 1));
+    for (let i = 0; i < children.length; i++) {
+      const child = children[i]!;
+      const span = (endAngle - startAngle) * (childWeights[i]! / Math.max(total, 1));
       assign(child, depth + 1, cursor, cursor + span);
       cursor += span;
     }
@@ -262,6 +359,7 @@ export function layoutSwarm(
     if (node.collapsed) continue;
     const children = byParent.get(node.sourceId) ?? [];
     for (const child of children) {
+      if (child.id === node.sourceId) continue;
       const childPosition = positions.get(child.id);
       if (!childPosition) continue;
       edges.push({
@@ -289,11 +387,13 @@ export function filterSourceNodes(
   query: string,
   statusFilter: AgentRuntimeSwarmNodeStatus | "all"
 ) {
+  const deduped = dedupeNodes(nodes);
   const normalized = query.trim().toLowerCase();
-  if (!normalized && statusFilter === "all") return nodes;
-  const byId = new Map(nodes.map((node) => [node.id, node]));
-  const keep = new Set<string>([rootId]);
-  for (const node of nodes) {
+  if (!normalized && statusFilter === "all") return deduped;
+  const byId = new Map(deduped.map((node) => [node.id, node]));
+  const keep = new Set<string>();
+  let matched = false;
+  for (const node of deduped) {
     const statusMatches = statusFilter === "all" || node.status === statusFilter;
     const textMatches = !normalized || [
       node.name,
@@ -307,13 +407,18 @@ export function filterSourceNodes(
       ...node.workItemRefs
     ].join(" ").toLowerCase().includes(normalized);
     if (!statusMatches || !textMatches) continue;
+    matched = true;
+    const visited = new Set<string>();
     let current: AgentRuntimeSwarmNode | undefined = node;
-    while (current) {
+    while (current && !visited.has(current.id)) {
+      visited.add(current.id);
       keep.add(current.id);
       current = current.parentId ? byId.get(current.parentId) : undefined;
     }
   }
-  return nodes.filter((node) => keep.has(node.id));
+  if (!matched) return [];
+  if (byId.has(rootId)) keep.add(rootId);
+  return deduped.filter((node) => keep.has(node.id));
 }
 
 export function computePathIds(layout: SwarmLayout, sourceId: string) {
@@ -327,37 +432,49 @@ export function computePathIds(layout: SwarmLayout, sourceId: string) {
     list.push(edge.toId);
     childMap.set(edge.fromId, list);
   }
+  const ancestorVisited = new Set<string>();
   let current: string | undefined = sourceId;
-  while (current) {
+  while (current && !ancestorVisited.has(current)) {
+    ancestorVisited.add(current);
     path.add(current);
     current = parentMap.get(current);
   }
+  const descendantVisited = new Set<string>();
   const stack = [sourceId];
   while (stack.length) {
     const id = stack.pop();
-    if (!id) continue;
+    if (!id || descendantVisited.has(id)) continue;
+    descendantVisited.add(id);
     path.add(id);
-    stack.push(...(childMap.get(id) ?? []));
+    for (const childId of childMap.get(id) ?? []) {
+      if (!descendantVisited.has(childId)) stack.push(childId);
+    }
   }
   return path;
 }
 
 export function inspectNodeStats(swarm: AgentRuntimeSwarmState, nodeId: string) {
+  const deduped = dedupeNodes(swarm.nodes);
   const childMap = new Map<string, AgentRuntimeSwarmNode[]>();
-  for (const node of swarm.nodes) {
-    if (!node.parentId) continue;
+  for (const node of deduped) {
+    if (!node.parentId || node.parentId === node.id) continue;
     const list = childMap.get(node.parentId) ?? [];
     list.push(node);
     childMap.set(node.parentId, list);
   }
-  const directChildren = childMap.get(nodeId)?.length ?? 0;
+  const directList = childMap.get(nodeId) ?? [];
+  const directChildren = directList.length;
   const descendants: AgentRuntimeSwarmNode[] = [];
-  const stack = [...(childMap.get(nodeId) ?? [])];
+  const visited = new Set<string>([nodeId]);
+  const stack = [...directList];
   while (stack.length) {
     const node = stack.pop();
-    if (!node) continue;
+    if (!node || visited.has(node.id)) continue;
+    visited.add(node.id);
     descendants.push(node);
-    stack.push(...(childMap.get(node.id) ?? []));
+    for (const child of childMap.get(node.id) ?? []) {
+      if (!visited.has(child.id)) stack.push(child);
+    }
   }
   return {
     directChildren,
@@ -449,11 +566,13 @@ export function nextVisibleNodeId(nodes: LayoutNode[], selectedId: string, direc
     .slice()
     .sort((left, right) => left.depth - right.depth || left.angle - right.angle)
     .map((node) => node.sourceId);
+  if (sourceIds.length === 0) return selectedId;
   const index = Math.max(0, sourceIds.indexOf(selectedId));
   return sourceIds[(index + direction + sourceIds.length) % sourceIds.length] ?? selectedId;
 }
 
 export function clampZoom(value: number) {
+  if (!Number.isFinite(value)) return 1;
   return Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, Number(value.toFixed(2))));
 }
 
@@ -473,10 +592,29 @@ export function sampleBezier(x0: number, y0: number, x1: number, y1: number, x2:
   };
 }
 
-export function withAlpha(color: string, alpha: number) {
-  const hex = color.replace("#", "");
-  const r = Number.parseInt(hex.slice(0, 2), 16);
-  const g = Number.parseInt(hex.slice(2, 4), 16);
-  const b = Number.parseInt(hex.slice(4, 6), 16);
-  return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+export function withAlpha(color: string | undefined, alpha: number) {
+  const safeAlpha = Number.isFinite(alpha) ? clamp(alpha, 0, 1) : 1;
+  const trimmed = (color ?? "#8f8f8f").trim() || "#8f8f8f";
+  const rgbMatch = /^rgba?\(\s*(\d+(?:\.\d+)?)\s*[,\s]\s*(\d+(?:\.\d+)?)\s*[,\s]\s*(\d+(?:\.\d+)?)(?:\s*[,/]\s*[\d.]+%?)?\s*\)$/i.exec(trimmed);
+  if (rgbMatch) {
+    const r = clamp(Math.round(Number(rgbMatch[1])), 0, 255);
+    const g = clamp(Math.round(Number(rgbMatch[2])), 0, 255);
+    const b = clamp(Math.round(Number(rgbMatch[3])), 0, 255);
+    return `rgba(${r}, ${g}, ${b}, ${safeAlpha})`;
+  }
+  let hex = trimmed.startsWith("#") ? trimmed.slice(1) : trimmed;
+  if (hex.length === 3) {
+    hex = hex.split("").map((ch) => ch + ch).join("");
+  } else if (hex.length === 4) {
+    hex = hex.slice(0, 3).split("").map((ch) => ch + ch).join("");
+  } else if (hex.length === 8) {
+    hex = hex.slice(0, 6);
+  }
+  if (/^[0-9a-fA-F]{6}$/.test(hex)) {
+    const r = Number.parseInt(hex.slice(0, 2), 16);
+    const g = Number.parseInt(hex.slice(2, 4), 16);
+    const b = Number.parseInt(hex.slice(4, 6), 16);
+    return `rgba(${r}, ${g}, ${b}, ${safeAlpha})`;
+  }
+  return `rgba(143, 143, 143, ${safeAlpha})`;
 }

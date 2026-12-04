@@ -52,7 +52,40 @@ _INSPECT = re.compile(r"^(inspect|read|explain|show|summarize|review|what is in)
 _HELLO = re.compile(r"\bhello[\s,!?-]+world\b", re.I)
 _EXPECTED = re.compile(r"\b(?:display(?:s|ing)?|show(?:s|ing)?|render(?:s|ing)?|print(?:s|ing)?|outputs?|says?)\s+[`\"'“]([^`\"'”\r\n]{1,240})[`\"'”]", re.I)
 _INTERACTIVE = re.compile(r"\b(click|button|counter|form|interactive|animation|onclick|submit|toggle|calculator|timer)\b", re.I)
-_THINK_TAG = re.compile(r"</?think\s*>", re.I)
+_THINK_BLOCK = re.compile(r"<think\b[^>]*>.*?(?:</think\s*>|\Z)", re.I | re.S)
+_THINK_TAG = re.compile(r"<think\b[^>]*>|</think\s*>", re.I)
+# A think tag that has begun but not finished at the end of the received text.
+_THINK_PARTIAL = re.compile(
+    r"<(?:/(?:t(?:h(?:i(?:n(?:k\s*)?)?)?)?)?|t(?:h(?:i(?:n(?:k(?!\w)[^>]*)?)?)?)?)?\Z", re.I,
+)
+
+
+def _prefix_chain(word: str, tail: str = "") -> str:
+    """Match every prefix of ``word``; ``tail`` may follow only the complete word."""
+    pattern = re.escape(word[-1]) + tail
+    for char in reversed(word[:-1]):
+        pattern = f"{re.escape(char)}(?:{pattern})?"
+    return pattern
+
+
+# Credential shapes that protocol.redact_sensitive_text masks, matched while still incomplete at the
+# end of the received text. Each one stays open until a character that cannot extend it arrives;
+# an Authorization header stays open to the end of its line, which the redactor also consumes.
+_OPEN_CREDENTIAL = re.compile(
+    r"(?<!\w)(?:" + "|".join(_prefix_chain(key, "[A-Za-z0-9_-]*") for key in ("sk-", "gsk_", "nvapi-", "AIza"))
+    + r"|(?i:" + _prefix_chain("bearer", r"(?:[ \t]+[A-Za-z0-9._~+/=-]*)?") + "|"
+    + _prefix_chain("authorization", r"(?:[ \t]*(?::[^\r\n]*)?)?") + r"))\Z"
+)
+# A quoted "Authorization" key is redacted through its closing quote, so its line stays open.
+_QUOTED_AUTHORIZATION_KEY = re.compile(r"[\"'](?i:authorization)")
+_QUOTED_AUTHORIZATION_START = re.compile(r"[\"'](?:(?i:" + _prefix_chain("authorization") + r"))?\Z")
+# Complete token credentials, which may enclose the start of a later open one ("sk-abc-bearer ").
+# They are scanned separately because the redactor applies each kind in its own pass.
+_COMPLETE_TOKENS = (
+    re.compile(r"(?<!\w)(?:sk-|gsk_|nvapi-|AIza)[A-Za-z0-9_-]+"),
+    re.compile(r"(?<!\w)(?i:bearer)[ \t]+[A-Za-z0-9._~+/=-]+"),
+)
+_HOLD_LIMIT = 4096
 
 
 def _targets(message: str) -> tuple[str, ...]:
@@ -302,29 +335,89 @@ class _Run:
 
 
 class _VisibleText:
-    """Strip inline think tags even when split across provider chunks."""
+    """Strip inline think tags and mask credentials before text reaches ``emit``.
+
+    Providers cut their stream anywhere, including inside a think tag or a credential. Text that
+    could still turn into one stays buffered until a later chunk (or ``flush``) settles it, and
+    everything before it is emitted immediately.
+    """
 
     def __init__(self, emit: Callable[[str], None]) -> None:
         self.emit = emit
-        self.pending = ""
+        self.pending = ""   # raw text that may end in an unfinished think tag
         self.hidden = False
+        self.window = ""    # visible text that may still grow into a credential
+        self.edge = " "     # stands in for the character before ``window`` in word-boundary tests
+        self.muted = False  # discarding the rest of a line after an oversized credential candidate
 
     def feed(self, text: str, *, final: bool = False) -> None:
         self.pending += text
-        tags = ("<think>", "</think>")
         while match := _THINK_TAG.search(self.pending):
             if not self.hidden:
-                self.emit(self.pending[:match.start()])
+                self._mask(self.pending[:match.start()])
             self.hidden = not match[0].startswith("</")
             self.pending = self.pending[match.end():]
-        keep = 0
-        if not final:
-            tail = self.pending.lower()
-            keep = max((i for tag in tags for i in range(1, len(tag)) if tail.endswith(tag[:i])), default=0)
-        end = len(self.pending) - keep
-        if end and not self.hidden and not (final and self.pending.lower().startswith("<think")):
-            self.emit(self.pending[:end])
-        self.pending = self.pending[end:]
+        held = _THINK_PARTIAL.search(self.pending)
+        split = held.start() if held else len(self.pending)
+        head, tail = self.pending[:split], self.pending[split:]
+        if final:
+            # An unfinished opening tag is reasoning that never closed; any other fragment is literal text.
+            head += "" if tail.lower().startswith("<think") else tail
+            tail = ""
+        self.pending = tail
+        if not self.hidden:
+            self._mask(head)
+        if final:
+            self._release(len(self.window))
+
+    def flush(self) -> None:
+        self.feed("", final=True)
+
+    def _mask(self, text: str) -> None:
+        if self.muted:
+            newline = re.search(r"[\r\n]", text)
+            if newline is None:
+                return
+            self.muted, text = False, text[newline.start():]
+        if not text:
+            return
+        self.window += text
+        settled = self._settled()
+        if len(self.window) - settled > _HOLD_LIMIT:
+            # Never buffer without bound: mask what is held and drop the remainder of this line.
+            settled, self.muted = len(self.window), True
+        self._release(settled)
+
+    def _settled(self) -> int:
+        """Count the leading characters that no later text can turn into part of a credential."""
+        probe = self.edge + self.window
+        line = max(probe.rfind("\n"), probe.rfind("\r")) + 1
+        open_starts = (
+            hit.start() for pattern in (_OPEN_CREDENTIAL, _QUOTED_AUTHORIZATION_KEY, _QUOTED_AUTHORIZATION_START)
+            if (hit := pattern.search(probe, line)) is not None
+        )
+        start = min(open_starts, default=len(probe))
+        enclosing = start < len(probe)
+        while enclosing:
+            enclosing = False
+            for pattern in _COMPLETE_TOKENS:
+                for hit in pattern.finditer(probe, line):
+                    if hit.start() < start < hit.end():
+                        start, enclosing = hit.start(), True
+                        break
+                if enclosing:
+                    break
+        return start - 1
+
+    def _release(self, count: int) -> None:
+        if count <= 0:
+            return
+        settled, self.window = self.window[:count], self.window[count:]
+        masked = redact_sensitive_text(self.edge + settled)
+        masked = masked[1:] if masked[:1] == self.edge else redact_sensitive_text(settled)
+        self.edge = "_" if re.match(r"\w", settled[-1]) else " "
+        if masked:
+            self.emit(masked)
 
 
 def _invoke(method: Callable, first: Any, kwargs: dict[str, Any], *, zero_arg: bool = False) -> Any:
@@ -430,8 +523,8 @@ class _StreamingClient:
             response = ModelResponse(content="".join(chunks), finish_reason="stop")
         if not chunks:
             visible.feed(response.content)
-        visible.feed("", final=True)
-        return replace(response, content=re.sub(r"<think\s*>.*?(?:</think\s*>|\Z)", "", response.content, flags=re.I | re.S))
+        visible.flush()
+        return replace(response, content=_THINK_BLOCK.sub("", response.content))
 
 class _LocalLease:
     def __init__(self, base: Path, key: str) -> None:
@@ -892,7 +985,7 @@ class MiniHivoDesktopService:
             return self._memory_rows(wid, self._root(wid))
 
     def _safe(self, text: str, extra: str | None = None) -> str:
-        text = re.sub(r"<think\b[^>]*>.*?(?:</think\s*>|\Z)", "", text, flags=re.I | re.S)
+        text = _THINK_BLOCK.sub("", text)
         with self._changed:
             for key in (*self._keys.values(), extra):
                 if key:
@@ -2161,9 +2254,14 @@ class MiniHivoDesktopService:
         planned = run.intake.plan.tasks if run.intake and run.intake.plan else ()
         paths = tuple(dict.fromkeys(p for task in planned for p in task.target_files)) or _targets(run.request.message)
         run.targets = self._clean_paths(run.root, paths)
-        run.delete_only = bool(_DELETE_REQUEST.search(run.request.message) and run.targets and all(
-            re.search(r"(?<![\w/])" + re.escape(path) + r"(?![\w/])", run.request.message, re.I) for path in run.targets
-        ) and not re.search(r"\b(?:from|in|inside|within)\b", run.request.message, re.I))
+        intake_deletes = bool(
+            planned and all(task.title.startswith("Delete ") for task in planned)
+        )
+        run.delete_only = bool(intake_deletes or (
+            _DELETE_REQUEST.search(run.request.message) and run.targets and all(
+                re.search(r"(?<![\w/])" + re.escape(path) + r"(?![\w/])", run.request.message, re.I) for path in run.targets
+            ) and not re.search(r"\b(?:from|in|inside|within)\b", run.request.message, re.I)
+        ))
         if route == "swarm" and run.delete_only:
             raise ServiceError(400, "Swarm mode generates files; it cannot delete existing files.")
         if route != "swarm" and not run.targets and (local_only or route == "single_file"):

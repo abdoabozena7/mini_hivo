@@ -43,7 +43,7 @@ export type SwarmDockProps = {
   onSessionUpdate: (session: AgentRuntimeSession) => void;
   onSelectAgent?: (agentId: string) => void;
   onStartNewSession?: () => void;
-  onControlRun?: (action: "pause" | "resume" | "cancel") => Promise<void> | void;
+  onControlRun?: (action: "pause" | "resume" | "cancel") => Promise<boolean | void> | boolean | void;
 };
 
 export function SwarmDock({ session, sessionToken, onSessionUpdate, onSelectAgent, onStartNewSession, onControlRun }: SwarmDockProps) {
@@ -52,6 +52,10 @@ export function SwarmDock({ session, sessionToken, onSessionUpdate, onSelectAgen
   const totalAgents = Math.max(0, swarm?.effectiveTotalLogicalAgents ?? 0);
   const running = swarm?.activeAgentCount ?? 0;
   const blocked = (swarm?.statusCounts.blocked ?? 0) + (swarm?.statusCounts.failed ?? 0);
+
+  useEffect(() => {
+    if (!swarm && open) setOpen(false);
+  }, [open, swarm]);
 
   return (
     <>
@@ -107,7 +111,7 @@ function SwarmDockModal({
   onSessionUpdate: (session: AgentRuntimeSession) => void;
   onSelectAgent?: (agentId: string) => void;
   onStartNewSession?: () => void;
-  onControlRun?: (action: "pause" | "resume" | "cancel") => Promise<void> | void;
+  onControlRun?: (action: "pause" | "resume" | "cancel") => Promise<boolean | void> | boolean | void;
 }) {
   const [view, setView] = useState<"overview" | "map">("overview");
   const [selectedId, setSelectedId] = useState(swarm.rootId);
@@ -122,6 +126,13 @@ function SwarmDockModal({
   const [controlError, setControlError] = useState("");
   const scrollerRef = useRef<HTMLDivElement | null>(null);
   const initialFitRef = useRef(false);
+  const fitTimeoutRef = useRef<number | null>(null);
+  const controlInFlightRef = useRef(false);
+  const activeSessionIdRef = useRef(session.id);
+  activeSessionIdRef.current = session.id;
+  const rootIdRef = useRef(swarm.rootId);
+  rootIdRef.current = swarm.rootId;
+
   const graphSwarm = useMemo(
     () => view === "map" ? prepareSwarmForGraph(swarm, selectedId, query, statusFilter) : swarm,
     [query, selectedId, statusFilter, swarm, view]
@@ -132,7 +143,7 @@ function SwarmDockModal({
   );
 
   const layout = useMemo(
-    () => view === "map" ? layoutSwarm(graphSwarm, collapsed, query, statusFilter) : emptySwarmLayout(),
+    () => view === "map" ? layoutSwarm(graphSwarm, collapsed, query, statusFilter, { skipFilter: true }) : emptySwarmLayout(),
     [graphSwarm, collapsed, query, statusFilter, view]
   );
   const selected = layout.nodes.find((node) => node.sourceId === selectedId)?.node
@@ -178,12 +189,15 @@ function SwarmDockModal({
 
   useEffect(() => {
     const handler = (event: KeyboardEvent) => {
-      const tag = (event.target as HTMLElement | null)?.tagName;
-      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
       if (event.key === "Escape") {
         event.preventDefault();
         onClose();
-      } else if (event.key === "+" || event.key === "=") {
+        return;
+      }
+      if (view !== "map") return;
+      const tag = (event.target as HTMLElement | null)?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      if (event.key === "+" || event.key === "=") {
         event.preventDefault();
         setZoom((current) => clampZoom(current + 0.12));
       } else if (event.key === "-" || event.key === "_") {
@@ -191,36 +205,56 @@ function SwarmDockModal({
         setZoom((current) => clampZoom(current - 0.12));
       } else if (event.key === "ArrowRight" || event.key === "ArrowDown") {
         event.preventDefault();
-        setSelectedId(nextVisibleNodeId(layout.nodes, selectedId, 1));
+        setSelectedId((current) => nextVisibleNodeId(layout.nodes, current, 1));
       } else if (event.key === "ArrowLeft" || event.key === "ArrowUp") {
         event.preventDefault();
-        setSelectedId(nextVisibleNodeId(layout.nodes, selectedId, -1));
+        setSelectedId((current) => nextVisibleNodeId(layout.nodes, current, -1));
       }
     };
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
-  }, [layout.nodes, onClose, selectedId]);
+  }, [layout.nodes, onClose, view]);
 
   const fitToScreen = useCallback(() => {
     const element = scrollerRef.current;
     if (!element) return;
     const nextZoom = clampZoom(Math.min(element.clientWidth / Math.max(layout.width + 32, 1), element.clientHeight / Math.max(layout.height + 32, 1)));
     setZoom(nextZoom);
-    window.setTimeout(() => {
-      element.scrollLeft = Math.max(0, layout.centerX * nextZoom - element.clientWidth / 2);
-      element.scrollTop = Math.max(0, layout.centerY * nextZoom - element.clientHeight / 2);
+    if (fitTimeoutRef.current !== null) {
+      window.clearTimeout(fitTimeoutRef.current);
+    }
+    fitTimeoutRef.current = window.setTimeout(() => {
+      fitTimeoutRef.current = null;
+      const currentElement = scrollerRef.current;
+      if (!currentElement) return;
+      currentElement.scrollLeft = Math.max(0, layout.centerX * nextZoom - currentElement.clientWidth / 2);
+      currentElement.scrollTop = Math.max(0, layout.centerY * nextZoom - currentElement.clientHeight / 2);
       updateViewport();
     }, 0);
   }, [layout.centerX, layout.centerY, layout.height, layout.width, updateViewport]);
 
   useEffect(() => {
+    return () => {
+      if (fitTimeoutRef.current !== null) {
+        window.clearTimeout(fitTimeoutRef.current);
+        fitTimeoutRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
     if (view !== "map" || initialFitRef.current || !layout.nodes.length) return;
     initialFitRef.current = true;
-    window.setTimeout(fitToScreen, 0);
+    const timerId = window.setTimeout(fitToScreen, 0);
+    return () => window.clearTimeout(timerId);
   }, [fitToScreen, layout.nodes.length, view]);
 
   useEffect(() => {
+    setSelectedId(rootIdRef.current);
+    setHoverId(null);
+    setCollapsed(new Set());
     setControlError("");
+    initialFitRef.current = false;
   }, [session.id]);
 
   const toggleCollapse = useCallback((nodeId: string) => {
@@ -234,11 +268,11 @@ function SwarmDockModal({
 
   const runtimeStatus = session.recursiveSwarmRunState?.runtimeStatus;
   const isPaused = runtimeStatus === "paused" || session.status === "paused";
-  const canPause = !isPaused && (
+  const isPausing = runtimeStatus === "pausing" || session.status === "pausing";
+  const canPause = !isPaused && !isPausing && (
     runtimeStatus === "running"
     || runtimeStatus === "resuming"
     || session.status === "running"
-    || session.status === "pausing"
   );
   const canResume = isPaused;
   const displayRuntimeStatus = runtimeStatus ?? (
@@ -247,27 +281,48 @@ function SwarmDockModal({
       : undefined
   );
   const handleRunControl = useCallback(async (action: "pause" | "resume") => {
+    if (controlInFlightRef.current) return;
+    const targetSessionId = session.id;
+    controlInFlightRef.current = true;
     setControlBusy(true);
     setControlError("");
     try {
       if (onControlRun) {
-        await onControlRun(action);
+        const ok = await onControlRun(action);
+        if (activeSessionIdRef.current !== targetSessionId) return;
+        if (ok === false) {
+          setControlError("Control request could not be applied.");
+        }
       } else if (action === "pause") {
-        onSessionUpdate(await pauseRuntimeSession(session.id, sessionToken || undefined));
+        const updated = await pauseRuntimeSession(targetSessionId, sessionToken || undefined);
+        if (activeSessionIdRef.current === targetSessionId) {
+          onSessionUpdate(updated);
+        }
       } else {
-        await resumeRuntimeSession(session.id, "continue", sessionToken || undefined);
-        onSessionUpdate(await getRuntimeSession(session.id, sessionToken || undefined));
+        await resumeRuntimeSession(targetSessionId, "continue", sessionToken || undefined);
+        const updated = await getRuntimeSession(targetSessionId, sessionToken || undefined);
+        if (activeSessionIdRef.current === targetSessionId) {
+          onSessionUpdate(updated);
+        }
       }
     } catch (controlErr) {
-      setControlError(controlErr instanceof Error ? controlErr.message : String(controlErr));
+      if (activeSessionIdRef.current === targetSessionId) {
+        setControlError(controlErr instanceof Error ? controlErr.message : String(controlErr));
+      }
     } finally {
+      controlInFlightRef.current = false;
       setControlBusy(false);
     }
   }, [onControlRun, onSessionUpdate, session.id, sessionToken]);
 
   return (
-    <div className="swarm-modal-backdrop">
-      <section className="swarm-modal" aria-label="Swarm dock">
+    <div
+      className="swarm-modal-backdrop"
+      onClick={(event) => {
+        if (event.target === event.currentTarget) onClose();
+      }}
+    >
+      <section className="swarm-modal" role="dialog" aria-modal="true" aria-label="Swarm dock">
         <header className="swarm-modal-header">
           <div>
             <strong>Run overview</strong>
@@ -282,12 +337,12 @@ function SwarmDockModal({
               <span className={`swarm-runtime-status ${displayRuntimeStatus}`} aria-live="polite">{displayRuntimeStatus}</span>
             ) : null}
             {canPause ? (
-              <button className="frame-icon-button" disabled={controlBusy} onClick={() => void handleRunControl(isPaused ? "resume" : "pause")} title="Pause run" type="button">
+              <button className="frame-icon-button" disabled={controlBusy} onClick={() => void handleRunControl("pause")} title="Pause run" type="button">
                 <Pause size={15} />
               </button>
             ) : null}
             {canResume ? (
-              <button className="frame-icon-button" disabled={controlBusy} onClick={() => void handleRunControl(isPaused ? "resume" : "pause")} title="Resume run" type="button">
+              <button className="frame-icon-button" disabled={controlBusy} onClick={() => void handleRunControl("resume")} title="Resume run" type="button">
                 <Play size={15} />
               </button>
             ) : null}

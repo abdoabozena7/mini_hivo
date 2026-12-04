@@ -279,7 +279,9 @@ class PlanApprovalAuthority:
                 return False
 
 
-_ARABIC = str.maketrans({"أ": "ا", "إ": "ا", "آ": "ا", "ٱ": "ا", "ى": "ي", "ـ": None})
+# Teh marbuta is folded into heh because it is routinely typed either way. Every pattern below
+# matches this normalized text, so spell such words with the heh form.
+_ARABIC = str.maketrans({"أ": "ا", "إ": "ا", "آ": "ا", "ٱ": "ا", "ى": "ي", "ة": "ه", "ـ": None})
 
 
 def _language(text: str) -> str:
@@ -287,40 +289,61 @@ def _language(text: str) -> str:
                    if not unicodedata.combining(char)).translate(_ARABIC).casefold()
 
 
-_PREFIX = re.compile(
-    r"^(?:please|kindly|(?:can|could|would|will) you|i (?:want|need) you to|i['’]d like you to|"
-    r"من فضلك|لو سمحت|هل (?:يمكنك|ممكن)|ممكن|عايزك|عاوزك|عايز|عاوز|ابغاك|بدي|اريد(?: منك)? ان|اريد)\b[\s,،:]*"
+_POLITE = (
+    r"please|kindly|(?:can|could|would|will) you|i (?:want|need) you to|i['’]d like you to|"
+    r"من فضلك|لو سمحت|هل (?:يمكنك|ممكن)|ممكن|عايزك|عاوزك|عايز|عاوز|ابغاك|بدي|اريد(?: منك)? ان|اريد"
 )
-_CREATE = re.compile(
-    r"^(?:create|write|generate|make|build|scaffold|implement|design|save|"
+_CREATE_VERBS = (
+    r"create|write|generate|make|build|scaffold|implement|design|save|"
     r"اعمل(?:ي|لنا)?|تعمل(?:ي)?|عمل|انش(?:اء|ي|ئ|ا)|تنشئ|اكتب(?:ي)?|تكتب(?:ي)?|"
-    r"سوي|جهز|ابن(?:ي)?|اصنع|صمم|نفذ)\b"
+    r"سوي|جهز|ابن(?:ي)?|اصنع|صمم|نفذ"
 )
-_UPDATE = re.compile(
-    r"^(?:add|update|edit|modify|fix|change|refactor|improve|replace|extend|"
-    r"اضف|اضافة|ضيف|تضيف|زود|عدل|تعدل|حدث|تحدث|اصلح|تصلح|غير|تغير|حسن|استبدل)\b"
+_UPDATE_VERBS = (
+    r"add|update|edit|modify|fix|change|refactor|improve|replace|extend|"
+    r"اضف|اضافه|ضيف|تضيف|زود|عدل|تعدل|حدث|تحدث|اصلح|تصلح|غير|تغير|حسن|استبدل"
+)
+_DELETE_VERBS = r"delete|remove|احذف|تحذف|امسح|شيل|تشيل"
+_PREFIX = re.compile(rf"^(?:{_POLITE})\b[\s,،:]*")
+_CREATE = re.compile(rf"^(?:{_CREATE_VERBS})\b")
+_UPDATE = re.compile(rf"^(?:{_UPDATE_VERBS})\b")
+# "make an edit" must be tested before the generic make/create verbs claim it.
+_EDIT_COMPOUND = re.compile(
+    r"^(?:اعمل(?:ي|لنا)?|تعمل(?:ي)?|عمل|نفذ)\s+(?:تعديل|تحديث|تغيير|تحسين|اصلاح)(?:ات)?\b"
 )
 _ADD_FILE = re.compile(
     r"^(?:add (?:(?!(?:to|in|into|inside|within)\b)[\w-]+ ){0,7}(?:file|page)|"
-    r"(?:اضف|اضافة|ضيف|تضيف) (?:ملف(?:ا)?|صفحة))\b"
+    r"(?:اضف|اضافه|ضيف|تضيف) (?:ملف(?:ا)?|صفحه))\b"
 )
-_DELETE = re.compile(r"^(?:delete|remove|احذف|تحذف|امسح|شيل|تشيل)\b")
+_DELETE = re.compile(rf"^(?:{_DELETE_VERBS})\b")
+# A scoping clause such as "In app.py," or "في app.js" may precede the action verb. It is
+# removed only when an action verb follows, so descriptive or interrogative text is left alone.
+_FILE_REFERENCE = r"[`\"'“«]?[\w.@~+$/\\-]*\.[^\W\d_][\w-]{0,15}[`\"'”»]?"
+_CLAUSE_START = r"^(?:in|inside|within|on|at|for|في|داخل|علي)\s+"
+_ACTION_AHEAD = rf"(?=(?:(?:{_POLITE})\b[\s,،:]*)*(?:{_CREATE_VERBS}|{_UPDATE_VERBS}|{_DELETE_VERBS})\b)"
+_CONTEXT_CLAUSE = re.compile(
+    rf"{_CLAUSE_START}(?:(?:the|this|file|folder|directory|ملف|الملف|المجلد)\s+)*{_FILE_REFERENCE}"
+    rf"(?:\s+(?:file|ملف))?[\s,،:;]*{_ACTION_AHEAD}"
+    rf"|{_CLAUSE_START}[^,،:;\r\n]{{1,60}}[,،:;]\s*{_ACTION_AHEAD}"
+)
 _INSPECT = re.compile(r"\b(?:files|directory|folder|repository|repo|project|workspace|code|codebase|"
                       r"ملفات|مجلد|مشروع|المشروع|الكود|كود|هيكل|المستودع)\b")
-_HTML = re.compile(r"\b(?:html5?|web\s*page|web\s*site|landing page|صفحة|صفحه|موقع)\b")
+_HTML = re.compile(r"\b(?:html5?|web\s*page|web\s*site|landing page|صفحه|موقع)\b")
 _HELLO_WORLD = re.compile(r"\b(?:hello[\s,–-]+world|(?:اهلا|مرحبا|هلا|سلام)\s+(?:ب?العالم))\b")
-_TODO = re.compile(r"\b(?:todo|to-do|task list|(?:ل|ال)?قائم[ةه] (?:ال)?مهام|تودو(?:ويب)?)\b")
+_TODO = re.compile(r"\b(?:todo|to-do|task list|(?:ل|ال)?قائمه (?:ال)?مهام|تودو(?:ويب)?)\b")
 _WEB_APP = re.compile(r"\b(?:web\s+(?:app|application|project)|تطبيق\s+(?:ويب|الويب)|تطبيق\s+تودو)\b")
 _ONE_FILE = re.compile(r"\b(?:(?:one|single)[ -](?:html )?file|self-contained|ملف(?:ا)?(?: html)? واحد)\b")
 _PYTHON = re.compile(r"\b(?:python|بايثون|بيثون)\b")
-_PACKAGE = re.compile(r"\b(?:package|حزمة|حزمه)\b")
-_CLI = re.compile(r"\b(?:cli|command[- ]line|سطر الاوامر|واجهة اوامر)\b")
-_FILTER = re.compile(r"\b(?:filter(?:ing)?|فلتر(?:ة)?|تصفية|تصفى|ترشيح)\b")
-_RELOAD = re.compile(r"\b(?:reload(?:ing)?|refresh(?:ing)?|localstorage|اعادة (?:تحميل|التحميل)|"
-                     r"تحديث الصفحة|تحديث الصفحه|رفرش|ريلود)\b")
+_PACKAGE = re.compile(r"\b(?:package|حزمه)\b")
+_CLI = re.compile(r"\b(?:cli|command[- ]line|سطر الاوامر|واجهه اوامر)\b")
+_FILTER = re.compile(r"\b(?:filter(?:ing)?|فلتر(?:ه)?|تصفيه|تصفى|ترشيح)\b")
+_RELOAD = re.compile(r"\b(?:reload(?:ing)?|refresh(?:ing)?|localstorage|اعاده (?:تحميل|التحميل)|"
+                     r"تحديث الصفحه|رفرش|ريلود)\b")
 _TOKEN = re.compile(r'''`([^`\r\n]+)`|"([^"\r\n]+)"|“([^”\r\n]+)”|«([^»\r\n]+)»|'''
                     r'''(?<!\w)'([^'\r\n]+)'(?!\w)|([^\s`"'(),;!?<>{}\[\]=،؛؟“”«»]+)''')
 _FILE_NAME = re.compile(r"[\w.@~+$-][\w.@~+$ -]*\.[^\W\d_][\w-]{0,15}", re.UNICODE)
+_DRIVE_ONLY = re.compile(r"[A-Za-z]:")
+# An Arabic conjunction or preposition (و، ف، ب) is written attached to the following word.
+_ATTACHED_ASCII_FILE = re.compile(r"[وفب]([A-Za-z0-9_][A-Za-z0-9_./\\@~+$-]*\.[A-Za-z][A-Za-z0-9_-]{0,15})")
 _SPECIAL_NAMES = frozenset({".env", ".gitignore", ".editorconfig", "dockerfile", "makefile", "readme", "license"})
 _TECH_NAMES = frozenset({"node.js", "next.js", "vue.js", "nuxt.js", "react.js"})
 _REFERENCE = re.compile(
@@ -334,21 +357,36 @@ _CONTENT = re.compile(r"\b(?:containing|contains|saying|says|with (?:the )?text|
 _EXPLANATION = re.compile(
     r"^(?:write|create|generate) (?:me )?(?:(?:an?|the) )?"
     r"(?:explanation|summary|walkthrough|answer|(?:\w+ ){0,2}snippet)\b"
-    r"|^(?:اكتب|اعمل) (?:شرح(?:ا)?|ملخص(?:ا)?|اجابة)\b"
+    r"|^(?:اكتب|اعمل) (?:شرح(?:ا)?|ملخص(?:ا)?|اجابه)\b"
 )
 
 
 def _looks_absolute_or_up(path: str) -> bool:
     text = path.replace("\\", "/")
     return (len(text) > 1 and text.startswith(("/", "~/")) or ".." in text.split("/")
-            or bool(re.match(r"^[A-Za-z]:|^file:", text, re.I)))
+            or bool(re.match(r"^[A-Za-z]:\S|^file:", text, re.I)))
+
+
+def _bare_token(token: str, root: Path | None = None) -> str:
+    """Drop sentence punctuation and an attached Arabic conjunction before an ASCII filename."""
+    token = token.rstrip(".:")
+    attached = _ATTACHED_ASCII_FILE.fullmatch(token)
+    if attached:
+        if root is not None:
+            try:
+                if (root / _relative_path(root, token)).exists():
+                    return token
+            except _Blocked:
+                pass
+        return attached[1]
+    return token
 
 
 def _prompt_files(prompt: str, root: Path) -> tuple[str, ...]:
     targets: list[str] = []
     for match in _TOKEN.finditer(prompt):
         bare = match[6]
-        token = bare.rstrip(".") if bare and bare != ".." else next(part for part in match.groups() if part)
+        token = _bare_token(bare, root) if bare and bare != ".." else next(part for part in match.groups() if part)
         prefix = _language(prompt[max(0, match.start() - 70):match.start()])
         closing_tag = bare and prefix.endswith("<") and token.startswith("/") and prompt[match.end():match.end() + 1] == ">"
         if _CONTENT.search(prefix) or closing_tag or re.match(r"^(?!file:)[a-z][a-z0-9+.-]+://", token, re.I):
@@ -502,6 +540,20 @@ def _validate_install(root: Path, command: str) -> None:
         raise _Blocked("UNSCOPED_COMMAND")
 
 
+def _strip_polite(text: str) -> str:
+    command = _PREFIX.sub("", text)
+    while command != (unprefixed := _PREFIX.sub("", command)):
+        command = unprefixed
+    return command
+
+
+def _action_command(text: str) -> str:
+    """Return the request without polite openers or a scoping clause ahead of its action verb."""
+    command = _strip_polite(text)
+    clause = _CONTEXT_CLAUSE.match(command)
+    return _strip_polite(command[clause.end():]) if clause else command
+
+
 class IntakeRouter:
     """Desktop turn intake and a read-only preflight for scoped worker actions.
 
@@ -530,11 +582,10 @@ class IntakeRouter:
             raise ValueError("Unsupported desktop routing mode or approval policy")
         prompt = prompt.strip()
         text = _language(prompt)
-        command = _PREFIX.sub("", text)
-        while command != (unprefixed := _PREFIX.sub("", command)):
-            command = unprefixed
-        create = bool(_CREATE.match(command) or _ADD_FILE.match(command))
-        update = not create and bool(_UPDATE.match(command))
+        command = _action_command(text)
+        edit = bool(_EDIT_COMPOUND.match(command))
+        create = not edit and bool(_CREATE.match(command) or _ADD_FILE.match(command))
+        update = edit or (not create and bool(_UPDATE.match(command)))
         delete = bool(_DELETE.match(command))
         read_mode: RoutingMode = "inspect" if _INSPECT.search(text) else "chat"
         effective = requested_mode if requested_mode != "auto" else (
@@ -565,7 +616,7 @@ class IntakeRouter:
             if create and existing:
                 approvals.append(self._request(root, "overwrite", existing, "Creation would replace existing files.",
                                                plan, plan.workspace_state_hash))
-            if delete and approval_policy != "autopilot":
+            if delete:  # an explicit deletion request is never waived, whatever the approval policy
                 approvals.append(self._request(root, "delete", state.files, "Confirm deletion of the requested files.",
                                                plan, plan.workspace_state_hash))
             if approval_policy == "plan_approval":
@@ -662,6 +713,9 @@ class IntakeRouter:
                     extra = tuple(name for name in files if _path_key(name) not in scope)
                     if extra:
                         risks.append(("scope_expansion", extra, "The action needs files outside the current plan."))
+                elif deleting and intake is not None and intake.operation == "Delete":
+                    # Autopilot delegates other work, but an explicit deletion request keeps its confirmation.
+                    risks.append(("delete", files, "Confirm file deletion."))
                 if risks:
                     scoped_state = dict(actual)
                     for name in state.files if state else ():

@@ -29,7 +29,7 @@ const MAX_TARGET_LEN: usize = 2048;
 const BLOCKED_EXTENSIONS: &[&str] = &[
     "appref-ms", "application", "bat", "chm", "cmd", "com", "cpl", "dll", "gadget", "hta", "inf", "jar", "js", "jse",
     "lnk", "msc", "msi", "msp", "pif", "ps1", "ps1xml", "psm1", "reg", "scf", "scr", "sys", "url", "vbe", "vbs",
-    "ws", "wsc", "wsf", "wsh", "exe",
+    "ws", "wsc", "wsf", "wsh", "exe", "py", "pyw", "sh",
 ];
 
 // ------------------------------------------------------------------ runtime slot
@@ -167,18 +167,36 @@ pub fn classify_target(target: &str, approved_roots: &[PathBuf]) -> Result<OpenT
     if !path.is_absolute() {
         return Err("path must be absolute".into());
     }
+    if cfg!(windows) && has_stream_separator(target) {
+        return Err("alternate data stream paths cannot be opened".into());
+    }
     let canonical = path.canonicalize().map_err(|_| "path does not exist".to_owned())?;
     if !is_within(&canonical, approved_roots) {
         return Err("path is outside the approved workspace folders".into());
     }
+    let ext = canonical.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
+    if ext.as_deref() == Some("app") {
+        return Err("application bundles cannot be opened".into());
+    }
     if canonical.is_file() {
-        let ext = canonical.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
         match ext {
             Some(ext) if !BLOCKED_EXTENSIONS.contains(&ext.as_str()) => {}
             _ => return Err("executable or extensionless files cannot be opened".into()),
         }
+    } else if !canonical.is_dir() {
+        return Err("only files and folders can be opened".into());
     }
     Ok(OpenTarget::Path(canonical))
+}
+
+/// A colon anywhere after the drive prefix names an NTFS alternate data stream.
+fn has_stream_separator(target: &str) -> bool {
+    let rest = target.strip_prefix(r"\\?\").unwrap_or(target);
+    let rest = match rest.as_bytes() {
+        [drive, b':', ..] if drive.is_ascii_alphabetic() => &rest[2..],
+        _ => rest,
+    };
+    rest.contains(':')
 }
 
 fn display_path(path: &Path) -> String {
@@ -314,13 +332,13 @@ fn start_service(app: &tauri::App) -> Result<AppState, Box<dyn std::error::Error
     let (thread_runtime, thread_vault) = (runtime.clone(), vault.clone());
     thread::Builder::new().name("service-startup".into()).spawn(move || {
         let result = Supervisor::start(&config, STARTUP_TIMEOUT);
-        let connection = result.as_ref().ok().map(|s| s.connection().clone());
-        thread_runtime.finish(result);
-        if let Some(conn) = connection {
-            if let Err(err) = vault::push_all(&thread_vault, &conn) {
+        // Sync stored keys before publishing, so a caller that sees the connection also sees its secrets.
+        if let Ok(supervisor) = &result {
+            if let Err(err) = vault::push_all(&thread_vault, supervisor.connection()) {
                 eprintln!("could not provision provider keys to the service: {err}");
             }
         }
+        thread_runtime.finish(result);
     })?;
     Ok(AppState { runtime, vault, workspaces: Mutex::new(Vec::new()) })
 }
@@ -400,6 +418,9 @@ mod tests {
         fs::write(root.join("run.exe"), "MZ").unwrap();
         fs::write(root.join("script.PS1"), "x").unwrap();
         fs::write(root.join("noext"), "x").unwrap();
+        fs::write(root.join("tool.py"), "x").unwrap();
+        fs::write(root.join("setup.sh"), "x").unwrap();
+        fs::create_dir_all(root.join("Mini.app")).unwrap();
         fs::write(sibling.join("secret.txt"), "x").unwrap();
         let roots = vec![root.clone()];
 
@@ -415,8 +436,15 @@ mod tests {
             (root.join("run.exe"), "executable"),
             (root.join("script.PS1"), "script"),
             (root.join("noext"), "extensionless"),
+            (root.join("tool.py"), "python script"),
+            (root.join("setup.sh"), "shell script"),
+            (root.join("Mini.app"), "application bundle"),
         ] {
             assert!(classify_target(bad.to_str().unwrap(), &roots).is_err(), "{why}");
+        }
+        if cfg!(windows) {
+            let stream = format!("{}:evil.exe", file.to_str().unwrap());
+            assert!(classify_target(&stream, &roots).is_err(), "alternate data stream");
         }
         assert!(classify_target(file.to_str().unwrap(), &[]).is_err(), "no approved roots");
         assert!(classify_target("notes.txt", &roots).is_err(), "relative path");

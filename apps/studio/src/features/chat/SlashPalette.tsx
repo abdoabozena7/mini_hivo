@@ -17,18 +17,19 @@ export function slashItemName(spec: Pick<SlashCommandSpec, "command">): string {
   return spec.command.replace(/^\//, "");
 }
 
+function normalizeSearchText(text: string): string {
+  return text.toLowerCase().replace(/\u0629/g, "\u0647").replace(/[\u0623\u0625\u0622]/g, "\u0627");
+}
+
 export function filterSlashCommands(
   query: string,
   commands: readonly SlashCommandSpec[] = SLASH_COMMANDS,
 ): SlashCommandSpec[] {
-  const term = query.trim().replace(/^\//, "").toLowerCase();
+  const term = normalizeSearchText(query.trim().replace(/^\//, ""));
   if (!term) return [...commands];
   const matches = commands.filter(
     (spec) =>
-      spec.command.toLowerCase().includes(term) ||
-      spec.label_en.toLowerCase().includes(term) ||
-      spec.label_ar.includes(term) ||
-      spec.description.toLowerCase().includes(term),
+      [spec.command, spec.label_en, spec.label_ar, spec.description].some((value) => normalizeSearchText(value).includes(term)),
   );
   // Command-name prefix matches first; otherwise keep the protocol order.
   const rank = (spec: SlashCommandSpec) => (slashItemName(spec).toLowerCase().startsWith(term) ? 0 : 1);

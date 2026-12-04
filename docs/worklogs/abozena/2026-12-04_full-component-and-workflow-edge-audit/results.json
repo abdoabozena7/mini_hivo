@@ -1,0 +1,850 @@
+{
+  "meta": {
+    "type": "live-model end-to-end (TUI runner, 2-turn chat check, Desktop API runner, real Chromium GUI x6), sanitized derivative of the retained raw runs",
+    "date": "2026-12-04",
+    "author": "abozena",
+    "branch": "test/full-component-and-edgecase-audit",
+    "tested_revision": "7f4e3057fb56cd20d44be5688496b5e85eebe1c8+uncommitted-working-tree",
+    "sanitization": "Raw results, screenshots, SQLite state, JSONL traces and generated workspaces stay in gitignored output/. Host paths, PIDs, session/run/workspace IDs and server-side timestamps were dropped; generated files are identified by SHA-256 of their bytes. Arabic prompts are identified by language only.",
+    "worker_model": "qwen2.5-coder:3b",
+    "cloud_provider": null,
+    "ollama_base_url": "http://127.0.0.1:11434",
+    "latency_definitions": {
+      "desktop_first_token_latency_ms": "From turn submission to the first observed nonempty desktop SSE message.delta.",
+      "gui_first_stream_visible_ms": "Browser clock from the Enter keydown submitting the prompt to the first nonempty streaming assistant bubble in the Studio conversation.",
+      "gui_verified_complete_ms": "Browser clock from the same submission to the toolbar run status becoming 'verified'."
+    },
+    "host_telemetry": "GPU residency was not sampled during these runs; latencies are not a product KPI.",
+    "runs": {
+      "tui_edgecase_audit": {
+        "output_dir": "output/tui-live-edgecase-audit",
+        "started_at": "2026-12-04T12:17:27.126620+00:00",
+        "finished_at": "2026-12-04T12:18:35.606761+00:00",
+        "git_head": "7f4e3057fb56cd20d44be5688496b5e85eebe1c8",
+        "runner_sha256": "19895964f85a00ed87c570f7c6a810fd1162c1212dd74d6d974c451237b93f26",
+        "summary": {
+          "total": 4,
+          "verified": 4,
+          "failed": 0,
+          "blocked": 0,
+          "skipped": 0,
+          "interrupted": 0
+        }
+      },
+      "tui_multiturn_check": {
+        "output_dir": "output/tui-live-multiturn-check",
+        "mode_aware_doctor_sample": {
+          "mode": "hybrid without an orchestrator",
+          "ok": false,
+          "mode_configured": false,
+          "message": "Hybrid mode requires --cloud-provider or --local-orchestrator."
+        }
+      },
+      "desktop_7cases": {
+        "output_dir": "output/desktop-live-7cases-edgeaudit",
+        "started_at": "2026-12-04T12:26:50.350Z",
+        "finished_at": "2026-12-04T12:28:42.242Z",
+        "git_head": "7f4e3057fb56cd20d44be5688496b5e85eebe1c8",
+        "runner_sha256": "c901ff5bfcee9ef5f3b785368da6193d58d3cb3ddf00a3116bb49f9d0cd69d46",
+        "summary": {
+          "status": "passed",
+          "total": 7,
+          "passed": 7,
+          "failed": 0,
+          "blocked": 0,
+          "interrupted": 0,
+          "not_run": 0
+        }
+      },
+      "gui_showcase_v1": {
+        "output_dir": "output/gui-live-3cases-showcase",
+        "started_at": "2026-12-04T12:25:04.418+00:00",
+        "finished_at": "2026-12-04T12:25:28.393+00:00",
+        "git_head": "7f4e3057fb56cd20d44be5688496b5e85eebe1c8",
+        "spec_sha256": "f39477b975802be44421e19bbd309b1e0f6972bc991d18bfbfdf4c7ec9b036c8",
+        "runner_sha256": "cb400403abab3cdf1599a64cfa3491f44cf22948042c3d6e77717e3a065e33a3",
+        "summary": {
+          "status": "failed",
+          "total": 3,
+          "passed": 2,
+          "failed": 1,
+          "not_run": 0
+        }
+      },
+      "gui_showcase_v2": {
+        "output_dir": "output/gui-live-3cases-showcase-v2",
+        "started_at": "2026-12-04T12:25:36.927+00:00",
+        "finished_at": "2026-12-04T12:26:20.695+00:00",
+        "git_head": "7f4e3057fb56cd20d44be5688496b5e85eebe1c8",
+        "spec_sha256": "9a1b4eae4fbc313bc5f79ca01b32071b4b5fc1b437b92fb5b965a5a82a7320a9",
+        "runner_sha256": "cb400403abab3cdf1599a64cfa3491f44cf22948042c3d6e77717e3a065e33a3",
+        "summary": {
+          "status": "failed",
+          "total": 3,
+          "passed": 2,
+          "failed": 1,
+          "not_run": 0
+        }
+      },
+      "gui_showcase_v3": {
+        "output_dir": "output/gui-live-3cases-showcase-v3",
+        "started_at": "2026-12-04T12:32:10.446+00:00",
+        "finished_at": "2026-12-04T12:32:34.830+00:00",
+        "git_head": "7f4e3057fb56cd20d44be5688496b5e85eebe1c8",
+        "spec_sha256": "9a1b4eae4fbc313bc5f79ca01b32071b4b5fc1b437b92fb5b965a5a82a7320a9",
+        "runner_sha256": "cb400403abab3cdf1599a64cfa3491f44cf22948042c3d6e77717e3a065e33a3",
+        "summary": {
+          "status": "failed",
+          "total": 3,
+          "passed": 2,
+          "failed": 1,
+          "not_run": 0
+        }
+      },
+      "gui_showcase_v4": {
+        "output_dir": "output/gui-live-3cases-showcase-v4",
+        "started_at": "2026-12-04T12:35:16.105+00:00",
+        "finished_at": "2026-12-04T12:36:50.260+00:00",
+        "git_head": "7f4e3057fb56cd20d44be5688496b5e85eebe1c8",
+        "spec_sha256": "bc22276af5398b06cd23e24b744a6f4d7285602484aeeb740210a634cbfb8049",
+        "runner_sha256": "cb400403abab3cdf1599a64cfa3491f44cf22948042c3d6e77717e3a065e33a3",
+        "summary": {
+          "status": "failed",
+          "total": 3,
+          "passed": 2,
+          "failed": 1,
+          "not_run": 0
+        }
+      },
+      "gui_showcase_v5": {
+        "output_dir": "output/gui-live-3cases-showcase-v5",
+        "started_at": "2026-12-04T12:38:04.187+00:00",
+        "finished_at": "2026-12-04T12:39:40.328+00:00",
+        "git_head": "7f4e3057fb56cd20d44be5688496b5e85eebe1c8",
+        "spec_sha256": "9b0ba65f02f37365092156fc1720b869d5ee8b4c9529eb7b99a931148c1819f3",
+        "runner_sha256": "cb400403abab3cdf1599a64cfa3491f44cf22948042c3d6e77717e3a065e33a3",
+        "summary": {
+          "status": "failed",
+          "total": 3,
+          "passed": 2,
+          "failed": 1,
+          "not_run": 0
+        }
+      },
+      "gui_showcase_v6": {
+        "output_dir": "output/gui-live-3cases-showcase-v6",
+        "started_at": "2026-12-04T12:40:14.798+00:00",
+        "finished_at": "2026-12-04T12:41:33.415+00:00",
+        "git_head": "7f4e3057fb56cd20d44be5688496b5e85eebe1c8",
+        "spec_sha256": "2aae2bdbe81abd6032a57e6544db3234fb6f8b263063f8b41aa57db2fb7f8aba",
+        "runner_sha256": "cb400403abab3cdf1599a64cfa3491f44cf22948042c3d6e77717e3a065e33a3",
+        "summary": {
+          "status": "passed",
+          "total": 3,
+          "passed": 3,
+          "failed": 0,
+          "not_run": 0
+        }
+      }
+    },
+    "offline_gate_context": {
+      "python_offline_tests_feat_studio_gui": 897,
+      "python_offline_tests_main": 582,
+      "tui_offline_tests": 37,
+      "vitest_tests": 277,
+      "vitest_files": 12,
+      "vitest_all_components_matrix": 56,
+      "vitest_workflow_edge_cases": 11,
+      "cargo_tests": 22
+    }
+  },
+  "summary": {
+    "total_case_executions": 31,
+    "verified": 26,
+    "failed": 5,
+    "blocked": 0,
+    "interrupted": 0,
+    "not_run": 0,
+    "by_group": {
+      "tui_live_edgecase_audit": {
+        "total": 4,
+        "passed": 4
+      },
+      "tui_live_multiturn_chat": {
+        "total": 2,
+        "passed": 2
+      },
+      "desktop_live_api_journeys": {
+        "total": 7,
+        "passed": 7
+      },
+      "gui_showcase_v1": {
+        "total": 3,
+        "passed": 2
+      },
+      "gui_showcase_v2": {
+        "total": 3,
+        "passed": 2
+      },
+      "gui_showcase_v3": {
+        "total": 3,
+        "passed": 2
+      },
+      "gui_showcase_v4": {
+        "total": 3,
+        "passed": 2
+      },
+      "gui_showcase_v5": {
+        "total": 3,
+        "passed": 2
+      },
+      "gui_showcase_v6": {
+        "total": 3,
+        "passed": 3
+      }
+    },
+    "gui_showcase_final_run": {
+      "total": 3,
+      "passed": 3,
+      "screenshots_case3": 11
+    },
+    "intermediate_defects": {
+      "product": 2,
+      "harness": 3,
+      "note": "Five failed showcase runs (v1-v5) are kept in the denominators; v6 is the first full pass."
+    },
+    "sample_size_note": "All single-trial samples (N < 30) on one host and one local model; no pass^k and no repeatability rate."
+  },
+  "cases": [
+    {
+      "group": "tui_live_edgecase_audit",
+      "case_id": "T1",
+      "name": "tui_doctor_and_sessions",
+      "class": "live E2E",
+      "status": "verified",
+      "bucket": null,
+      "wall_elapsed_ms": 759.9,
+      "oracle": "CLI exit 0 for --doctor and --sessions, doctor ok=True, and zero files in ws1",
+      "details": {
+        "doctor_returncode": 0,
+        "sessions_returncode": 0
+      }
+    },
+    {
+      "group": "tui_live_edgecase_audit",
+      "case_id": "T2",
+      "name": "tui_live_chat_streaming_bilingual",
+      "class": "live E2E",
+      "status": "verified",
+      "bucket": null,
+      "wall_elapsed_ms": 722.8,
+      "oracle": "CLI exit 0, streamed_chunks >= 2, clean response_text without <think>, SQLite + JSONL persistence, and empty ws1",
+      "details": {
+        "streamed_chunks": 8,
+        "response_chars": 15,
+        "think_tag_leak": false,
+        "jsonl_trace_count": 1
+      }
+    },
+    {
+      "group": "tui_live_edgecase_audit",
+      "case_id": "T3",
+      "name": "tui_single_file_synthesis",
+      "class": "live E2E",
+      "status": "verified",
+      "bucket": null,
+      "wall_elapsed_ms": 704.5,
+      "oracle": "Independent host Python subprocess verifying cube(3)==27, cube(-2)==-8, cube(0)==0 plus workspace isolation",
+      "details": {
+        "changed_files": [
+          "math_tool.py"
+        ],
+        "host_oracle_passed": true
+      }
+    },
+    {
+      "group": "tui_live_edgecase_audit",
+      "case_id": "T4",
+      "name": "tui_swarm_5layer_build_and_session_resume",
+      "class": "live E2E",
+      "status": "verified",
+      "bucket": null,
+      "wall_elapsed_ms": 65789.9,
+      "oracle": "Live swarm progress_events, independent app_cli.py valid/invalid CLI subprocess checks, and --sessions/--session resume in sessions.sqlite3",
+      "details": {
+        "progress_event_count": 22,
+        "cli_valid_ok": true,
+        "cli_invalid_ok": true,
+        "sessions_list_ok": true,
+        "session_resume_ok": true
+      }
+    },
+    {
+      "group": "tui_live_multiturn_chat",
+      "case_id": "chat_turn_1",
+      "name": "chat_turn_1",
+      "class": "live E2E",
+      "status": "verified",
+      "bucket": null,
+      "wall_elapsed_ms": 378.3,
+      "oracle": "completed read-only chat turn with no changed files",
+      "details": {
+        "route_status": "completed",
+        "streamed_chunks": 1,
+        "same_session_as_turn_1": null,
+        "recalled_code_word": null
+      }
+    },
+    {
+      "group": "tui_live_multiturn_chat",
+      "case_id": "chat_turn_2_recall",
+      "name": "chat_turn_2_recall",
+      "class": "live E2E",
+      "status": "verified",
+      "bucket": null,
+      "wall_elapsed_ms": 256.8,
+      "oracle": "same session as turn 1 and the response contains the code word given in turn 1",
+      "details": {
+        "route_status": "completed",
+        "streamed_chunks": 16,
+        "same_session_as_turn_1": true,
+        "recalled_code_word": true
+      }
+    },
+    {
+      "group": "desktop_live_api_journeys",
+      "case_id": "0A",
+      "name": "desktop_case_0A",
+      "class": "live E2E",
+      "status": "verified",
+      "bucket": null,
+      "wall_elapsed_ms": 4607.7,
+      "oracle": "terminal verified + verified_passed, independent host verifier passed, post-restart run status unchanged",
+      "details": {
+        "streamed_delta_count": 69,
+        "first_token_latency_ms": 297.8,
+        "approvals_granted": 0,
+        "verifier_checks": [
+          "entry_html",
+          "initial_load",
+          "expected_text",
+          "browser_health"
+        ],
+        "post_restart_status": "passed",
+        "final_bytes_sha256": {
+          "hello.html": "74c003923a63852b7c27b2be28cc0e2b0d05cd007b37e69708c27dd633baba30"
+        }
+      }
+    },
+    {
+      "group": "desktop_live_api_journeys",
+      "case_id": "0B",
+      "name": "desktop_case_0B",
+      "class": "live E2E",
+      "status": "verified",
+      "bucket": null,
+      "wall_elapsed_ms": 4558.7,
+      "oracle": "terminal verified + verified_passed, independent host verifier passed, post-restart run status unchanged",
+      "details": {
+        "streamed_delta_count": 73,
+        "first_token_latency_ms": 312.5,
+        "approvals_granted": 0,
+        "verifier_checks": [
+          "entry_html",
+          "initial_load",
+          "expected_text",
+          "browser_health"
+        ],
+        "post_restart_status": "passed",
+        "final_bytes_sha256": {
+          "hello.html": "71a18a0f8100a93d786ae9c05ea47ded8a46b37e8f66dd7210becc6ccc6d9f1d"
+        }
+      }
+    },
+    {
+      "group": "desktop_live_api_journeys",
+      "case_id": "1",
+      "name": "desktop_case_1",
+      "class": "live E2E",
+      "status": "verified",
+      "bucket": null,
+      "wall_elapsed_ms": 13552.7,
+      "oracle": "terminal verified + verified_passed, independent host verifier passed, post-restart run status unchanged",
+      "details": {
+        "streamed_delta_count": 811,
+        "first_token_latency_ms": 393.4,
+        "approvals_granted": 0,
+        "verifier_checks": [
+          "entry_html",
+          "initial_load",
+          "expected_text",
+          "task_creation",
+          "reload",
+          "reopen",
+          "browser_health"
+        ],
+        "post_restart_status": "passed",
+        "final_bytes_sha256": {
+          "index.html": "eb526fe9926c893d7c710c03b222932c8cc501f2a9eec05f3a5091c0a34f5391",
+          "styles.css": "44aa78875bddf7fdd33f26f583685b42110c935bbb71939da4bb523eab67015c",
+          "app.js": "0b9ce688876207a1d6a1102fd90fc10fcf8e1064d8a1c1d7ea9597822951149d"
+        }
+      }
+    },
+    {
+      "group": "desktop_live_api_journeys",
+      "case_id": "2",
+      "name": "desktop_case_2",
+      "class": "live E2E",
+      "status": "verified",
+      "bucket": null,
+      "wall_elapsed_ms": 6556.4,
+      "oracle": "terminal verified + verified_passed, independent host verifier passed, post-restart run status unchanged",
+      "details": {
+        "streamed_delta_count": 189,
+        "first_token_latency_ms": 1578.8,
+        "approvals_granted": 1,
+        "verifier_checks": [
+          "initial_load",
+          "existing_rows",
+          "completed_hides_unread",
+          "all_restores_unread"
+        ],
+        "post_restart_status": "passed",
+        "final_bytes_sha256": {
+          "index.html": "3fc9f871bbfc3e6150244fec95d24812d5b88287de89b21776b19e8a8c2addf4"
+        }
+      }
+    },
+    {
+      "group": "desktop_live_api_journeys",
+      "case_id": "3",
+      "name": "desktop_case_3",
+      "class": "live E2E",
+      "status": "verified",
+      "bucket": null,
+      "wall_elapsed_ms": 10482.3,
+      "oracle": "terminal verified + verified_passed, independent host verifier passed, post-restart run status unchanged",
+      "details": {
+        "streamed_delta_count": 251,
+        "first_token_latency_ms": 411.1,
+        "approvals_granted": 0,
+        "verifier_checks": {
+          "valid_three": {
+            "exit_code": 0,
+            "stdout_sha256": "9fec5401a4310b3bbdd1971cef184a3755437e61ce92a8a8c164bdcf6f2d8de2",
+            "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          },
+          "valid_one": {
+            "exit_code": 0,
+            "stdout_sha256": "3d16f311b00dd87d44cf916a3f8aca64bcddea81eac6ed5340a6933cf3656c81",
+            "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          },
+          "corrupt_input": {
+            "exit_code": 1,
+            "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "stderr_sha256": "752149bd9ab92d8ee305235fea7f37392d51462b73a0bb5c3371502c15c45698"
+          }
+        },
+        "post_restart_status": "passed",
+        "final_bytes_sha256": {
+          "cli.py": "c6a3514877aedfd0fb1353022b33863bb5cbef2e73c75a116418bc9daf0a180b"
+        }
+      }
+    },
+    {
+      "group": "desktop_live_api_journeys",
+      "case_id": "4",
+      "name": "desktop_case_4",
+      "class": "live E2E",
+      "status": "verified",
+      "bucket": null,
+      "wall_elapsed_ms": 13708.0,
+      "oracle": "terminal verified + verified_passed, independent host verifier passed, post-restart run status unchanged",
+      "details": {
+        "streamed_delta_count": 58,
+        "first_token_latency_ms": 4474.3,
+        "approvals_granted": 1,
+        "verifier_checks": {
+          "legacy": {
+            "exit_code": 0,
+            "stdout_sha256": "9a57a5ebef7e57d816c4f5e757f4a9c9bfa2081a6b8360054d09c857dfe37c6f",
+            "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          },
+          "json": {
+            "exit_code": 0,
+            "stdout_sha256": "a6e22e36819f394c2c8ace8f932b2f409e5d047c67c4da9f3b015190a67b6573",
+            "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          }
+        },
+        "post_restart_status": "passed",
+        "final_bytes_sha256": {
+          "cli.py": "e076a8c2fb824260caf5726d937c2ab5ef991cf0c7d9140e82e2c3b2434b2858"
+        }
+      }
+    },
+    {
+      "group": "desktop_live_api_journeys",
+      "case_id": "5",
+      "name": "desktop_case_5",
+      "class": "live E2E",
+      "status": "verified",
+      "bucket": null,
+      "wall_elapsed_ms": 56437.9,
+      "oracle": "terminal verified + verified_passed, independent host verifier passed, post-restart run status unchanged",
+      "details": {
+        "streamed_delta_count": 3710,
+        "first_token_latency_ms": 489.6,
+        "approvals_granted": 0,
+        "verifier_checks": {
+          "valid_3_4": {
+            "exit_code": 0,
+            "stdout_sha256": "1b16f896eb7ced14974786a875a451e0ccc78468ca6341a6ab5368c79776811c",
+            "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          },
+          "valid_2_2": {
+            "exit_code": 0,
+            "stdout_sha256": "da0648a73464d807bacb2988cb3ba4f7149b724d3a40799eb10dce7786923e2f",
+            "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+          },
+          "non_integer": {
+            "exit_code": 2,
+            "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "stderr_sha256": "12bc869926ffe2e9918fb90a43daf761c066100b7e331d6260c6e095cf82d497"
+          },
+          "missing_arguments": {
+            "exit_code": 2,
+            "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "stderr_sha256": "990ea9169b209790725eab1bfcc9d33989362d1fe0ed7784e67c9ba700e9f8ea"
+          }
+        },
+        "post_restart_status": "passed",
+        "final_bytes_sha256": {
+          "math_core.py": "c2692d2a72f7ba4f9763573cff1d411f8cfff434ee13afbbb91fac026790b80a",
+          "cli.py": "1d2d3cea39384f9de1cc417e66d9fe56cf303da6097e1214c0fb31e42fed512a"
+        }
+      }
+    },
+    {
+      "group": "gui_showcase_v1",
+      "case_id": "case1_english_hello",
+      "name": "case1_english_hello",
+      "class": "live E2E",
+      "status": "verified",
+      "bucket": null,
+      "wall_elapsed_ms": 2392.05,
+      "oracle": "Chromium toolbar verified + case assertions + 0 console/page errors",
+      "details": {
+        "screenshot_count": 5,
+        "first_stream_visible_ms": 368.1,
+        "verified_complete_ms": 2373.9,
+        "console_error_count": 0,
+        "page_error_count": 0
+      }
+    },
+    {
+      "group": "gui_showcase_v1",
+      "case_id": "case2_arabic_hello",
+      "name": "case2_arabic_hello",
+      "class": "live E2E",
+      "status": "verified",
+      "bucket": null,
+      "wall_elapsed_ms": 2422.6,
+      "oracle": "Chromium toolbar verified + case assertions + 0 console/page errors",
+      "details": {
+        "screenshot_count": 1,
+        "first_stream_visible_ms": 377.4,
+        "verified_complete_ms": 2372.5,
+        "console_error_count": 0,
+        "page_error_count": 0
+      }
+    },
+    {
+      "group": "gui_showcase_v1",
+      "case_id": "case3_full_orchcode_component_and_swarm_showcase",
+      "name": "case3_full_orchcode_component_and_swarm_showcase",
+      "class": "live E2E",
+      "status": "failed",
+      "bucket": null,
+      "wall_elapsed_ms": null,
+      "oracle": "Chromium toolbar verified + case assertions + 0 console/page errors",
+      "details": {
+        "screenshot_count": 3,
+        "first_stream_visible_ms": null,
+        "verified_complete_ms": null,
+        "console_error_count": null,
+        "page_error_count": null
+      },
+      "failure_class": "harness (spec locator)",
+      "failure_cause": "Playwright strict-mode violation: the memory rule text matched both the entry title and its body, so the locator resolved to 2 elements.",
+      "raw_error_head": "expect(locator).toBeVisible() failed"
+    },
+    {
+      "group": "gui_showcase_v2",
+      "case_id": "case1_english_hello",
+      "name": "case1_english_hello",
+      "class": "live E2E",
+      "status": "verified",
+      "bucket": null,
+      "wall_elapsed_ms": 2647.32,
+      "oracle": "Chromium toolbar verified + case assertions + 0 console/page errors",
+      "details": {
+        "screenshot_count": 5,
+        "first_stream_visible_ms": 335,
+        "verified_complete_ms": 2533.3,
+        "console_error_count": 0,
+        "page_error_count": 0
+      }
+    },
+    {
+      "group": "gui_showcase_v2",
+      "case_id": "case2_arabic_hello",
+      "name": "case2_arabic_hello",
+      "class": "live E2E",
+      "status": "verified",
+      "bucket": null,
+      "wall_elapsed_ms": 2418.31,
+      "oracle": "Chromium toolbar verified + case assertions + 0 console/page errors",
+      "details": {
+        "screenshot_count": 1,
+        "first_stream_visible_ms": 351.3,
+        "verified_complete_ms": 2287,
+        "console_error_count": 0,
+        "page_error_count": 0
+      }
+    },
+    {
+      "group": "gui_showcase_v2",
+      "case_id": "case3_full_orchcode_component_and_swarm_showcase",
+      "name": "case3_full_orchcode_component_and_swarm_showcase",
+      "class": "live E2E",
+      "status": "failed",
+      "bucket": null,
+      "wall_elapsed_ms": null,
+      "oracle": "Chromium toolbar verified + case assertions + 0 console/page errors",
+      "details": {
+        "screenshot_count": 3,
+        "first_stream_visible_ms": null,
+        "verified_complete_ms": null,
+        "console_error_count": null,
+        "page_error_count": null
+      },
+      "failure_class": "product",
+      "failure_cause": "SettingsAndMemoryModal checked entry.kind === 'user_decision' while the service reports entry.source_type === 'user_decision', so the user_decision badge never rendered.",
+      "raw_error_head": "expect(locator).toBeVisible() failed"
+    },
+    {
+      "group": "gui_showcase_v3",
+      "case_id": "case1_english_hello",
+      "name": "case1_english_hello",
+      "class": "live E2E",
+      "status": "verified",
+      "bucket": null,
+      "wall_elapsed_ms": 2400.17,
+      "oracle": "Chromium toolbar verified + case assertions + 0 console/page errors",
+      "details": {
+        "screenshot_count": 5,
+        "first_stream_visible_ms": 387,
+        "verified_complete_ms": 2391.7,
+        "console_error_count": 0,
+        "page_error_count": 0
+      }
+    },
+    {
+      "group": "gui_showcase_v3",
+      "case_id": "case2_arabic_hello",
+      "name": "case2_arabic_hello",
+      "class": "live E2E",
+      "status": "verified",
+      "bucket": null,
+      "wall_elapsed_ms": 2407.39,
+      "oracle": "Chromium toolbar verified + case assertions + 0 console/page errors",
+      "details": {
+        "screenshot_count": 1,
+        "first_stream_visible_ms": 272.4,
+        "verified_complete_ms": 2391.5,
+        "console_error_count": 0,
+        "page_error_count": 0
+      }
+    },
+    {
+      "group": "gui_showcase_v3",
+      "case_id": "case3_full_orchcode_component_and_swarm_showcase",
+      "name": "case3_full_orchcode_component_and_swarm_showcase",
+      "class": "live E2E",
+      "status": "failed",
+      "bucket": 2,
+      "wall_elapsed_ms": null,
+      "oracle": "Chromium toolbar verified + case assertions + 0 console/page errors",
+      "details": {
+        "screenshot_count": 6,
+        "first_stream_visible_ms": null,
+        "verified_complete_ms": null,
+        "console_error_count": null,
+        "page_error_count": null
+      },
+      "failure_class": "product",
+      "failure_cause": "The 2-file Python swarm ended failed instead of verified: IntakeRouter left the trailing colon on the typed-parameter token 'a:' (from 'a: int'), so it was not recognised as a bare name; _bare_token now strips '.' and ':'.",
+      "raw_error_head": "2-file Python swarm must verify without approval or clarification"
+    },
+    {
+      "group": "gui_showcase_v4",
+      "case_id": "case1_english_hello",
+      "name": "case1_english_hello",
+      "class": "live E2E",
+      "status": "verified",
+      "bucket": null,
+      "wall_elapsed_ms": 2656.25,
+      "oracle": "Chromium toolbar verified + case assertions + 0 console/page errors",
+      "details": {
+        "screenshot_count": 5,
+        "first_stream_visible_ms": 336.1,
+        "verified_complete_ms": 2546.2,
+        "console_error_count": 0,
+        "page_error_count": 0
+      }
+    },
+    {
+      "group": "gui_showcase_v4",
+      "case_id": "case2_arabic_hello",
+      "name": "case2_arabic_hello",
+      "class": "live E2E",
+      "status": "verified",
+      "bucket": null,
+      "wall_elapsed_ms": 2400.58,
+      "oracle": "Chromium toolbar verified + case assertions + 0 console/page errors",
+      "details": {
+        "screenshot_count": 1,
+        "first_stream_visible_ms": 337.7,
+        "verified_complete_ms": 2380.8,
+        "console_error_count": 0,
+        "page_error_count": 0
+      }
+    },
+    {
+      "group": "gui_showcase_v4",
+      "case_id": "case3_full_orchcode_component_and_swarm_showcase",
+      "name": "case3_full_orchcode_component_and_swarm_showcase",
+      "class": "live E2E",
+      "status": "failed",
+      "bucket": null,
+      "wall_elapsed_ms": 48432.09,
+      "oracle": "Chromium toolbar verified + case assertions + 0 console/page errors",
+      "details": {
+        "screenshot_count": 9,
+        "first_stream_visible_ms": 418,
+        "verified_complete_ms": 48276.8,
+        "console_error_count": null,
+        "page_error_count": null
+      },
+      "failure_class": "harness (spec sequencing)",
+      "failure_cause": "The Swarm dock dialog stayed visible after one Escape; the final spec dismisses the Agent panel overlay with its own Escape first and then the dock.",
+      "raw_error_head": "expect(locator).toBeHidden() failed"
+    },
+    {
+      "group": "gui_showcase_v5",
+      "case_id": "case1_english_hello",
+      "name": "case1_english_hello",
+      "class": "live E2E",
+      "status": "verified",
+      "bucket": null,
+      "wall_elapsed_ms": 2651.84,
+      "oracle": "Chromium toolbar verified + case assertions + 0 console/page errors",
+      "details": {
+        "screenshot_count": 5,
+        "first_stream_visible_ms": 353.7,
+        "verified_complete_ms": 2487.2,
+        "console_error_count": 0,
+        "page_error_count": 0
+      }
+    },
+    {
+      "group": "gui_showcase_v5",
+      "case_id": "case2_arabic_hello",
+      "name": "case2_arabic_hello",
+      "class": "live E2E",
+      "status": "verified",
+      "bucket": null,
+      "wall_elapsed_ms": 2916.06,
+      "oracle": "Chromium toolbar verified + case assertions + 0 console/page errors",
+      "details": {
+        "screenshot_count": 1,
+        "first_stream_visible_ms": 307,
+        "verified_complete_ms": 2727.4,
+        "console_error_count": 0,
+        "page_error_count": 0
+      }
+    },
+    {
+      "group": "gui_showcase_v5",
+      "case_id": "case3_full_orchcode_component_and_swarm_showcase",
+      "name": "case3_full_orchcode_component_and_swarm_showcase",
+      "class": "live E2E",
+      "status": "failed",
+      "bucket": null,
+      "wall_elapsed_ms": 48546.27,
+      "oracle": "Chromium toolbar verified + case assertions + 0 console/page errors",
+      "details": {
+        "screenshot_count": 9,
+        "first_stream_visible_ms": 235.1,
+        "verified_complete_ms": 48400.1,
+        "console_error_count": null,
+        "page_error_count": null
+      },
+      "failure_class": "harness (spec locator)",
+      "failure_cause": "getByTestId('activity-drawer').getByText('calc_core.py') resolved first to the hidden plan-edit textarea; the final spec asserts on the task-target-file test id.",
+      "raw_error_head": "expect(locator).toBeVisible() failed"
+    },
+    {
+      "group": "gui_showcase_v6",
+      "case_id": "case1_english_hello",
+      "name": "case1_english_hello",
+      "class": "live E2E",
+      "status": "verified",
+      "bucket": null,
+      "wall_elapsed_ms": 2431.15,
+      "oracle": "Chromium toolbar verified + case assertions + 0 console/page errors",
+      "details": {
+        "screenshot_count": 5,
+        "first_stream_visible_ms": 381.5,
+        "verified_complete_ms": 2418,
+        "console_error_count": 0,
+        "page_error_count": 0
+      }
+    },
+    {
+      "group": "gui_showcase_v6",
+      "case_id": "case2_arabic_hello",
+      "name": "case2_arabic_hello",
+      "class": "live E2E",
+      "status": "verified",
+      "bucket": null,
+      "wall_elapsed_ms": 2438.85,
+      "oracle": "Chromium toolbar verified + case assertions + 0 console/page errors",
+      "details": {
+        "screenshot_count": 1,
+        "first_stream_visible_ms": 332.4,
+        "verified_complete_ms": 2404.9,
+        "console_error_count": 0,
+        "page_error_count": 0
+      }
+    },
+    {
+      "group": "gui_showcase_v6",
+      "case_id": "case3_full_orchcode_component_and_swarm_showcase",
+      "name": "case3_full_orchcode_component_and_swarm_showcase",
+      "class": "live E2E",
+      "status": "verified",
+      "bucket": null,
+      "wall_elapsed_ms": 51833.67,
+      "oracle": "Chromium toolbar verified + case assertions + 0 console/page errors",
+      "details": {
+        "screenshot_count": 11,
+        "first_stream_visible_ms": 244.5,
+        "verified_complete_ms": 51759,
+        "console_error_count": 0,
+        "page_error_count": 0
+      }
+    }
+  ]
+}

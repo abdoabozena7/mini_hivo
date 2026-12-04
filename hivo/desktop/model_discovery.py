@@ -93,6 +93,16 @@ def _discovery_base_url(value: object, *, ollama: bool) -> str:
     return parsed._replace(netloc=host).geturl().rstrip("/")
 
 
+_LOCALHOST_URL = re.compile(r"http://localhost(:[0-9]+)/?", re.I)
+
+
+def _local_worker_url(value: object) -> str:
+    """Validate the Ollama worker URL, saving ``localhost`` as the literal loopback it resolves to."""
+    if isinstance(value, str) and (match := _LOCALHOST_URL.fullmatch(value)):
+        value = f"http://127.0.0.1{match[1]}"
+    return _validate_local_url(value)
+
+
 def _openai_model_list_url(base_url: str) -> str:
     path = urlsplit(base_url).path.rstrip("/")
     return base_url.rstrip("/") + ("/v1/models" if path in {"", "/api"} else "/models")
@@ -123,7 +133,7 @@ def initial_provider_settings(saved: str | None, presets: _ProviderPresets) -> d
         "mode": "auto", "cloud_preset": preset,
         "cloud_planner": {"base_url": _cloud_url(cloud.base_url), "model": cloud.model},
         "ollama": {
-            "base_url": _validate_local_url(os.environ.get("OLLAMA_BASE_URL") or local.base_url),
+            "base_url": _local_worker_url(os.environ.get("OLLAMA_BASE_URL") or local.base_url),
             "model": os.environ.get("HIVO_WORKER_MODEL") or os.environ.get("OLLAMA_MODEL") or local.model,
         },
     }
@@ -203,7 +213,7 @@ def normalize_provider_settings(
         key = checked_api_key(key)
     url = _cloud_url(cloud.get("base_url", data.get("cloud_base_url", old_cloud["base_url"])))
     model = _text(cloud.get("model", data.get("cloud_model", old_cloud["model"])), "Cloud model", limit=240)
-    worker_url = _validate_local_url(worker.get("base_url", data.get("ollama_base_url", old_worker["base_url"])))
+    worker_url = _local_worker_url(worker.get("base_url", data.get("ollama_base_url", old_worker["base_url"])))
     worker_model = worker.get("model", data.get("worker_model", data.get("ollama_model", old_worker["model"])))
     _validate_local_model_tag(worker_model)
     if len(worker_model) > 240:

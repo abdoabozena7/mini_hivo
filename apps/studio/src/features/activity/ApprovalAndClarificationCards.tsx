@@ -40,6 +40,7 @@ function ApprovalCard({ approval, onApprove, onReject }: Pick<ApprovalAndClarifi
   approval: ApprovalRequestRecord;
 }) {
   const headingId = useId();
+  const targetFiles = approval.target_files ?? [];
   const [status, setStatus] = useState<"idle" | "approving" | "rejecting" | "submitted" | "failed">("idle");
   const locked = status === "approving" || status === "rejecting" || status === "submitted";
 
@@ -61,9 +62,9 @@ function ApprovalCard({ approval, onApprove, onReject }: Pick<ApprovalAndClarifi
       <dl className="act-facts">
         <dt>Target files</dt>
         <dd>
-          {approval.target_files.length ? (
+          {targetFiles.length ? (
             <ul className="act-chips" aria-label="Target files">
-              {approval.target_files.map((path, index) => (
+              {targetFiles.map((path, index) => (
                 <li className="act-chip" key={index}><code className="act-exact" dir="ltr" data-testid="approval-target-file">{path}</code></li>
               ))}
             </ul>

@@ -4,7 +4,7 @@ import type { CSSProperties, KeyboardEvent, ReactNode } from "react";
 import { createPortal } from "react-dom";
 import type { AgentRuntimeSession } from "@hivo/protocol";
 import type { CheckpointRecord, HivoApiClient, ProviderModelInfo } from "../../api/client";
-import { getProviderSecretStatus, isTauriDesktop, openExternalSafe, saveProviderSecret } from "../../api/tauriBridge";
+import { deleteProviderSecret, getProviderSecretStatus, isTauriDesktop, openExternalSafe, saveProviderSecret } from "../../api/tauriBridge";
 import { AdvancedTracingView, toolsFromEvents } from "../../features/activity/AdvancedTracingView";
 import { TodoPlanView } from "../../features/activity/TodoPlanView";
 import type { PlanEditRequest } from "../../features/activity/TodoPlanView";
@@ -196,6 +196,22 @@ export function StudioSettings({ store, state, hivoPetVisible, onHivoPetVisibleC
     await saveProviderSecret(preset, key);
     setKeysSaved((current) => current.includes(preset) ? current : [...current, preset]);
   }
+  async function deleteKey(preset: CloudPreset) {
+    const result = await deleteProviderSecret(preset);
+    setKeysSaved((current) => current.filter((entry) => entry !== preset));
+    const api = store.getApi();
+    if (api) {
+      try {
+        setModelSettings(modelSettingsFrom(await api.getProviderSettings()));
+        return;
+      } catch {
+        // Fall through to local fallback when runtime is unreachable.
+      }
+    }
+    if (result.synced) {
+      setModelSettings((current) => current?.cloud_preset === preset ? { ...current, cloud_configured: false } : current);
+    }
+  }
   async function withWorkspace(run: (api: HivoApiClient, wid: string) => Promise<unknown>) {
     const api = store.getApi();
     if (!api || !workspaceId || store.getState().activeWorkspaceId !== workspaceId) throw new Error("Select a workspace first.");
@@ -206,7 +222,7 @@ export function StudioSettings({ store, state, hivoPetVisible, onHivoPetVisibleC
     <div ref={modalHost} className="orch-settings-host">
       <SettingsAndMemoryModal open={open} tab={tab ?? "providers"} onTabChange={store.setSettingsModalOpen} onClose={onClose}
         onRunDoctor={runDoctor} settings={{ ...(modelSettings ?? DEFAULT_MODEL_SETTINGS), keys_saved: keysSaved }}
-        onSaveSettings={saveSettings} onSaveApiKey={saveKey} workspace={state.workspace} approvalPolicy={state.approvalPolicy}
+        onSaveSettings={saveSettings} onSaveApiKey={saveKey} onDeleteApiKey={deleteKey} workspace={state.workspace} approvalPolicy={state.approvalPolicy}
         onApprovalPolicyChange={onApprovalPolicyChange} memory={memory} confirmClearMemory={state.confirmClearMemory}
         onAddMemoryRule={(text) => withWorkspace((api, wid) => api.addUserMemory(wid, { title: truncateLabel(text, 60), content: text, kind: "user_decision" }))}
         onDeleteMemory={(id) => withWorkspace((api, wid) => api.deleteMemory(wid, id))}
@@ -235,42 +251,51 @@ export function ProviderModelDiscovery({ store, settings, onSelectModel }: {
   const [models, setModels] = useState<ProviderModelInfo[]>([]);
   const [selected, setSelected] = useState("");
   const [notice, setNotice] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const requestSeq = useRef(0);
   const cloudPreset = settings.cloud_preset && settings.cloud_preset !== "local_only" ? settings.cloud_preset : null;
 
+  useLayoutEffect(() => {
+    setModels([]);
+    setSelected("");
+    setNotice(null);
+    setSaving(false);
+    return () => { requestSeq.current += 1; };
+  }, [store, cloudPreset, settings.cloud_base_url, settings.ollama_base_url]);
+
   async function discover(provider: typeof kind) {
-    if (busy) return;
+    if (saving) return;
     const input = provider === "ollama" ? { provider_type: "ollama" as const, base_url: settings.ollama_base_url }
       : cloudPreset && settings.cloud_base_url ? { provider_type: "openai_compatible" as const, base_url: settings.cloud_base_url, preset: cloudPreset } : null;
     if (!input) return;
+    const request = ++requestSeq.current;
     setKind(provider);
     setModels([]);
     setSelected("");
-    setBusy(true);
-    setNotice("Listing models?");
+    setNotice("Listing models…");
     try {
       const result = await store.probeModels(input);
+      if (request !== requestSeq.current) return;
       const discovered = [...new Map(result.models.map((model) => [model.id, model])).values()];
       const current = provider === "ollama" ? settings.worker_model : settings.cloud_model;
       setModels(discovered);
       setSelected(current && discovered.some((model) => model.id === current) ? current : discovered[0]?.id ?? "");
       setNotice(discovered.length ? null : result.error ?? "No models were returned by the provider.");
     } catch (error) {
-      setNotice(errorText(error));
-    } finally {
-      setBusy(false);
+      if (request === requestSeq.current) setNotice(errorText(error));
     }
   }
   async function apply() {
-    if (!selected || busy) return;
-    setBusy(true);
+    if (!selected || saving) return;
+    const request = ++requestSeq.current;
+    setSaving(true);
     try {
       await onSelectModel(kind, selected);
-      setNotice("Model saved.");
+      if (request === requestSeq.current) setNotice("Model saved.");
     } catch (error) {
-      setNotice(errorText(error));
+      if (request === requestSeq.current) setNotice(errorText(error));
     } finally {
-      setBusy(false);
+      if (request === requestSeq.current) setSaving(false);
     }
   }
   return (
@@ -278,17 +303,17 @@ export function ProviderModelDiscovery({ store, settings, onSelectModel }: {
       <h3>Model discovery</h3>
       <p className="muted">List models from the saved provider settings.</p>
       <div className="settings-actions">
-        <button type="button" className="smm-btn" disabled={busy} onClick={() => void discover("ollama")}><RefreshCw size={14} /> Refresh Ollama Models</button>
-        <button type="button" className="smm-btn" disabled={busy || !cloudPreset || !settings.cloud_base_url} onClick={() => void discover("cloud")}>Refresh Cloud Models</button>
+        <button type="button" className="smm-btn" disabled={saving} onClick={() => void discover("ollama")}><RefreshCw size={14} /> Refresh Ollama Models</button>
+        <button type="button" className="smm-btn" disabled={saving || !cloudPreset || !settings.cloud_base_url} onClick={() => void discover("cloud")}>Refresh Cloud Models</button>
       </div>
       {models.length > 0 && (
         <div className="settings-actions">
           <label className="smm-field">{kind === "ollama" ? "Ollama models" : "Cloud models"}
-            <select value={selected} onChange={(event) => setSelected(event.target.value)} disabled={busy}>
+            <select value={selected} onChange={(event) => setSelected(event.target.value)} disabled={saving}>
               {models.map((model) => <option value={model.id} key={model.id}>{model.name || model.id}</option>)}
             </select>
           </label>
-          <button type="button" className="smm-btn" onClick={() => void apply()} disabled={busy || !selected}>Use selected model</button>
+          <button type="button" className="smm-btn" onClick={() => void apply()} disabled={saving || !selected}>Use selected model</button>
         </div>
       )}
       {notice && <p className="muted" role="status">{notice}</p>}
@@ -340,9 +365,10 @@ export function ConfirmationDialog({ title, confirmLabel, children, disabled, bu
   );
 }
 
-export function RollbackDialog({ checkpoint, diffs, onClose, onConfirm }: {
+export function RollbackDialog({ checkpoint, diffs, error, onClose, onConfirm }: {
   checkpoint: CheckpointRecord;
   diffs: StudioState["diffs"];
+  error?: string | null;
   onClose: () => void;
   onConfirm: () => Promise<boolean>;
 }) {
@@ -372,9 +398,25 @@ export function RollbackDialog({ checkpoint, diffs, onClose, onConfirm }: {
             <input type="checkbox" checked={acknowledged} onChange={(event) => setAcknowledged(event.target.checked)} /></label>
         </div>
       )}
-      {failed && <p role="alert">The runtime did not restore this checkpoint. Review the current file changes and try again.</p>}
+      {failed && <p role="alert" dir="auto">{error ?? "The runtime did not restore this checkpoint. Review the current file changes and try again."}</p>}
     </ConfirmationDialog>
   );
+}
+
+function useOverlayDismiss(onClose: () => void) {
+  const closeButton = useRef<HTMLButtonElement>(null);
+  useLayoutEffect(() => {
+    const previous = document.activeElement;
+    closeButton.current?.focus({ preventScroll: true });
+    return () => { if (previous instanceof HTMLElement) previous.focus({ preventScroll: true }); };
+  }, []);
+  function onKeyDown(event: KeyboardEvent<HTMLElement>) {
+    if (event.key !== "Escape" || event.defaultPrevented) return;
+    event.preventDefault();
+    event.stopPropagation();
+    onClose();
+  }
+  return { closeButton, onKeyDown };
 }
 
 export function FileReferencePanel({
@@ -386,6 +428,7 @@ export function FileReferencePanel({
   workspacePath: string;
   onClose: () => void;
 }) {
+  const { closeButton, onKeyDown } = useOverlayDismiss(onClose);
   const lineRefs = useRef<Map<number, HTMLDivElement>>(new Map());
   const lines = reference.content.split(/\r?\n/);
   const lineEnd = reference.lineEnd ?? reference.line;
@@ -406,7 +449,7 @@ export function FileReferencePanel({
   }
 
   return (
-    <aside className="file-reference-panel">
+    <aside className="file-reference-panel" aria-label="File preview" onKeyDown={onKeyDown}>
       <div className="file-reference-backdrop" onClick={onClose} />
       <section className="file-reference-drawer">
         <div className="drawer-header">
@@ -431,7 +474,7 @@ export function FileReferencePanel({
               <Code2 size={15} />
               <span>{isTauriDesktop() ? "Open file" : "Copy location"}</span>
             </button>
-            <button className="frame-icon-button" onClick={onClose} title="Close file preview">
+            <button ref={closeButton} type="button" className="frame-icon-button" onClick={onClose} title="Close file preview" aria-label="Close file preview">
               <X size={16} />
             </button>
           </div>
@@ -490,8 +533,9 @@ export function FileExplorerPanel({
   onOpenFile: (targetPath: string) => void;
   onClose: () => void;
 }) {
+  const { closeButton, onKeyDown } = useOverlayDismiss(onClose);
   return (
-    <aside className="file-reference-panel">
+    <aside className="file-reference-panel" aria-label="File explorer" onKeyDown={onKeyDown}>
       <div className="file-reference-backdrop" onClick={onClose} />
       <section className="file-reference-drawer file-explorer-drawer">
         <div className="drawer-header">
@@ -500,7 +544,7 @@ export function FileExplorerPanel({
             <span>{project.path}</span>
           </div>
           <div className="file-reference-actions">
-            <button className="frame-icon-button" onClick={onClose} title="Close file explorer" type="button">
+            <button ref={closeButton} type="button" className="frame-icon-button" onClick={onClose} title="Close file explorer" aria-label="Close file explorer">
               <X size={16} />
             </button>
           </div>
@@ -690,10 +734,11 @@ export function AgentPanelOverlay({
   onOpenDiff: () => void;
   onClose: () => void;
 }) {
+  const { closeButton, onKeyDown } = useOverlayDismiss(onClose);
   const selectedAgent = agents.find((agent) => agent.id === selectedAgentId) ?? agents[0];
   const updates = selectedAgent ? buildAgentPanelUpdates(selectedAgent) : [];
   return (
-    <aside className="agent-panel-overlay">
+    <aside className="agent-panel-overlay" aria-label="Agent panel" onKeyDown={onKeyDown}>
       <div className="agent-panel-backdrop" onClick={onClose} />
       <section className="activity-drawer agent-side-panel">
       <div className="agent-side-panel-header">
@@ -703,7 +748,7 @@ export function AgentPanelOverlay({
         </div>
         <div className="agent-side-panel-actions">
           <button className="activity-link" onClick={onOpenDiff}>Review changes</button>
-          <button className="frame-icon-button" onClick={onClose} title="Close agent panel">
+          <button ref={closeButton} type="button" className="frame-icon-button" onClick={onClose} title="Close agent panel" aria-label="Close agent panel">
             <X size={15} />
           </button>
         </div>

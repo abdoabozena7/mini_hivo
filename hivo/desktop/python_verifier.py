@@ -30,6 +30,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -57,6 +58,24 @@ _MAX_STAGE_FILES = 20000
 _MAX_OUTPUT_CHARS = 200_000
 _DETAIL_CHARS = 1500
 _IMPORT_GATE_SKIP = frozenset({"setup.py", "conftest.py"})
+
+
+def _remove_scratch(path: Path) -> None:
+    """Delete the scratch tree without letting a read-only file or transient lock mask the records."""
+    def clear_and_retry(func, target, *_):
+        try:
+            os.chmod(target, stat.S_IWRITE)
+            func(target)
+        except OSError:
+            pass
+
+    try:
+        if sys.version_info >= (3, 12):
+            shutil.rmtree(path, onexc=clear_and_retry)
+        else:
+            shutil.rmtree(path, onerror=clear_and_retry)
+    except OSError:
+        pass
 
 _RUN_ENTRY = (
     "import os, runpy, sys\n"
@@ -357,7 +376,8 @@ class PythonBehavioralVerifier:
         if not workspace.is_dir():
             return [_record("python_syntax_gate", "Python syntax and import gate", "verification_unavailable",
                             "workspace_root is not a directory")]
-        with tempfile.TemporaryDirectory(prefix="hivo_pyverify_") as scratch_name:
+        scratch_name = tempfile.mkdtemp(prefix="hivo_pyverify_")
+        try:
             scratch_root = Path(scratch_name)
             base = scratch_root / "base"
             try:
@@ -383,6 +403,8 @@ class PythonBehavioralVerifier:
             if spec.json_requested:
                 checks.append(self._check_json(ctx, spec))
             return checks
+        finally:
+            _remove_scratch(Path(scratch_name))
 
     def derive_python_spec_from_prompt(
         self, prompt: str, target_files: Sequence[str], workspace_root: str | Path,

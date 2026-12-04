@@ -41,8 +41,16 @@ from hivo.providers import DEFAULT_OLLAMA_BASE_URL  # noqa: E402
 
 Json = dict[str, Any]
 OLLAMA = urlsplit(DEFAULT_OLLAMA_BASE_URL)
-CASE_IDS = ("case1_english_hello", "case2_arabic_hello")
+CASE_IDS = (
+    "case1_english_hello",
+    "case2_arabic_hello",
+    "case3_full_orchcode_component_and_swarm_showcase",
+)
 STARTUP_TIMEOUT_SEC = 30
+CASE3_SEED_README = (
+    "# OrchCode Showcase Workspace\n\n"
+    "Seed Git repository for Mini Hivo Studio live component and 5-layer swarm verification.\n"
+)
 
 
 class GuiLiveError(RuntimeError):
@@ -204,8 +212,29 @@ def write_playwright_config(path: Path, run_root: Path, turn_timeout_sec: float)
     ]), encoding="utf-8")
 
 
+def seed_git_workspace(folder: Path) -> None:
+    git = shutil.which("git")
+    require(git, "git is required on PATH to initialize the Case 3 workspace.")
+    (folder / "README.md").write_bytes(CASE3_SEED_README.encode("utf-8"))
+    init = subprocess.run([git, "init", "-b", "main"], cwd=folder, check=False, capture_output=True, text=True)
+    if init.returncode != 0:
+        init = subprocess.run([git, "init"], cwd=folder, check=False, capture_output=True, text=True)
+    require(init.returncode == 0, f"git init failed in {folder.name}: {init.stderr.strip()[:200]}")
+    add = subprocess.run(
+        [git, "-c", "core.autocrlf=false", "add", "README.md"],
+        cwd=folder, check=False, capture_output=True, text=True,
+    )
+    require(add.returncode == 0, f"git add failed in {folder.name}: {add.stderr.strip()[:200]}")
+    commit = subprocess.run(
+        [git, "-c", "core.autocrlf=false", "-c", "user.name=Mini Hivo", "-c", "user.email=hivo@localhost",
+         "-c", "commit.gpgsign=false", "commit", "-m", "Initial seed commit"],
+        cwd=folder, check=False, capture_output=True, text=True,
+    )
+    require(commit.returncode == 0, f"git commit failed in {folder.name}: {commit.stderr.strip()[:200]}")
+
+
 def run_playwright(args: argparse.Namespace, output: Path, run_root: Path, handshake: HandshakeInfo,
-                   workspaces: tuple[Path, Path], ticket: str) -> int:
+                   workspaces: tuple[Path, Path, Path], ticket: str) -> int:
     config = run_root / "playwright.live.config.ts"
     write_playwright_config(config, run_root, args.timeout_seconds)
     env = os.environ.copy()
@@ -214,12 +243,15 @@ def run_playwright(args: argparse.Namespace, output: Path, run_root: Path, hands
     env.update(
         HIVO_LIVE_OLLAMA_E2E="1", HIVO_LIVE_STUDIO_URL=f"http://127.0.0.1:{handshake.port}",
         HIVO_LIVE_BOOTSTRAP_TICKET=ticket, HIVO_LIVE_WORKSPACE_1=str(workspaces[0]),
-        HIVO_LIVE_WORKSPACE_2=str(workspaces[1]), HIVO_LIVE_OUTPUT_DIR=str(output),
+        HIVO_LIVE_WORKSPACE_2=str(workspaces[1]), HIVO_LIVE_WORKSPACE_3=str(workspaces[2]),
+        HIVO_LIVE_OUTPUT_DIR=str(output),
         HIVO_LIVE_TURN_TIMEOUT_MS=str(int(args.timeout_seconds * 1000)), HIVO_LIVE_MODEL=args.worker_model,
     )
     command = [shutil.which("npx") or "npx", "playwright", "test", "--config", str(config)]
     try:
-        return subprocess.run(command, cwd=STUDIO, env=env, timeout=2 * args.timeout_seconds + 600, check=False).returncode
+        return subprocess.run(
+            command, cwd=STUDIO, env=env, timeout=len(CASE_IDS) * args.timeout_seconds + 600, check=False,
+        ).returncode
     except subprocess.TimeoutExpired:
         return 124
 
@@ -282,9 +314,14 @@ def run_live(args: argparse.Namespace) -> int:
             if not args.skip_build:
                 build_studio()
             scratch = run_root / "scratch"
-            workspaces = (run_root / "case-1-workspace", run_root / "case-2-workspace")
+            workspaces = (
+                run_root / "case-1-workspace",
+                run_root / "case-2-workspace",
+                run_root / "case-3-workspace",
+            )
             for folder in (scratch, *workspaces):
                 folder.mkdir(parents=True, mode=0o700)
+            seed_git_workspace(workspaces[2])
             process, job, handshake = start_service(run_root / "state", run_root / "handshake.json",
                                                     service_environment(scratch, args.worker_model))
             service = (process, job)
@@ -303,12 +340,37 @@ def run_live(args: argparse.Namespace) -> int:
             for case in report["cases"].values():
                 if case["status"] == "passed":
                     # Independent re-read of the retained workspace artifacts and SQLite state.
-                    folder = workspaces[0] if case["case_id"] == CASE_IDS[0] else workspaces[1]
-                    hello = folder / "hello.html"
-                    digest = sha256(hello.read_bytes()).hexdigest() if hello.is_file() else None
-                    case["independent_file_check"] = {
-                        "hello_html_sha256": digest, "matches_gui_metrics": digest == case["hello_html"]["sha256"],
-                    }
+                    if case["case_id"] in CASE_IDS[:2]:
+                        folder = workspaces[0] if case["case_id"] == CASE_IDS[0] else workspaces[1]
+                        hello = folder / "hello.html"
+                        digest = sha256(hello.read_bytes()).hexdigest() if hello.is_file() else None
+                        case["independent_file_check"] = {
+                            "hello_html_sha256": digest, "matches_gui_metrics": digest == case["hello_html"]["sha256"],
+                        }
+                    else:
+                        folder = workspaces[2]
+                        readme = folder / "README.md"
+                        calc_core = folder / "calc_core.py"
+                        cli = folder / "cli.py"
+                        readme_sha = sha256(readme.read_bytes()).hexdigest() if readme.is_file() else None
+                        calc_sha = sha256(calc_core.read_bytes()).hexdigest() if calc_core.is_file() else None
+                        cli_sha = sha256(cli.read_bytes()).hexdigest() if cli.is_file() else None
+                        artifacts = case.get("swarm_artifacts", {})
+                        matches = (
+                            readme_sha is not None
+                            and readme_sha == case.get("seed_readme", {}).get("sha256")
+                            and calc_sha is not None
+                            and calc_sha == artifacts.get("calc_core.py", {}).get("sha256")
+                            and cli_sha is not None
+                            and cli_sha == artifacts.get("cli.py", {}).get("sha256")
+                            and len(case.get("screenshots", [])) == 11
+                        )
+                        case["independent_file_check"] = {
+                            "readme_sha256": readme_sha,
+                            "calc_core_py_sha256": calc_sha,
+                            "cli_py_sha256": cli_sha,
+                            "matches_gui_metrics": matches,
+                        }
                     case["screenshots_present"] = all((output / name).is_file() for name in case.get("screenshots", []))
                     if not (case["independent_file_check"]["matches_gui_metrics"] and case["screenshots_present"]
                             and case["console_error_count"] == 0 and case["page_error_count"] == 0):

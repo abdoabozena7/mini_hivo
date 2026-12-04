@@ -50,6 +50,38 @@ export function MessageMarkdown({
   );
 }
 
+const HEADING = /^(#{1,4})[ \t]+(\S.*)$/;
+const LIST_ITEM = /^\s*[-*]\s+/;
+
+function isTableRow(line: string | undefined): line is string {
+  return line?.trimStart().startsWith("|") ?? false;
+}
+
+function splitTableRow(row: string): string[] {
+  const line = row.trim();
+  const cells: string[] = [];
+  let cell = "";
+  let escaped = false;
+  for (const char of line.slice(1)) {
+    if (char === "|") {
+      if (escaped) cell = cell.slice(0, -1) + char;
+      else {
+        cells.push(cell.trim());
+        cell = "";
+      }
+    } else cell += char;
+    escaped = char === "\\" && !escaped;
+  }
+  if (cell || !cells.length) cells.push(cell.trim());
+  return cells;
+}
+
+function startsTable(lines: readonly string[], index: number): boolean {
+  const separator = lines[index + 1];
+  return isTableRow(lines[index]) && isTableRow(separator) &&
+    splitTableRow(separator).every((cell) => /^:?-{3,}:?$/.test(cell));
+}
+
 export function MarkdownTextBlock({
   block,
   workspacePath,
@@ -67,16 +99,14 @@ export function MarkdownTextBlock({
       index += 1;
       continue;
     }
-    if (/^\|.+\|$/.test(line) && block.lines[index + 1]?.includes("---")) {
-      const tableLines: string[] = [];
-      while (index < block.lines.length && /^\|.+\|$/.test(block.lines[index] ?? "")) {
-        tableLines.push(block.lines[index] ?? "");
-        index += 1;
-      }
-      nodes.push(renderMarkdownTable(tableLines, nodes.length, workspacePath, onOpenFileReference));
+    if (startsTable(block.lines, index)) {
+      const start = index;
+      index += 2;
+      while (isTableRow(block.lines[index])) index += 1;
+      nodes.push(renderMarkdownTable(block.lines.slice(start, index), nodes.length, workspacePath, onOpenFileReference));
       continue;
     }
-    const heading = line.match(/^(#{1,4})\s+(.+)$/);
+    const heading = line.match(HEADING);
     if (heading) {
       const level = heading[1]!.length;
       const content = renderInlineMarkdown(heading[2]!, workspacePath, onOpenFileReference);
@@ -84,10 +114,10 @@ export function MarkdownTextBlock({
       index += 1;
       continue;
     }
-    if (/^\s*[-*]\s+/.test(line)) {
+    if (LIST_ITEM.test(line)) {
       const items: string[] = [];
-      while (index < block.lines.length && /^\s*[-*]\s+/.test(block.lines[index] ?? "")) {
-        items.push((block.lines[index] ?? "").replace(/^\s*[-*]\s+/, ""));
+      while (index < block.lines.length && LIST_ITEM.test(block.lines[index] ?? "")) {
+        items.push((block.lines[index] ?? "").replace(LIST_ITEM, ""));
         index += 1;
       }
       nodes.push(
@@ -97,15 +127,12 @@ export function MarkdownTextBlock({
       );
       continue;
     }
-    const paragraph: string[] = [];
-    while (
-      index < block.lines.length &&
-      block.lines[index]?.trim() &&
-      !/^(#{1,4})\s+/.test(block.lines[index] ?? "") &&
-      !/^\s*[-*]\s+/.test(block.lines[index] ?? "") &&
-      !(/^\|.+\|$/.test(block.lines[index] ?? "") && block.lines[index + 1]?.includes("---"))
-    ) {
-      paragraph.push(block.lines[index] ?? "");
+    const paragraph = [line];
+    index += 1;
+    while (index < block.lines.length) {
+      const next = block.lines[index] ?? "";
+      if (!next.trim() || HEADING.test(next) || LIST_ITEM.test(next) || startsTable(block.lines, index)) break;
+      paragraph.push(next);
       index += 1;
     }
     nodes.push(<p key={nodes.length}>{renderInlineMarkdown(paragraph.join(" "), workspacePath, onOpenFileReference)}</p>);
@@ -118,6 +145,7 @@ export function parseMarkdownBlocks(text: string): MarkdownBlock[] {
   const blocks: MarkdownBlock[] = [];
   let textLines: string[] = [];
   let codeLanguage = "";
+  let fenceLength = 0;
   let codeLines: string[] | null = null;
   const flushText = () => {
     if (textLines.length) {
@@ -126,24 +154,19 @@ export function parseMarkdownBlocks(text: string): MarkdownBlock[] {
     }
   };
   for (const line of lines) {
-    const fence = line.match(/^```(\w+)?\s*$/);
-    if (fence) {
-      if (codeLines) {
+    const fence = /^ {0,3}`{3,}/.exec(line)?.[0];
+    const info = fence ? line.slice(fence.length).trim() : "";
+    if (codeLines) {
+      if (fence && !info && fence.trimStart().length >= fenceLength) {
         blocks.push({ type: "code", language: codeLanguage, content: codeLines.join("\n") });
         codeLines = null;
-        codeLanguage = "";
-      } else {
-        flushText();
-        codeLanguage = fence[1] ?? "";
-        codeLines = [];
-      }
-      continue;
-    }
-    if (codeLines) {
-      codeLines.push(line);
-    } else {
-      textLines.push(line);
-    }
+      } else codeLines.push(line);
+    } else if (fence && /^[\w+#.-]*$/.test(info)) {
+      flushText();
+      fenceLength = fence.trimStart().length;
+      codeLanguage = info;
+      codeLines = [];
+    } else textLines.push(line);
   }
   if (codeLines) blocks.push({ type: "code", language: codeLanguage, content: codeLines.join("\n") });
   flushText();
@@ -240,18 +263,16 @@ export function renderMarkdownTable(
   workspacePath: string,
   onOpenFileReference: (reference: FileReference) => void | Promise<void>
 ) {
-  const rows = lines
-    .filter((line) => !/^\|\s*-+/.test(line))
-    .map((line) => line.split("|").slice(1, -1).map((cell) => cell.trim()));
-  const [header, ...body] = rows;
+  const header = lines[0] ? splitTableRow(lines[0]) : [];
+  const body = lines.slice(2).map(splitTableRow);
   return (
     <div className="message-table-wrap" key={`table-${key}`}>
       <table>
-        {header ? <thead><tr>{header.map((cell, index) => <th key={`${index}-${cell}`}>{renderInlineMarkdown(cell, workspacePath, onOpenFileReference)}</th>)}</tr></thead> : null}
+        {header.length ? <thead><tr>{header.map((cell, index) => <th key={`${index}-${cell}`}>{renderInlineMarkdown(cell, workspacePath, onOpenFileReference)}</th>)}</tr></thead> : null}
         <tbody>
           {body.map((row, rowIndex) => (
             <tr key={`${rowIndex}-${row.join("|")}`}>
-              {row.map((cell, cellIndex) => <td key={`${cellIndex}-${cell}`}>{renderInlineMarkdown(cell, workspacePath, onOpenFileReference)}</td>)}
+              {header.map((_, cellIndex) => <td key={cellIndex}>{renderInlineMarkdown(row[cellIndex] ?? "", workspacePath, onOpenFileReference)}</td>)}
             </tr>
           ))}
         </tbody>

@@ -4,6 +4,7 @@ import type {
 } from "@hivo/protocol";
 import { declaredAccessPolicyForProfile, trustProfileFromAccessProfile } from "@hivo/protocol";
 import type { ChatMessage, FileDiffRecord, RoutingMode } from "../../protocol/types";
+import { isTerminalRunStatus } from "../../store/studioStore";
 import {
   AGENT_NAME, MAX_REASONING_SUMMARIES, NONE, buildContext, checkStatusOf, isFailedStatus, needsUser, plural, projectVerification,
   summaryText, taskPhase, unique,
@@ -42,12 +43,12 @@ export function selectProjectionInput(state: ProjectionState): ProjectionInput |
   };
 }
 
-/** The assistant text still streaming, or none once the canonical message with the same id has arrived. */
+/** The assistant draft disappears when the canonical message arrives or the run ends. */
 export function selectStreamingDraft(
-  state: Pick<ProjectionState, "activeSessionId" | "messages" | "streamingDraft" | "draftMessage">,
+  state: Pick<ProjectionState, "activeSessionId" | "messages" | "streamingDraft" | "draftMessage" | "runStatus">,
 ): StreamingDraft {
   const draft = state.streamingDraft;
-  if (!draft || (state.draftMessage && state.draftMessage.session_id !== state.activeSessionId)) return NO_STREAM;
+  if (!draft || isTerminalRunStatus(state.runStatus) || (state.draftMessage && state.draftMessage.session_id !== state.activeSessionId)) return NO_STREAM;
   if ((state.messages ?? NONE).some((message) => message.message_id === draft.messageId)) return NO_STREAM;
   return { streamingMessageId: draft.messageId, streamingText: draft.content };
 }
@@ -166,13 +167,14 @@ function projectPatchProposals(ctx: ProjectionContext): PatchProposal[] {
   for (const approval of ctx.pendingApprovals) {
     const kind = FILE_APPROVALS[approval.target_type];
     if (!kind) continue;
+    const targetFiles = approval.target_files ?? [];
     proposals.push({
       id: approval.approval_id,
       sessionId: ctx.sessionId,
-      title: approval.summary || `${kind.label} ${plural(approval.target_files.length, "file")}`,
+      title: approval.summary || `${kind.label} ${plural(targetFiles.length, "file")}`,
       summary: approval.summary,
       riskLevel: kind.risk,
-      filesChanged: approval.target_files.map((path) => ({ path, changeType: kind.changeType, explanation: kind.label })),
+      filesChanged: targetFiles.map((path) => ({ path, changeType: kind.changeType, explanation: kind.label })),
       unifiedDiff: "",
       requiresApproval: true,
       status: "proposed",

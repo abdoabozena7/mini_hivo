@@ -2,11 +2,12 @@
 
 import ast
 from collections import deque
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stderr
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import import_module
 from importlib.util import resolve_name
+import io
 import json
 import os
 from pathlib import Path
@@ -19,12 +20,17 @@ import threading
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import ANY, call, patch
+from unittest.mock import ANY, MagicMock, call, patch
 from uuid import uuid4
 
-from hivo.desktop.http_server import create_server
+from hivo.desktop import web_verifier
+from hivo.desktop.http_server import _Handler, create_server
+from hivo.desktop.intake_router import IntakeRouter
+from hivo.desktop.process_supervisor import ManagedServiceProcess
 from hivo.desktop.protocol import VerificationCheckRecord
-from hivo.desktop.runtime_service import MiniHivoDesktopService, ServiceError
+from hivo.desktop.python_verifier import CliCase, PythonBehavioralVerifier, PythonBehaviorSpec
+from hivo.desktop.runtime_service import MiniHivoDesktopService, ServiceError, _VisibleText
+from hivo.desktop.web_verifier import WebBehavioralVerifier
 from hivo.hybrid.local_swarm import run_local_swarm
 from hivo.hybrid.sandbox_verifier import LocalSubprocessSandboxExecutor
 from hivo.providers import ModelResponse
@@ -693,3 +699,258 @@ class OrchCodeBridgeTests(unittest.TestCase):
             self.assertEqual(probe.call_args_list, [call(local + "/api/tags", None, timeout=4),
                                                    call(cloud + "/models", headers, timeout=6),
                                                    call(cloud + "/models", headers), call(local + "/api/tags")])
+
+    def test_client_disconnects_close_silently_without_a_server_error_reply(self):
+        errors = io.StringIO()
+        with self._studio() as (service, wid), redirect_stderr(errors):
+            sid = service.create_session(wid)["session_id"]
+            for exc in (ConnectionAbortedError(10053, "aborted"), ConnectionResetError(10054, "reset"), BrokenPipeError()):
+                with self.subTest(exc=type(exc).__name__), patch.object(_Handler, "_dispatch", side_effect=exc):
+                    with self.assertRaises(ConnectionError):  # closed without a 500 reply
+                        self._request("GET", f"/api/sessions/{sid}")
+
+            original, raised = _Handler.end_headers, []
+
+            def abort_event_headers(handler):
+                if handler.path.endswith("/events") and not raised:
+                    raised.append(True)
+                    raise ConnectionAbortedError(10053, "aborted")
+                return original(handler)
+
+            with patch.object(_Handler, "end_headers", abort_event_headers):
+                with self.assertRaises(ConnectionError):
+                    self._request("GET", f"/api/sessions/{sid}/events")
+            self.assertEqual(raised, [True])
+
+            try:
+                raise ConnectionResetError(10054, "reset")
+            except ConnectionError:
+                self.server.handle_error(None, ("127.0.0.1", 1))
+            try:
+                raise TimeoutError("slow client")
+            except TimeoutError:
+                self.server.handle_error(None, ("127.0.0.1", 1))
+            self.assertEqual(errors.getvalue(), "")
+            try:
+                raise RuntimeError("genuine server bug")
+            except RuntimeError:
+                self.server.handle_error(None, ("127.0.0.1", 1))
+            self.assertIn("RuntimeError: genuine server bug", errors.getvalue())
+
+    def test_provider_settings_save_localhost_as_literal_loopback_and_reject_remote_hosts(self):
+        with self._studio() as (service, _):
+            for given in ("http://localhost:11434", "http://localhost:11434/", "HTTP://LOCALHOST:11434/"):
+                with self.subTest(given=given):
+                    saved = service.set_provider_settings({"ollama": {"base_url": given, "model": "fixture-coder"}})
+                    self.assertEqual(saved["ollama"]["base_url"], "http://127.0.0.1:11434")
+            before = service.get_provider_settings()
+            for bad in ("http://example.com:11434", "http://localhost", "http://localhost:11434/api",
+                        "http://localhost.evil.test:11434", "https://localhost:11434", "http://user@localhost:11434"):
+                with self.subTest(bad=bad), self.assertRaises((ServiceError, ValueError)):
+                    service.set_provider_settings({"ollama": {"base_url": bad, "model": "fixture-coder"}})
+            self.assertEqual(service.get_provider_settings(), before)
+
+    def test_cancelled_run_refuses_to_resume_or_accept_its_pending_answer(self):
+        class AskPlanner:
+            def chat_stream(self, messages, *, on_text_delta=None, **kwargs):
+                yield "Need a decision. "
+                return ModelResponse(tool_calls=({"id": uuid4().hex, "type": "function", "function": {
+                    "name": "ask_user", "arguments": {"question": "Which greeting?", "options": ["Hello", "Bye"]}}},),
+                    finish_reason="tool_calls")
+
+        def wait_for(service, sid, *statuses):
+            until = time.monotonic() + 20
+            while time.monotonic() < until:
+                run = service.get_session(sid)["run"]
+                if run and run["status"] in statuses:
+                    return run["status"]
+                time.sleep(0.025)
+            self.fail(f"run never reached {statuses}")
+
+        with self._studio(orchestrator_client_factory=lambda: AskPlanner()) as (service, wid):
+            sid = service.create_session(wid)["session_id"]
+            service.submit_turn(sid, {"message": "Create hello.html that displays Hello World.", "client_message_id": "c1"})
+            wait_for(service, sid, "waiting_clarification")
+            service.control(sid, "cancel")
+            for attempt in range(2):
+                with self.assertRaises(ServiceError) as refused:
+                    service.resolve_clarification(sid, {"answers": "Hello"})
+                self.assertEqual(refused.exception.status, 409)
+                if attempt == 0:
+                    self.assertEqual(wait_for(service, sid, "cancelled"), "cancelled")
+            with self.assertRaises(ServiceError) as resumed:
+                service.control(sid, "resume")
+            self.assertEqual(resumed.exception.status, 409)
+            self.assertFalse((self.workspace / "hello.html").exists())
+
+
+class DesktopEdgeCaseUnitTests(unittest.TestCase):
+    def setUp(self):
+        self.base = Path.cwd().resolve() / f".desktop-edgecase-{uuid4().hex}"
+        self.workspace = self.base / "workspace"
+        self.workspace.mkdir(parents=True)
+        self.addCleanup(shutil.rmtree, self.base, ignore_errors=True)
+
+    @staticmethod
+    def _visible(chunks):
+        emitted = []
+        text = _VisibleText(emitted.append)
+        for chunk in chunks:
+            text.feed(chunk)
+        text.flush()
+        return emitted
+
+    def test_visible_text_masks_credentials_split_across_chunks(self):
+        secret = "sk-abcdef1234567890XYZ"
+        for cut in range(len("sk-") + 1, len(secret)):
+            with self.subTest(cut=cut):
+                emitted = self._visible(["key ", secret[:cut], secret[cut:], " end"])
+                self.assertNotIn("abcdef", "".join(emitted))
+                self.assertEqual("".join(emitted), "key [REDACTED] end")
+        bearer = self._visible(["Authorization: Bear", "er tok-123456 \nnext"])
+        self.assertNotIn("tok-123456", "".join(bearer))
+        self.assertEqual(self._visible(["a task-", "list ok"]), ["a task-", "list ok"])  # "task-" is ordinary text, not a key
+
+    def test_visible_text_hides_think_tags_split_anywhere_and_keeps_literal_angle_brackets(self):
+        text = "Hello <think >secret reasoning</think >world"
+        for cut in range(1, len(text)):
+            with self.subTest(cut=cut):
+                joined = "".join(self._visible([text[:cut], text[cut:]]))
+                self.assertEqual(joined, "Hello world")
+        self.assertEqual("".join(self._visible(["a <", " b"])), "a < b")
+        self.assertEqual("".join(self._visible(["x <think", "> never closed"])), "x ")
+
+    def test_intake_folds_teh_marbuta_and_ignores_polite_or_scoping_prefixes(self):
+        router = IntakeRouter(workspace_id="w", session_id="s", run_id="r")
+        route = lambda prompt, policy="auto_safe": router.classify_and_compile_request(prompt, self.workspace, "auto", policy)
+        for spelling in ("اضافة ملف notes.txt", "اضافه ملف notes.txt", "من فضلك اضف ملف notes.txt"):
+            with self.subTest(spelling=spelling):
+                decision = route(spelling)
+                self.assertEqual((decision.blocked_reason, decision.allowed_mutation_files), (None, ("notes.txt",)))
+        self.assertEqual(route("اعمل قائمة مهام").blocked_reason, None)
+
+        (self.workspace / "app.js").write_text("old", encoding="utf-8")
+        (self.workspace / "style.css").write_text("old", encoding="utf-8")
+        attached = route("عدل وapp.js وstyle.css")
+        self.assertCountEqual(attached.allowed_mutation_files, ("app.js", "style.css"))
+        self.assertNotIn("وapp.js", attached.allowed_mutation_files)
+
+        # An edit phrased with "make" must stay an update, not a replacing creation.
+        self.assertIsNone(route("اعمل تعديلات علي app.js").approval_request)
+        self.assertEqual(route("اعمل app.js").approval_target_type, "overwrite")
+
+    def test_intake_recognises_the_action_after_a_leading_file_scope(self):
+        router = IntakeRouter(workspace_id="w", session_id="s", run_id="r")
+        (self.workspace / "app.py").write_text("old", encoding="utf-8")
+        for prompt in ("In app.py, add a greeting function", "in `app.py`: please fix the bug", "في app.py اضف دالة جديدة"):
+            with self.subTest(prompt=prompt):
+                decision = router.classify_and_compile_request(prompt, self.workspace)
+                self.assertEqual((decision.effective_mode, decision.blocked_reason), ("plan_first", None))
+                self.assertEqual(decision.allowed_mutation_files, ("app.py",))
+        for question in ("In app.py, what does main do?", "in app.py explain the loop"):
+            with self.subTest(question=question):
+                decision = router.classify_and_compile_request(question, self.workspace)
+                self.assertEqual((decision.effective_mode, decision.allowed_mutation_files), ("chat", ()))
+        deleting = router.classify_and_compile_request("In app.py, delete the file", self.workspace, "auto", "autopilot")
+        self.assertEqual(deleting.approval_target_type, "delete")
+        self.assertEqual((self.workspace / "app.py").read_text(encoding="utf-8"), "old")
+
+        typed = router.classify_and_compile_request(
+            "Create calc.py defining def add(a: int, b: int) -> int: return a + b", self.workspace, "swarm",
+        )
+        self.assertEqual((typed.blocked_reason, typed.allowed_mutation_files), (None, ("calc.py",)))
+        drive = router.classify_and_compile_request("Create C:escape.py", self.workspace, "single_file", "autopilot")
+        self.assertEqual(drive.blocked_reason, "PATH_OUTSIDE_WORKSPACE")
+
+    def test_web_verifier_closes_browser_before_server_and_ignores_teardown_errors(self):
+        events = []
+
+        @contextmanager
+        def tracked(name, value):
+            events.append(f"{name}:open")
+            try:
+                yield value
+            finally:
+                events.append(f"{name}:close")
+
+        (self.workspace / "index.html").write_text("<!doctype html><h1>Hi</h1>", encoding="utf-8")
+        verifier = WebBehavioralVerifier(self.workspace, timeout_ms=500)
+        with (
+            patch("hivo.desktop.web_verifier._serve_workspace", lambda root: tracked("server", "http://127.0.0.1:1")),
+            patch("hivo.desktop.web_verifier._headless_chromium", lambda timeout: tracked("browser", object())),
+            patch.object(WebBehavioralVerifier, "_run", lambda *args: events.append("run")),
+        ):
+            self.assertEqual(verifier.verify().status, "verified_passed")
+        self.assertEqual(events, ["server:open", "browser:open", "run", "browser:close", "server:close"])
+
+        browser = SimpleNamespace(close=lambda: (_ for _ in ()).throw(RuntimeError("driver already gone")))
+        playwright = SimpleNamespace(chromium=SimpleNamespace(launch=lambda **kwargs: browser))
+        manager = MagicMock()
+        manager.__enter__.return_value = playwright
+        with patch.dict(sys.modules, {"playwright.sync_api": SimpleNamespace(sync_playwright=lambda: manager)}):
+            with self.assertRaises(web_verifier._Failed):  # the verification outcome survives the broken close
+                with web_verifier._headless_chromium(500):
+                    raise web_verifier._Failed("page assertion failed")
+            with web_verifier._headless_chromium(500) as launched:
+                self.assertIs(launched, browser)
+
+        created = []
+
+        class RecordingServer(web_verifier.ThreadingHTTPServer):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.daemon_threads = False
+                created.append(self)
+
+        with patch.object(web_verifier, "ThreadingHTTPServer", RecordingServer):
+            with web_verifier._serve_workspace(self.workspace):
+                self.assertTrue(created[0].daemon_threads)
+
+    def test_python_verifier_cleanup_survives_read_only_files_and_locked_scratch(self):
+        (self.workspace / "tool.py").write_text("print('ok')\n", encoding="utf-8")
+        locked = self.workspace / "locked.txt"
+        locked.write_text("fixture", encoding="utf-8")
+        locked.chmod(stat.S_IREAD)
+        self.addCleanup(locked.chmod, stat.S_IREAD | stat.S_IWRITE)
+        spec = PythonBehaviorSpec(target_files=("tool.py",), entrypoint="tool.py",
+                                  valid_cases=(CliCase(label="runs", args=(), stdout_contains=("ok",)),))
+        scratch, real_mkdtemp = [], tempfile.mkdtemp
+
+        def recording_mkdtemp(*args, **kwargs):
+            scratch.append(Path(real_mkdtemp(*args, **kwargs)))
+            return str(scratch[-1])
+
+        with patch("hivo.desktop.python_verifier.tempfile.mkdtemp", recording_mkdtemp):
+            checks = PythonBehavioralVerifier().verify_python_project(self.workspace, spec)
+        self.assertEqual({check.check_id: check.status for check in checks}["python_cli_valid"], "verified_passed")
+        self.assertFalse(scratch[0].exists())
+
+        with patch("hivo.desktop.python_verifier.shutil.rmtree", side_effect=PermissionError(13, "in use")):
+            checks = PythonBehavioralVerifier().verify_python_project(self.workspace, spec)
+        self.assertEqual({check.check_id: check.status for check in checks}["python_cli_valid"], "verified_passed")
+        shutil.rmtree(scratch[-1] if len(scratch) > 1 else scratch[0], ignore_errors=True)
+
+    def test_process_supervisor_cleanup_never_masks_startup_failure(self):
+        app_data = self.base / "appdata"
+        service = ManagedServiceProcess(app_data_dir=app_data, cwd=self.base)
+        directory = app_data / ".studio-session-fixture"
+        directory.mkdir(parents=True)
+        readonly = directory / "handshake.json"
+        readonly.write_text("{}", encoding="utf-8")
+        readonly.chmod(stat.S_IREAD)
+        service._handshake_dir = directory
+        service.stop()
+        self.assertFalse(directory.exists())
+        self.assertIsNone(service._handshake_dir)
+
+        service = ManagedServiceProcess(app_data_dir=app_data, cwd=self.base)
+        with (
+            patch("hivo.desktop.process_supervisor.spawn_managed_process", side_effect=RuntimeError("spawn failed")),
+            patch("hivo.desktop.process_supervisor.shutil.rmtree", side_effect=PermissionError(13, "in use")),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "spawn failed"):
+                service.start()
+        self.assertIsNone(service.handshake)
+        self.assertIsNone(service._handshake_dir)
+        for leftover in app_data.glob(".studio-session-*"):
+            shutil.rmtree(leftover, ignore_errors=True)

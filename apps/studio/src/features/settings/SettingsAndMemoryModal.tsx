@@ -51,6 +51,7 @@ export interface SettingsAndMemoryModalProps {
   onSaveSettings: (settings: StudioModelSettingsUpdate) => Promise<void> | void;
   /** Stores the key in the secure vault; the component clears its copy right after the call. */
   onSaveApiKey: (preset: CloudPreset, apiKey: string) => Promise<void> | void;
+  onDeleteApiKey?: (preset: CloudPreset) => Promise<void> | void;
   workspace: WorkspaceRecord | null;
   approvalPolicy: ApprovalPolicy;
   onApprovalPolicyChange: (policy: ApprovalPolicy) => void;
@@ -237,7 +238,7 @@ function DoctorPanel(props: Pick<SettingsAndMemoryModalProps, "onRunDoctor" | "s
 }
 
 function ModelsPanel(props: SettingsAndMemoryModalProps): ReactElement {
-  const { settings, onSaveSettings, onSaveApiKey, workspace, approvalPolicy, onApprovalPolicyChange } = props;
+  const { settings, onSaveSettings, onSaveApiKey, onDeleteApiKey, workspace, approvalPolicy, onApprovalPolicyChange } = props;
   const [preset, setPreset] = useState(settings.cloud_preset);
   const [baseUrl, setBaseUrl] = useState(settings.ollama_base_url);
   const [workerModel, setWorkerModel] = useState(settings.worker_model);
@@ -255,6 +256,7 @@ function ModelsPanel(props: SettingsAndMemoryModalProps): ReactElement {
   const currentPreset = preset !== null && preset === settings.cloud_preset;
   const keySaved = preset !== null && !localOnly && (settings.keys_saved ?? []).includes(preset);
   const keyStatus = keySaved ? "saved in vault" : currentPreset && settings.cloud_configured ? "configured in runtime" : null;
+  const secretConfigured = keyStatus !== null;
   const urlValid = (() => {
     try {
       const url = new URL(baseUrl);
@@ -269,7 +271,8 @@ function ModelsPanel(props: SettingsAndMemoryModalProps): ReactElement {
     setBusy(true);
     setStatus(null);
     try {
-      await onSaveSettings({ cloud_preset: preset, ollama_base_url: baseUrl.trim(), worker_model: workerModel.trim() });
+      const ollama_base_url = baseUrl.trim().replace(/^http:\/\/localhost(?=:\d+(?:[/?#]|$))/i, "http://127.0.0.1");
+      await onSaveSettings({ cloud_preset: preset, ollama_base_url, worker_model: workerModel.trim() });
       setStatus("Settings saved.");
     } catch (err) {
       setStatus(`Could not save settings: ${errorMessage(err)}`);
@@ -290,6 +293,21 @@ function ModelsPanel(props: SettingsAndMemoryModalProps): ReactElement {
       setStatus(`${PRESET_LABEL[preset]} key saved to the secure vault.`);
     } catch (err) {
       setStatus(`Could not save key: ${errorMessage(err)}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const clearKey = async () => {
+    if (!onDeleteApiKey || !preset || localOnly || !keySaved || busy) return;
+    setBusy(true);
+    setStatus(null);
+    setApiKey("");
+    try {
+      await onDeleteApiKey(preset);
+      setStatus(`${PRESET_LABEL[preset]} key cleared from the secure vault.`);
+    } catch (err) {
+      setStatus(`Could not clear key: ${errorMessage(err)}`);
     } finally {
       setBusy(false);
     }
@@ -328,9 +346,16 @@ function ModelsPanel(props: SettingsAndMemoryModalProps): ReactElement {
                 onChange={(event) => setApiKey(event.target.value)}
               />
             </label>
-            <button type="button" className="smm-btn" disabled={busy || apiKey.trim() === ""} onClick={() => void saveKey()}>
-              Save key to vault
-            </button>
+            <div className="smm-row">
+              <button type="button" className="smm-btn" disabled={busy || apiKey.trim() === ""} onClick={() => void saveKey()}>
+                Save key to vault
+              </button>
+              {keySaved && onDeleteApiKey && (
+                <button type="button" className="smm-btn smm-btn-danger" disabled={busy} onClick={() => void clearKey()}>
+                  Clear saved key
+                </button>
+              )}
+            </div>
             <p className="smm-muted">Stored in the OS secure vault and never shown again.</p>
           </>
         )}
@@ -438,7 +463,7 @@ function MemoryPanel(props: SettingsAndMemoryModalProps): ReactElement {
               <div className="smm-row">
                 <strong dir="auto">{entry.title}</strong>
                 <span className="smm-badges">
-                  <span className="smm-badge">{entry.kind === "user_decision" ? "user_decision" : entry.verified ? "verified fact" : entry.kind}</span>
+                  <span className="smm-badge">{entry.source_type === "user_decision" || entry.kind === "user_decision" ? "user_decision" : entry.verified ? "verified fact" : entry.kind}</span>
                   <span className={`smm-badge ${entry.stale ? "smm-tone-warn" : "smm-tone-ok"}`}>
                     {entry.stale ? "Invalidated / Stale" : "Active"}
                   </span>

@@ -254,14 +254,22 @@ pub fn push_delete(conn: &RuntimeConnection, provider: &str) -> Result<(), Strin
     }
 }
 
-/// Pushes every stored key to a freshly started service; returns how many were accepted.
+/// Pushes every stored key to a freshly started service. A provider the service rejects does not
+/// stop the others; the error names the providers that failed, never their keys.
 pub fn push_all(vault: &Vault, conn: &RuntimeConnection) -> Result<usize, String> {
     let mut pushed = 0;
+    let mut failed = Vec::new();
     for (provider, key) in vault.resolve_all()? {
-        push_secret(conn, &provider, &key)?;
-        pushed += 1;
+        match push_secret(conn, &provider, &key) {
+            Ok(()) => pushed += 1,
+            Err(err) => failed.push(format!("{provider}: {err}")),
+        }
     }
-    Ok(pushed)
+    if failed.is_empty() {
+        Ok(pushed)
+    } else {
+        Err(format!("could not sync {} provider key(s) ({pushed} synced): {}", failed.len(), failed.join("; ")))
+    }
 }
 
 #[cfg(test)]
@@ -369,6 +377,55 @@ mod tests {
         assert!(request.starts_with("put /api/provider-secrets/openai http/1.1"), "{request}");
         assert!(request.contains("x-hivo-auth-token: tok-123"));
         assert!(request.contains(&format!("\"api_key\":\"{}\"", SECRET.to_ascii_lowercase())));
+    }
+
+    #[test]
+    fn push_all_continues_past_a_rejected_provider() {
+        use std::io::{Read, Write};
+        use std::time::{Duration, Instant};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let mut lines = Vec::new();
+            for status in ["500 Internal Server Error", "204 No Content"] {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(err) => panic!("server timed out waiting for secret push: {err}"),
+                    }
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut request = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !String::from_utf8_lossy(&request).contains("}") {
+                    let n = stream.read(&mut buf).unwrap();
+                    assert!(n > 0, "unexpected EOF reading secret push body");
+                    request.extend_from_slice(&buf[..n]);
+                }
+                stream.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).unwrap();
+                lines.push(String::from_utf8_lossy(&request).lines().next().unwrap().to_owned());
+            }
+            lines
+        });
+        let vault = temp_vault("vault-push-all");
+        vault.save("anthropic", "first-key-aaaa").unwrap();
+        vault.save("openai", SECRET).unwrap();
+        let conn = RuntimeConnection {
+            base_url: format!("http://127.0.0.1:{port}"),
+            auth_token: "tok-123".into(),
+            protocol_version: "1.0.0".into(),
+            pid: 1,
+        };
+        let err = push_all(&vault, &conn).unwrap_err();
+        let lines = server.join().unwrap();
+        assert!(lines[0].contains("/api/provider-secrets/anthropic") && lines[1].contains("/api/provider-secrets/openai"), "{lines:?}");
+        assert!(err.contains("anthropic") && err.contains("1 synced") && !err.contains(SECRET) && !err.contains("first-key-aaaa"), "{err}");
     }
 
     #[test]
