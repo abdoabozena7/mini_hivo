@@ -9,12 +9,12 @@ Before planning, diagnosing deeply, or editing files in any area below, you **MU
 | If your task touches... | MUST read first | Current-state architecture doc |
 | :--- | :--- | :--- |
 | `hivo/tools/`, `tests/test_tools_*` | [dev_rules/tool_rules.md](dev_rules/tool_rules.md) | [docs/TOOLS_ARCHITECTURE.md](docs/TOOLS_ARCHITECTURE.md) |
-| `hivo/providers/`, `hivo/hybrid/`, `scripts/*hybrid*` | [dev_rules/orchestration_rules.md](dev_rules/orchestration_rules.md) | [docs/ORCHESTRATION_ARCHITECTURE.md](docs/ORCHESTRATION_ARCHITECTURE.md), [docs/HYBRID_MODEL_STRATEGY.md](docs/HYBRID_MODEL_STRATEGY.md) |
+| `hivo/providers/`, `hivo/hybrid/`, `hivo/app_core/`, `hivo/tui/`, `hivo/desktop/`, `apps/studio/`, `tests/test_app_core_*`, `scripts/*hybrid*` | [dev_rules/orchestration_rules.md](dev_rules/orchestration_rules.md) | [docs/ORCHESTRATION_ARCHITECTURE.md](docs/ORCHESTRATION_ARCHITECTURE.md), [docs/APP_CORE_ARCHITECTURE.md](docs/APP_CORE_ARCHITECTURE.md), [docs/TUI_ARCHITECTURE.md](docs/TUI_ARCHITECTURE.md), [docs/HYBRID_MODEL_STRATEGY.md](docs/HYBRID_MODEL_STRATEGY.md) |
 | `scripts/*swebench*`, `scripts/*bench*`, `scripts/*eval*`, `hivo/benchmarks/`, `tests/test_benchmark_*`, `docs/BENCHMARK*`, `Type: experiment` worklogs | [dev_rules/benchmarking_rules.md](dev_rules/benchmarking_rules.md) | [docs/BENCHMARKING_ARCHITECTURE.md](docs/BENCHMARKING_ARCHITECTURE.md), [docs/BENCHMARK_SCORECARD.md](docs/BENCHMARK_SCORECARD.md) |
 | `docs/`, `docs/worklogs/`, PRs, findings | [dev_rules/documentation_rules.md](dev_rules/documentation_rules.md) | [docs/worklogs/INDEX.md](docs/worklogs/INDEX.md) *(newest-first team radar)* |
 | `dev_rules/`, `AGENTS.md`, `CLAUDE.md`, `**/AGENTS.md` | **LOCKED (READ-ONLY)** — see Hard Rule Lock below + [dev_rules/how_to_make_rules.md](dev_rules/how_to_make_rules.md) | — |
 
-> **Active v2 Scope & Retired Historical Archives:** **Mini Hivo is v2-only** (`hivo/tools/`, `hivo/providers/`, `hivo/hybrid/`, `hivo/benchmarks/`). The retired **v1 single-model prototype** (`mini.py`, `SingleModelPolicy`, legacy `scripts/experiment1–22`, [docs/PROJECT_GOAL.md](docs/PROJECT_GOAL.md), [docs/AGENT_ARCHITECTURE.md](docs/AGENT_ARCHITECTURE.md)), `reports/`, and `updates/` are **read-only historical archives only — never used for active development, execution, or new experiments.**
+> **Active v2 Scope & Retired Historical Archives:** **Mini Hivo is v2-only** (`hivo/tools/`, `hivo/providers/`, `hivo/hybrid/`, `hivo/app_core/`, `hivo/tui/`, `hivo/desktop/`, `hivo/benchmarks/`). The retired **v1 single-model prototype** (`mini.py`, `SingleModelPolicy`, legacy `scripts/experiment1–22`, [docs/PROJECT_GOAL.md](docs/PROJECT_GOAL.md), [docs/AGENT_ARCHITECTURE.md](docs/AGENT_ARCHITECTURE.md)), `reports/`, and `updates/` are **read-only historical archives only — never used for active development, execution, or new experiments.**
 
 ## Hard Rule Lock — PROPOSE ONLY, NEVER AUTO-EDIT RULES
 
