@@ -117,7 +117,7 @@ def discover_v2_test_modules(
     if run_all or tools:
         patterns.append("test_tools_*.py")
     if run_all or orchestration:
-        patterns.extend(["test_providers*.py", "test_hybrid_*.py", "test_tui_*.py"])
+        patterns.extend(["test_providers*.py", "test_hybrid_*.py", "test_tui_*.py", "test_app_core_*.py"])
     if tui:
         patterns.append("test_tui_*.py")
     if run_all or benchmarks:

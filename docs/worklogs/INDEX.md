@@ -35,7 +35,7 @@ Accumulated small code fixes, minor refactors, and typo fixes logged as 1-line r
 
 | Date | Author | Area | Tier 1 Change | Verification | PR / Commit | Log |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| *(no Tier 1 entries yet)* | — | — | Append 1 row to `docs/worklogs/<person>/LOG.md` and run `update_worklog_index.py` | — | — | — |
+| `2026-12-04` | Abozena | `hivo/app_core/`, `hivo/tui/`, `dev_rules/` | Extract surface-agnostic `hivo/app_core/` (redaction, endpoints, paths, sessions, telemetry), wire `hivo/tui/` (`/retry`, auto-titling, mid-run `ask_user`), and add `dev_rules/orchestration_rules.md` §7 + AST parity gate. | python scripts/check.py` (offline suite + `tests/test_app_core_parity.py`) | main | [LOG.md](abozena/LOG.md) |
 
 ---
 
@@ -53,7 +53,7 @@ Coding agents and feature PRs must **never** auto-edit `dev_rules/*.md`, `AGENTS
 
 | Contributor | Folder | Tier 2 Dossiers | Tier 1 Quick Log | Latest Tier 2 Entry |
 | :--- | :--- | :---: | :---: | :--- |
-| Abozena | [`abozena/`](abozena/) | `5` | [`0`](abozena/LOG.md) | `2026-12-03` — [v2 Engine Refactor, Structured Traces & Live Interactive TUI](abozena/2026-12-03_v2-engine-refactor-and-live-tui/REPORT.md) |
+| Abozena | [`abozena/`](abozena/) | `5` | [`1`](abozena/LOG.md) | `2026-12-03` — [v2 Engine Refactor, Structured Traces & Live Interactive TUI](abozena/2026-12-03_v2-engine-refactor-and-live-tui/REPORT.md) |
 | Ahmed | [`ahmed/`](ahmed/) | `0` | [`0`](ahmed/LOG.md) | — |
 | Codex | [`codex/`](codex/) | `1` | [`0`](codex/LOG.md) | `2026-12-01` — [Isolate the offline check from inherited Git overrides](codex/2026-12-01_offline-git-config/REPORT.md) |
 | Fatma | [`fatma/`](fatma/) | `0` | [`0`](fatma/LOG.md) | — |

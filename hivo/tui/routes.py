@@ -12,20 +12,26 @@ from threading import Event
 from typing import Any, Literal
 from uuid import uuid4
 
+from hivo.app_core.sessions import ChatTurnPair, build_readonly_chat_messages
 from hivo.hybrid import HybridAgentRunner, HybridRunConfig, run_local_swarm
 from hivo.hybrid.local import CandidateCheck, run_local_task
 from hivo.providers import (
     EndpointConfig, ModelClient, ProviderError, ProviderStreamInterruptedError, create_client, ollama_worker,
 )
 
-from .config import TuiConfig, cloud_endpoint, cloud_key_present, resolve_target_path, state_path
+from .config import (
+    TuiConfig, cloud_endpoint, cloud_key_present, normalize_target_file, resolve_target_path, state_path,
+)
 from .safety import redact_data
 
 RouteStatus = Literal["completed", "failed", "cancelled", "blocked"]
 EventCallback = Callable[[str, dict[str, Any]], None]
 TextCallback = Callable[[str], None]
+UserPrompter = Callable[[str, Sequence[str]], str | None]
 _MISSING_TARGET = "Set a target file first: /mode single_file <relative/path.py> or pass --target-file."
+_TARGET_QUESTION = "Which workspace-relative file should single_file mode create or edit?"
 _HYBRID_SETUP = "Choose --cloud-provider and set its API key, or pass --local-orchestrator."
+_HYBRID_NEEDS_INPUT = "Hybrid run needs additional input or setup."
 _SNAPSHOT_SKIP_DIRS = {
     ".git", ".env", ".ssh", ".aws", "node_modules", ".venv", "venv",
     "__pycache__", "target", "dist", "output", ".mypy_cache", ".pytest_cache",
@@ -56,6 +62,7 @@ class _Run:
     event_callback: EventCallback | None
     on_text_delta: TextCallback | None
     prior_messages: Sequence[dict[str, str]] = ()
+    user_prompter: UserPrompter | None = None
     events: list[dict[str, Any]] = field(default_factory=list)
     deltas: list[str] = field(default_factory=list)
     _interrupt_delivered: bool = field(default=False, init=False)
@@ -93,11 +100,12 @@ class Route:
     def run(
         self, prompt: str, *, turn_id: str | None = None, cancel_event: Event | None = None,
         event_callback: EventCallback | None = None, on_text_delta: TextCallback | None = None,
-        prior_messages: Sequence[dict[str, str]] = (),
+        prior_messages: Sequence[dict[str, str]] = (), user_prompter: UserPrompter | None = None,
     ) -> RouteResult:
         run = _Run(
             turn_id or uuid4().hex, cancel_event if cancel_event is not None else Event(),
             event_callback, on_text_delta, prior_messages if self.config.mode == "chat" else (),
+            user_prompter=user_prompter,
         )
         try:
             if run.cancel.is_set():
@@ -167,6 +175,18 @@ def _diff(path: str, before: bytes | None, after: bytes | None) -> str:
     return (formatted or b"--- " + left + b"\n+++ " + right + b"\n").decode("utf-8", errors="backslashreplace")
 
 
+def _completed_pairs(messages: Sequence[Mapping[str, Any]]) -> list[ChatTurnPair]:
+    """Pair each user message with the assistant reply that directly follows it; every other role is dropped."""
+    turns = [
+        (message["role"], message["content"]) for message in messages
+        if message.get("role") in {"user", "assistant"} and isinstance(message.get("content"), str)
+    ]
+    return [
+        ChatTurnPair(prompt, response) for (role, prompt), (reply_role, response) in zip(turns, turns[1:])
+        if role == "user" and reply_role == "assistant"
+    ]
+
+
 class ChatRoute(Route):
     def __init__(
         self, config: TuiConfig, *, client_factory: Callable[[EndpointConfig], ModelClient] | None = None,
@@ -177,11 +197,7 @@ class ChatRoute(Route):
     def _execute(self, prompt: str, run: _Run) -> RouteResult:
         endpoint = ollama_worker(model=self.config.model, base_url=self.config.base_url, think=False)
         client = (self.client_factory or create_client)(endpoint)
-        messages = [
-            {"role": message["role"], "content": message["content"]}
-            for message in run.prior_messages if message.get("role") in {"user", "assistant"} and "content" in message
-        ]
-        messages.append({"role": "user", "content": prompt})
+        messages = build_readonly_chat_messages(_completed_pairs(run.prior_messages), prompt)
         response = client.chat_stream(messages, on_text_delta=run.text, cancel_event=run.cancel)
         if run.cancel.is_set():
             return RouteResult("cancelled", "Cancelled.", "".join(run.deltas))
@@ -194,10 +210,14 @@ class SingleFileRoute(Route):
         self.check = check
 
     def _execute(self, prompt: str, run: _Run) -> RouteResult:
+        root = self.config.workspace_root
         name = self.config.target_file
+        if name is None and run.user_prompter is not None:
+            answer = run.user_prompter(_TARGET_QUESTION, ())
+            answer = answer.strip() if isinstance(answer, str) else ""
+            name = normalize_target_file(root, answer) if answer else None
         if name is None:
             return RouteResult("blocked", _MISSING_TARGET)
-        root = self.config.workspace_root
         before = _file_bytes(resolve_target_path(root, name))
         result = run_local_task(
             root, prompt, target_file=name, model=self.config.model, base_url=self.config.base_url,
@@ -218,6 +238,16 @@ class SingleFileRoute(Route):
         )
 
 
+def _needs_input_summary(pending: Any) -> str:
+    """Quote the unanswered clarification exactly, so a headless caller knows what the agent asked."""
+    question = pending.get("question") if isinstance(pending, Mapping) else None
+    if not isinstance(question, str) or not question.strip():
+        return _HYBRID_NEEDS_INPUT
+    options = pending.get("options")
+    labels = [option for option in options if isinstance(option, str)] if isinstance(options, (list, tuple)) else []
+    return f"Hybrid run needs your answer: {question.strip()}" + (f" Options: {' | '.join(labels)}" if labels else "")
+
+
 class HybridRoute(Route):
     def _execute(self, prompt: str, run: _Run) -> RouteResult:
         config = self.config
@@ -231,10 +261,12 @@ class HybridRoute(Route):
         else:
             return RouteResult("blocked", _HYBRID_SETUP)
 
+        # Without a prompter the engine omits ask_user, so a headless run never waits for an answer.
+        prompter = {"user_prompter": run.user_prompter} if run.user_prompter is not None else {}
         runner = HybridAgentRunner(
             config.workspace_root,
             HybridRunConfig(orchestrator=orchestrator, worker=worker, include_run_command=False),
-            event_callback=run.emit, scratch_dir=state_path(config.state_dir, "scratch", run.turn_id),
+            event_callback=run.emit, scratch_dir=state_path(config.state_dir, "scratch", run.turn_id), **prompter,
         )
         result = runner.run(prompt, **_supported_kwargs(runner.run, cancel_event=run.cancel))
         run.collect_trace(result)
@@ -246,7 +278,7 @@ class HybridRoute(Route):
         elif result.status == "cancelled":
             status, summary = "cancelled", "Cancelled."
         elif result.status in {"blocked", "clarification_required"}:
-            status, summary = "blocked", "Hybrid run needs additional input or setup."
+            status, summary = "blocked", _needs_input_summary(getattr(result, "pending_clarification", None))
         else:
             status, summary = "failed", "Hybrid run did not complete successfully."
         diffs = [worker_report.unified_diff for worker_report in result.worker_runs if worker_report.unified_diff]
