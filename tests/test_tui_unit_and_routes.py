@@ -10,6 +10,7 @@ import io
 import json
 import os
 from pathlib import Path
+import sqlite3
 from tempfile import TemporaryDirectory
 from threading import Event
 from types import SimpleNamespace
@@ -21,7 +22,7 @@ from hivo.tui import cli
 from hivo.tui.config import TuiConfig, resolve_state_dir
 from hivo.tui.controller import TuiController
 from hivo.tui.doctor import run_doctor
-from hivo.tui.routes import ChatRoute, HybridRoute, SingleFileRoute, SwarmRoute
+from hivo.tui.routes import ChatRoute, HybridRoute, RouteResult, SingleFileRoute, SwarmRoute
 from hivo.tui.safety import compact_line, escape_terminal_text
 from hivo.tui.session_store import SqliteSessionStore
 from hivo.tui.trace_sink import JsonlTraceSink
@@ -92,6 +93,11 @@ class SafetyAndStateTests(TuiFixture):
         with self.assertRaises(FrozenInstanceError):
             config.mode = "swarm"
 
+    def test_config_rejects_quote_only_and_control_character_model_tags(self):
+        for model in ('"', "'", '""', "''", "coder:\x00local", "coder:local\x7f"):
+            with self.subTest(model=model), self.assertRaises(ValueError):
+                self.config(model=model)
+
     def test_terminal_escapes_control_sequences_and_limits_compact_lines(self):
         self.assertEqual(
             escape_terminal_text("\tgo\n\x1b[2J\r\x9b\u202e\u2069\ud800"),
@@ -135,13 +141,17 @@ class SafetyAndStateTests(TuiFixture):
 
     def test_store_resolves_exact_id_unique_prefix_and_casefolded_name(self):
         ids = ["abcd0" + "0" * 27, "abcd1" + "1" * 27, "efab2" + "2" * 27]
-        with SqliteSessionStore(self.state) as store:
+        with (
+            patch("hivo.tui.session_store.sqlite3.connect", wraps=sqlite3.connect) as connect,
+            SqliteSessionStore(self.state) as store,
+        ):
+            connect.assert_called_once_with(store.path, timeout=5.0)
             with patch("hivo.tui.session_store.uuid4", side_effect=[SimpleNamespace(hex=id_) for id_ in ids]):
                 first = store.create_session(self.workspace, name="Straße")
                 second = store.create_session(self.workspace, name="Other")
                 store.create_session(self.workspace, name="another")
             self.assertTrue(store.path.is_file())
-            for pragma, expected in (("journal_mode", "wal"), ("synchronous", 2), ("foreign_keys", 1)):
+            for pragma, expected in (("journal_mode", "wal"), ("synchronous", 2), ("foreign_keys", 1), ("busy_timeout", 5000)):
                 self.assertEqual(store._db.execute("PRAGMA " + pragma).fetchone()[0], expected)
             self.assertEqual(store.resolve_session(first.session_id), first)
             self.assertEqual(store.resolve_session(second.session_id[:5]), second)
@@ -153,6 +163,26 @@ class SafetyAndStateTests(TuiFixture):
             store.rename_session(second.session_id, "STRASSE")
             with self.assertRaisesRegex(ValueError, "Ambiguous"):
                 store.resolve_session("straße")
+
+    def test_store_releases_failed_finish_lock_but_keeps_live_lock_for_invalid_status(self):
+        with SqliteSessionStore(self.state) as store:
+            session = store.create_session(self.workspace)
+            turn = store.start_turn(session.session_id, "Do not save a partial outcome.")
+            with self.assertRaisesRegex(ValueError, "terminal route status"):
+                store.finish_turn(turn.turn_id, status="running", summary="Invalid")
+            with SqliteSessionStore(self.state) as second:
+                self.assertEqual(second.get_turn(turn.turn_id).status, "running")
+
+            store._db.execute("""
+                CREATE TRIGGER reject_finish BEFORE UPDATE ON turns
+                WHEN NEW.status = 'completed' BEGIN SELECT RAISE(ABORT, 'outcome refused'); END
+            """)
+            with self.assertRaisesRegex(sqlite3.IntegrityError, "outcome refused"):
+                store.finish_turn(turn.turn_id, status="completed", summary="Not saved", response_text="partial")
+            self.assertFalse((self.state / "locks" / f"{turn.turn_id}.lock").exists())
+            with SqliteSessionStore(self.state) as reopened:
+                recovered = reopened.get_turn(turn.turn_id)
+                self.assertEqual((recovered.status, recovered.response_text), ("interrupted", ""))
 
     def test_startup_marks_interrupted_turn_and_never_uses_saved_route_as_authority(self):
         with SqliteSessionStore(self.state) as store:
@@ -195,10 +225,21 @@ class RouteTests(TuiFixture):
         config = self.config()
         factory = Mock(side_effect=lambda endpoint: create_client(endpoint, stream_transport=transport))
         route = ChatRoute(config, client_factory=factory)
-        result = route.run("fresh prompt", cancel_event=cancel, on_text_delta=received.append)
+        result = route.run(
+            "fresh prompt", cancel_event=cancel, on_text_delta=received.append,
+            prior_messages=(
+                {"role": "user", "content": "earlier question"},
+                {"role": "assistant", "content": "earlier answer", "tool_calls": "not conversation text"},
+                {"role": "system", "content": "not conversation text"},
+            ),
+        )
         self.assertEqual((result.status, result.response_text, result.streamed_chunks), ("completed", "Hello world", 2))
         self.assertEqual(received, ["Hello ", "world"])
-        self.assertEqual(requests[0][1]["messages"], [{"role": "user", "content": "fresh prompt"}])
+        self.assertEqual(requests[0][1]["messages"], [
+            {"role": "user", "content": "earlier question"},
+            {"role": "assistant", "content": "earlier answer"},
+            {"role": "user", "content": "fresh prompt"},
+        ])
         self.assertNotIn("tools", requests[0][1])
         self.assertFalse(factory.call_args.args[0].think)
         self.assertEqual(result.changed_files, [])
@@ -273,6 +314,60 @@ class RouteTests(TuiFixture):
             refused = SingleFileRoute(config).run("cannot verify")
         self.assertEqual((refused.status, refused.error, refused.changed_files), ("failed", "No digest", []))
 
+    def test_single_file_cancel_after_write_rolls_back_new_source_draft(self):
+        target = self.workspace / "cancelled.py"
+        candidate = b"print(17)\n"
+        client = SimpleNamespace(chat=Mock(return_value=ModelResponse(
+            content=f"```python\n{candidate.decode('utf-8')}```", finish_reason="stop",
+        )))
+        token, observed = Event(), []
+
+        def progress(event, data):
+            if event == "worker_tool" and data["tool"] == "write_file" and data["ok"]:
+                observed.append(target.read_bytes())
+                token.set()
+
+        route = SingleFileRoute(self.config(mode="single_file", target_file=target.name))
+        with patch("hivo.hybrid.local.create_client", return_value=client):
+            result = route.run("Write a program that prints 17.", cancel_event=token, event_callback=progress)
+        self.assertEqual(observed, [candidate])
+        self.assertEqual((result.status, result.changed_files, result.unified_diff), ("cancelled", [], ""))
+        self.assertFalse(target.exists())
+        client.chat.assert_called_once()
+
+    def test_hybrid_cancel_after_worker_write_restores_exact_original_and_skips_next_model_turn(self):
+        target = self.workspace / "label.txt"
+        original = b"old label\r\n"
+        target.write_bytes(original)
+
+        def tool_reply(name, arguments):
+            return ModelResponse(finish_reason="tool_calls", tool_calls=(
+                {"id": name, "function": {"name": name, "arguments": arguments}},
+            ))
+
+        done = ModelResponse(content="Done.", finish_reason="stop")
+        orchestrator = SimpleNamespace(chat=Mock(side_effect=[
+            tool_reply("dispatch_worker", {"task": "Replace the label.", "target_files": [target.name]}), done,
+        ]))
+        worker = SimpleNamespace(chat=Mock(side_effect=[
+            tool_reply("write_file", {"path": target.name, "content": "new label\n", "overwrite": True}), done,
+        ]))
+        token, observed = Event(), []
+
+        def progress(event, data):
+            if event == "worker_tool" and data["tool"] == "write_file" and data["ok"]:
+                observed.append(target.read_bytes())
+                token.set()
+
+        route = HybridRoute(self.config(mode="hybrid", local_orchestrator=True))
+        with patch("hivo.hybrid.runner.create_client", side_effect=[orchestrator, worker]):
+            result = route.run("Update the label.", cancel_event=token, event_callback=progress)
+        self.assertEqual(observed, [b"new label\r\n"])
+        self.assertEqual((result.status, result.changed_files, result.unified_diff), ("cancelled", [], ""))
+        self.assertEqual(target.read_bytes(), original)
+        orchestrator.chat.assert_called_once()
+        worker.chat.assert_called_once()
+
     def test_hybrid_requires_explicit_setup_and_wires_scratch_events_and_worker_diffs(self):
         config = self.config(mode="hybrid")
         with patch("hivo.tui.routes.HybridAgentRunner") as runner, patch.dict(os.environ, {"GROQ_API_KEY": ""}):
@@ -303,6 +398,22 @@ class RouteTests(TuiFixture):
         self.assertEqual((result.status, result.changed_files, result.unified_diff), ("completed", ["app.py"], "+new\n"))
         self.assertIn("not independently verified", result.summary)
         self.assertEqual(result.progress_events, [{"event": "worker_turn", "dispatch_index": 1}])
+
+    def test_swarm_cancel_in_stage_callback_stops_planner_and_closes_client(self):
+        token = Event()
+        client = SimpleNamespace(chat=Mock(side_effect=ProviderError("Unexpected planner call")), close=Mock())
+
+        def progress(event, data):
+            if event == "stage_started" and data["node_id"] == "swarm:planner":
+                token.set()
+
+        route = SwarmRoute(self.config(mode="swarm"))
+        with patch("hivo.hybrid.local_swarm.create_client", return_value=client):
+            result = route.run("Build a local project.", cancel_event=token, event_callback=progress)
+        self.assertEqual((result.status, result.changed_files), ("cancelled", []))
+        self.assertEqual(list(self.workspace.iterdir()), [])
+        client.chat.assert_not_called()
+        client.close.assert_called_once_with()
 
     def test_swarm_receipt_diffs_installed_files_only_and_does_not_read_secrets(self):
         app = self.workspace / "app.py"
@@ -405,6 +516,54 @@ class ControllerAndCliTests(TuiFixture):
             with self.subTest(expected=expected):
                 self.assertIn(expected, output.getvalue())
 
+    def test_switching_modes_discards_stale_single_file_target(self):
+        with SqliteSessionStore(self.state) as store:
+            controller = TuiController(self.config(), store, PlainTuiView(io.StringIO()))
+            session = controller.initialize_session()
+            for mode in ("chat", "hybrid", "swarm"):
+                with self.subTest(mode=mode):
+                    target = f"{mode} target.py"
+                    controller.handle_input(f'/mode single_file "{target}"')
+                    self.assertEqual(controller.config.target_file, target)
+                    (self.workspace / target).mkdir()  # No longer a valid file target.
+                    controller.handle_input(f"/mode {mode}")
+                    self.assertEqual((controller.config.mode, controller.config.target_file), (mode, None))
+                    self.assertEqual(store.get_session(session.session_id).mode, mode)
+                    controller.handle_input("/mode single_file")
+                    self.assertIsNone(controller.config.target_file)
+
+    def test_model_command_unquotes_tags_and_rejects_empty_or_control_values(self):
+        with SqliteSessionStore(self.state) as store:
+            controller = TuiController(self.config(), store, PlainTuiView(io.StringIO()))
+            session = controller.initialize_session()
+            cases = (
+                ('"coder:double"', "coder:double"), ("'coder:single'", "coder:single"),
+                ('""', None), ("''", None), ('"\'\'"', None),
+                ("coder:\x00local", None), ("coder:local\x7f", None), ("coder:local\t", None),
+                ("\nother:tag", None),
+            )
+            for argument, expected in cases:
+                with self.subTest(argument=argument):
+                    before = store.get_session(session.session_id)
+                    controller.handle_input(f"/model {argument}")
+                    self.assertEqual(controller.config.model, expected or before.model)
+                    saved = store.get_session(session.session_id)
+                    self.assertEqual(saved.model, expected or before.model)
+                    if expected is None:
+                        self.assertEqual(saved, before)
+
+    def test_rename_rejects_control_characters_without_changing_session(self):
+        output = io.StringIO()
+        with SqliteSessionStore(self.state) as store:
+            controller = TuiController(self.config(), store, PlainTuiView(output))
+            session = controller.initialize_session(name="Original session")
+            for name in ("embedded\ttab", "trailing\n", "\tleading", "escape\x1bcode", "delete\x7f"):
+                with self.subTest(name=name):
+                    controller.handle_input(f"/rename {name}")
+                    self.assertEqual(controller.session, session)
+                    self.assertEqual(store.get_session(session.session_id), session)
+        self.assertIn("Session name must not contain control characters", output.getvalue())
+
     def test_refused_json_report_path_runs_neither_model_nor_store(self):
         report = self.workspace / "report.json"
         report.write_bytes(b"workspace sentinel\n")
@@ -440,6 +599,100 @@ class ControllerAndCliTests(TuiFixture):
         self.assertEqual(list(self.state.iterdir()), [])
         self.assertEqual(list(self.workspace.iterdir()), [])
 
+    def test_doctor_fails_for_missing_route_specific_setup(self):
+        cases = (
+            (("hybrid",), "Hybrid mode requires --cloud-provider or --local-orchestrator."),
+            (("hybrid", "--local-orchestrator"), None),
+            (("single_file",), "Single-file mode requires --target-file."),
+            (("single_file", "--target-file", "ready.py"), None),
+        )
+        with patch("hivo.tui.cli.run_doctor", side_effect=lambda config: run_doctor(
+            config, probe_fn=lambda _: {"model_present": True},
+        )):
+            for args, hint in cases:
+                with self.subTest(args=args):
+                    code, out, err = self.run_cli("--doctor", "--json-report", "-", "--mode", *args)
+                    report = json.loads(out)
+                    self.assertEqual((code, report["ok"], report["model_present"]), (2 if hint else 0, not hint, True))
+                    if hint:
+                        self.assertIn(hint, report["messages"])
+                        self.assertIn(hint, err)
+        self.assertEqual(list(self.workspace.iterdir()), [])
+        self.assertEqual(list(self.state.iterdir()), [])
+
+    def test_chat_memory_filters_current_session_and_keeps_six_latest_eligible_pairs(self):
+        stream = Mock(return_value=SimpleNamespace(content="Answer to current prompt"))
+        with SqliteSessionStore(self.state) as store:
+            controller = TuiController(self.config(), store, PlainTuiView(io.StringIO()))
+            session = controller.initialize_session()
+            for index in range(8):
+                turn = store.start_turn(session.session_id, f"Question {index}")
+                store.finish_turn(turn.turn_id, status="completed", summary="Done", response_text=f"Answer {index}")
+            for mode, status, response in (
+                ("chat", "failed", "Failed response"), ("chat", "completed", " \t\n"),
+                ("hybrid", "completed", "Hybrid result"), ("single_file", "completed", "Worker result"),
+                ("swarm", "completed", "Swarm result"),
+            ):
+                turn = store.start_turn(session.session_id, "Ineligible prompt", mode=mode)
+                store.finish_turn(turn.turn_id, status=status, summary="Excluded", response_text=response)
+            other = store.create_session(self.workspace)
+            turn = store.start_turn(other.session_id, "Other session prompt")
+            store.finish_turn(turn.turn_id, status="completed", summary="Done", response_text="Other session answer")
+            with (
+                patch.object(store, "history", wraps=store.history) as history,
+                patch("hivo.tui.routes.create_client", return_value=SimpleNamespace(chat_stream=stream)),
+            ):
+                result = controller.execute_prompt("Current prompt")
+        self.assertEqual(result.status, "completed")
+        history.assert_called_once_with(session.session_id, limit=12)
+        expected = [
+            message for index in range(2, 8) for message in (
+                {"role": "user", "content": f"Question {index}"}, {"role": "assistant", "content": f"Answer {index}"},
+            )
+        ]
+        stream.assert_called_once()
+        self.assertEqual(stream.call_args.args[0], [*expected, {"role": "user", "content": "Current prompt"}])
+        self.assertEqual(list(self.workspace.iterdir()), [])
+
+    def test_chat_memory_caps_messages_and_preserves_newest_pairs_within_total_budget(self):
+        stream = Mock(return_value=SimpleNamespace(content="New answer"))
+        prompt = "New prompt " + "x" * 1600
+        with SqliteSessionStore(self.state) as store:
+            controller = TuiController(self.config(), store, PlainTuiView(io.StringIO()))
+            session = controller.initialize_session()
+            for char in "abc":
+                turn = store.start_turn(session.session_id, char * 1600)
+                store.finish_turn(turn.turn_id, status="completed", summary="Done", response_text=char.upper() * 1700)
+            with patch("hivo.tui.routes.create_client", return_value=SimpleNamespace(chat_stream=stream)):
+                result = controller.execute_prompt(prompt)
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(stream.call_args.args[0], [
+            {"role": "user", "content": "b" * 1500}, {"role": "assistant", "content": "B" * 1500},
+            {"role": "user", "content": "c" * 1500}, {"role": "assistant", "content": "C" * 1500},
+            {"role": "user", "content": prompt},
+        ])
+
+    def test_non_chat_actions_neither_read_nor_receive_chat_memory(self):
+        with SqliteSessionStore(self.state) as store:
+            session = store.create_session(self.workspace)
+            turn = store.start_turn(session.session_id, "Previous question")
+            store.finish_turn(turn.turn_id, status="completed", summary="Done", response_text="Previous answer")
+            for mode in ("single_file", "hybrid", "swarm"):
+                with self.subTest(mode=mode):
+                    run = Mock(return_value=RouteResult("completed", "Done"))
+                    controller = TuiController(
+                        self.config(mode=mode), store, PlainTuiView(io.StringIO()),
+                        route_factory=lambda _: SimpleNamespace(run=run),
+                    )
+                    controller.initialize_session(ref=session.session_id)
+                    with patch.object(store, "history", wraps=store.history) as history:
+                        result = controller.execute_prompt("New instruction")
+                    self.assertEqual(result.status, "completed")
+                    history.assert_not_called()
+                    run.assert_called_once()
+                    self.assertEqual(run.call_args.args, ("New instruction",))
+                    self.assertNotIn("prior_messages", run.call_args.kwargs)
+
     def test_headless_prompt_persists_redacted_report_and_reuses_session_without_replay(self):
         chunks = ["Hello ", "sk-", "secret-", "synthetic", "!\x1b[2J\u202e"]
         payload = "".join(chunks)
@@ -473,7 +726,11 @@ class ControllerAndCliTests(TuiFixture):
             self.assertEqual([row["name"] for row in json.loads(out)["sessions"]], ["Review"])
             self.assertEqual(self.run_cli("--session", "nonexistent", "--prompt", "must not run")[0], 2)
             self.assertEqual(client.call_count, 2)
-        self.assertEqual(sent[1], [{"role": "user", "content": "Only the new prompt"}])
+        self.assertEqual(sent[1], [
+            {"role": "user", "content": "Fresh [REDACTED]"},
+            {"role": "assistant", "content": "Hello [REDACTED]!\x1b[2J\u202e"},
+            {"role": "user", "content": "Only the new prompt"},
+        ])
         with SqliteSessionStore(self.state) as store:
             saved = store.get_turn(report["turn_id"])
             self.assertEqual(saved.prompt, "Fresh [REDACTED]")

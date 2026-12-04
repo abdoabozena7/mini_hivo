@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 import difflib
 import inspect
@@ -46,21 +46,32 @@ class RouteResult:
     error: str | None = None
 
 
+_TERMINAL_TRACE_EVENTS = frozenset({"worker_finished", "run_finished"})
+
+
 @dataclass
 class _Run:
     turn_id: str
     cancel: Event
     event_callback: EventCallback | None
     on_text_delta: TextCallback | None
+    prior_messages: Sequence[dict[str, str]] = ()
     events: list[dict[str, Any]] = field(default_factory=list)
     deltas: list[str] = field(default_factory=list)
+    _interrupt_delivered: bool = field(default=False, init=False)
 
     def emit(self, event: str | Mapping[str, Any], data: Mapping[str, Any] | None = None) -> None:
         entry = redact_data(dict(event) if isinstance(event, Mapping) else {**(data or {}), "event": event})
         name = str(entry.pop("event", "progress"))
         self.events.append({"event": name, **entry})
-        if self.event_callback is not None:
-            self.event_callback(name, entry)
+        try:
+            if self.event_callback is not None:
+                self.event_callback(name, entry)
+        finally:
+            # Interrupt once before terminal notifications; never discard an already-completed run.
+            if self.cancel.is_set() and not self._interrupt_delivered and name not in _TERMINAL_TRACE_EVENTS:
+                self._interrupt_delivered = True
+                raise KeyboardInterrupt
 
     def collect_trace(self, result: Any) -> None:
         if not self.events:
@@ -82,10 +93,11 @@ class Route:
     def run(
         self, prompt: str, *, turn_id: str | None = None, cancel_event: Event | None = None,
         event_callback: EventCallback | None = None, on_text_delta: TextCallback | None = None,
+        prior_messages: Sequence[dict[str, str]] = (),
     ) -> RouteResult:
         run = _Run(
             turn_id or uuid4().hex, cancel_event if cancel_event is not None else Event(),
-            event_callback, on_text_delta,
+            event_callback, on_text_delta, prior_messages if self.config.mode == "chat" else (),
         )
         try:
             if run.cancel.is_set():
@@ -165,9 +177,12 @@ class ChatRoute(Route):
     def _execute(self, prompt: str, run: _Run) -> RouteResult:
         endpoint = ollama_worker(model=self.config.model, base_url=self.config.base_url, think=False)
         client = (self.client_factory or create_client)(endpoint)
-        response = client.chat_stream(
-            [{"role": "user", "content": prompt}], on_text_delta=run.text, cancel_event=run.cancel,
-        )
+        messages = [
+            {"role": message["role"], "content": message["content"]}
+            for message in run.prior_messages if message.get("role") in {"user", "assistant"} and "content" in message
+        ]
+        messages.append({"role": "user", "content": prompt})
+        response = client.chat_stream(messages, on_text_delta=run.text, cancel_event=run.cancel)
         if run.cancel.is_set():
             return RouteResult("cancelled", "Cancelled.", "".join(run.deltas))
         return RouteResult("completed", "Response received.", response.content)
