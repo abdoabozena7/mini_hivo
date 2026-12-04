@@ -32,6 +32,7 @@ _COMMANDS = {
     "/diff": _Command("/diff", "Show the last recorded diff", run=lambda c, _: c.show_diff()),
     "/history": _Command("/history", "Show recorded turns", run=lambda c, _: c.show_history()),
     "/logs": _Command("/logs", "Find the latest turn's diagnostic log", run=lambda c, _: c.show_logs()),
+    "/retry": _Command("/retry", "Re-run the latest prompt as a fresh turn", run=lambda c, _: c.retry_last_turn()),
     "/help": _Command("/help", "Show commands and keyboard shortcuts", run=lambda c, _: c.show_help()),
     "/quit": _Command("/quit", "Exit Hivo"),
 }

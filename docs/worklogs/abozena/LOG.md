@@ -4,3 +4,4 @@ Append **1 row** below for every small **Tier 1** code fix, minor refactor, or t
 
 | Date | Area | Tier 1 Change (1 line) | Verification | PR / Commit |
 | :--- | :--- | :--- | :--- | :--- |
+| 2026-12-04 | `hivo/app_core/`, `hivo/tui/`, `dev_rules/` | Extract surface-agnostic `hivo/app_core/` (redaction, endpoints, paths, sessions, telemetry), wire `hivo/tui/` (`/retry`, auto-titling, mid-run `ask_user`), and add `dev_rules/orchestration_rules.md` §7 + AST parity gate. | `python scripts/check.py` (offline suite + `tests/test_app_core_parity.py`) | `main` |

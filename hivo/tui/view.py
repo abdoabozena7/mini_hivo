@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import AbstractContextManager, contextmanager
 import sys
 from typing import TYPE_CHECKING, Any, Protocol, TextIO
@@ -16,6 +16,11 @@ if TYPE_CHECKING:
 
 _STATUS_STYLES = {"completed": "green", "failed": "red", "blocked": "yellow", "cancelled": "yellow"}
 _ACTIVITY = {"single_file": "Single-file worker", "hybrid": "Coordinating workers", "swarm": "Planning swarm stages"}
+# Same display bounds as the desktop clarification record.
+_MAX_OPTIONS = 20
+_MAX_QUESTION_CHARS = 2_000
+_MAX_OPTION_CHARS = 500
+_ANSWER_ATTEMPTS = 2
 
 
 def short_session_ref(item: SessionRecord, records: Sequence[SessionRecord]) -> str:
@@ -40,6 +45,21 @@ def _progress_label(event: str, data: dict[str, Any]) -> str:
     return label
 
 
+def resolve_answer(answer: str, options: Sequence[str]) -> str:
+    """Map a 1-based option number to that option; any other reply is a free-text answer."""
+    if answer.isdecimal() and len(answer) <= 3 and 1 <= int(answer) <= len(options):
+        return options[int(answer) - 1]
+    return answer
+
+
+def _isatty(stream: object) -> bool:
+    isatty = getattr(stream, "isatty", None)
+    try:
+        return callable(isatty) and bool(isatty())
+    except (ValueError, OSError):
+        return False
+
+
 class TuiView(Protocol):
     def line(self, value: Any = "", *, style: str = "") -> None: ...
     def show_header(self, config: TuiConfig, session: SessionRecord) -> None: ...
@@ -49,11 +69,19 @@ class TuiView(Protocol):
     def progress(self, event: str, data: dict[str, Any]) -> None: ...
     def read_input(self, command_names: Sequence[str]) -> str: ...
     def pick_session(self, items: Sequence[SessionRecord], current_id: str | None) -> str | None: ...
+    def can_ask_user(self) -> bool: ...
+    def ask_user(self, question: str, options: Sequence[str] = ()) -> str: ...
 
 
 class PlainTuiView:
-    def __init__(self, output: TextIO | None = None, *, verbose: bool = False) -> None:
+    """Dependency-free view. ``input_stream`` is a text stream or a zero-argument line reader such as ``input``."""
+
+    def __init__(
+        self, output: TextIO | None = None, *, verbose: bool = False,
+        input_stream: TextIO | Callable[[], str] | None = None,
+    ) -> None:
         self._output = output if output is not None else sys.stdout
+        self._input_stream = input_stream
         self.verbose = verbose
         self._filter = StreamRedactor()
         self._stream_open = False
@@ -115,14 +143,58 @@ class PlainTuiView:
             self.line(compact_line(_progress_label(event, data)), style="cyan")
 
     def read_input(self, command_names: Sequence[str]) -> str:
-        line = sys.stdin.readline()
+        line = self._readline()
         if not line:
             raise EOFError
         return line.rstrip("\n")
 
+    def _readline(self) -> str:
+        """Return the next raw line, or an empty string once input is exhausted."""
+        source = self._input_stream
+        try:
+            if source is None:
+                line = sys.stdin.readline()
+            elif hasattr(source, "readline"):
+                line = source.readline()
+            else:
+                line = source()
+        except EOFError:
+            return ""
+        return line if isinstance(line, str) else ""
+
     def pick_session(self, items: Sequence[SessionRecord], current_id: str | None) -> str | None:
         self.line("Use /sessions to list and /resume <ref> to select a session.", style="dim")
         return None
+
+    def can_ask_user(self) -> bool:
+        # Never block a pipe or CI run: someone must be able to both see the prompt and type the answer.
+        return self._input_stream is not None or (_isatty(sys.stdin) and _isatty(self._output))
+
+    def _show_question(self, question: str, options: Sequence[str]) -> list[str]:
+        if self._stream_open:
+            self._write("")
+            self._stream_open = False
+        choices = [str(option) for option in options][:_MAX_OPTIONS]
+        self.line(f"Question: {str(question)[:_MAX_QUESTION_CHARS]}", style="bold yellow")
+        for number, option in enumerate(choices, 1):
+            self.line(f"  [{number}] {option[:_MAX_OPTION_CHARS]}")
+        return choices
+
+    def ask_user(self, question: str, options: Sequence[str] = ()) -> str:
+        """Ask once and retry once on a blank reply; return an empty string when nobody can answer."""
+        if not self.can_ask_user():
+            return ""
+        choices = self._show_question(question, options)
+        for _ in range(_ANSWER_ATTEMPTS):
+            self._write("Answer> ", end="")
+            line = self._readline()
+            if self._input_stream is not None:
+                self._write("")  # A supplied stream does not echo the user's newline.
+            if not line:
+                return ""
+            if answer := line.strip():
+                return resolve_answer(answer, choices)
+        return ""
 
 
 class RichTuiView(PlainTuiView):
@@ -224,6 +296,31 @@ class RichTuiView(PlainTuiView):
             return picker.prompt(label, bottom_toolbar="Up/Down select  Enter resume  Esc cancel")
         except (KeyboardInterrupt, EOFError):
             return None
+
+    def can_ask_user(self) -> bool:
+        return True
+
+    def ask_user(self, question: str, options: Sequence[str] = ()) -> str:
+        from prompt_toolkit import PromptSession
+        from prompt_toolkit.formatted_text import FormattedText
+
+        status = self._status
+        if status is not None:
+            status.stop()  # The spinner must not repaint over the question or the typed answer.
+        try:
+            choices = self._show_question(question, options)
+            session = PromptSession()
+            for _ in range(_ANSWER_ATTEMPTS):
+                try:
+                    line = session.prompt(FormattedText([("bold ansicyan", "Answer> ")]))
+                except (EOFError, KeyboardInterrupt):
+                    raise KeyboardInterrupt from None
+                if answer := line.strip():
+                    return resolve_answer(answer, choices)
+            return ""
+        finally:
+            if status is not None:
+                status.start()
 
     @contextmanager
     def activity(self, mode: TuiMode) -> Iterator[None]:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import replace
 from pathlib import Path
 import sqlite3
@@ -21,9 +22,7 @@ from .view import TuiView, short_session_ref
 
 
 _CHAT_HISTORY_LOOKBACK = 12
-_CHAT_HISTORY_TURNS = 6
-_CHAT_MESSAGE_CHARS = 1_500
-_CHAT_HISTORY_CHARS = 6_000
+_INTERACTIVE_MODES = frozenset({"single_file", "hybrid"})  # Routes that can ask the user a question mid-run.
 
 
 def _unquote(argument: str) -> str:
@@ -172,6 +171,14 @@ class TuiController:
         else:
             self.view.line("Latest turn has no diagnostic log.", style="yellow")
 
+    def retry_last_turn(self) -> RouteResult | None:
+        """Run the latest turn's saved prompt again as a new turn; the earlier record is left untouched."""
+        turns = self.store.history(self._current().session_id, limit=1)
+        if not turns:
+            self.view.line("No previous turn to retry.", style="dim")
+            return None
+        return self.execute_prompt(turns[0].prompt)
+
     def show_help(self) -> None:
         for line in help_lines():
             self.view.line(line)
@@ -222,38 +229,46 @@ class TuiController:
             self._cancel_event = None
 
     def _chat_history(self, session_id: str) -> list[dict[str, str]]:
-        pairs = []
-        remaining = _CHAT_HISTORY_CHARS
-        for turn in self.store.history(session_id, limit=_CHAT_HISTORY_LOOKBACK):
-            if turn.status != "completed" or turn.mode != "chat" or not turn.response_text.strip():
-                continue
-            user = turn.prompt[:_CHAT_MESSAGE_CHARS]
-            assistant = turn.response_text[:_CHAT_MESSAGE_CHARS]
-            size = len(user) + len(assistant)
-            if size > remaining:
-                break  # Keep a suffix of complete pairs, newest first while budgeting.
-            pairs.append((user, assistant))
-            remaining -= size
-            if len(pairs) == _CHAT_HISTORY_TURNS:
-                break
+        """Completed chat exchanges, oldest first; ChatRoute bounds and sanitizes them before the request."""
+        turns = reversed(self.store.history(session_id, limit=_CHAT_HISTORY_LOOKBACK))
         return [
-            message for user, assistant in reversed(pairs) for message in (
-                {"role": "user", "content": user}, {"role": "assistant", "content": assistant},
+            message for turn in turns
+            if turn.status == "completed" and turn.mode == "chat" and turn.response_text.strip()
+            for message in (
+                {"role": "user", "content": turn.prompt}, {"role": "assistant", "content": turn.response_text},
             )
         ]
+
+    def _can_ask_user(self) -> bool:
+        can_ask = getattr(self.view, "can_ask_user", None)
+        return callable(can_ask) and bool(can_ask())
+
+    def _route_kwargs(self, config: TuiConfig, session_id: str) -> dict[str, Any]:
+        """Chat memory for chat; a way to ask the user a question only when someone can answer it."""
+        if config.mode == "chat":
+            return {"prior_messages": self._chat_history(session_id)}
+        if config.mode in _INTERACTIVE_MODES and self._can_ask_user():
+            return {"user_prompter": self.view.ask_user}
+        return {}
+
+    def _reload_session(self, session_id: str) -> None:
+        """Pick up what recording a turn changed, such as an automatic first-prompt title."""
+        with suppress(ValueError, sqlite3.Error):
+            self.session = self.store.get_session(session_id)
 
     def _execute_prompt(self, prompt: str, cancel: Event) -> RouteResult:
         started = time.monotonic()
         config = self.config
         try:
             session_id = self._current().session_id
-            history_kwargs = {"prior_messages": self._chat_history(session_id)} if config.mode == "chat" else {}
+            route_kwargs = self._route_kwargs(config, session_id)
             turn = self.store.start_turn(session_id, prompt, mode=config.mode, model=config.model)
             self.last_turn = turn
         except (ValueError, OSError, RuntimeError, sqlite3.Error) as exc:
             result = RouteResult("failed", "Request not run: turn could not be recorded.", error=redact_secrets(exc))
             self.view.show_outcome(result, 0.0, None)
             return result
+        self._reload_session(session_id)
 
         result = None
         log_path = None
@@ -276,7 +291,7 @@ class TuiController:
                     try:
                         result = self._route_factory(config).run(
                             prompt, turn_id=turn.turn_id, cancel_event=cancel,
-                            event_callback=progress, on_text_delta=self.view.stream, **history_kwargs,
+                            event_callback=progress, on_text_delta=self.view.stream, **route_kwargs,
                         )
                     except KeyboardInterrupt:
                         cancel.set()

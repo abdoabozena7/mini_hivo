@@ -17,6 +17,8 @@ if os.name == "nt":
 else:
     import fcntl
 
+from hivo.app_core.sessions import derive_session_title, is_auto_title_eligible
+
 from .config import DEFAULT_MODEL, state_path
 from .safety import redact_secrets
 from .trace_sink import trace_path
@@ -277,21 +279,40 @@ class SqliteSessionStore:
             )
         return self.get_session(session_id)
 
+    def _first_turn_title(self, session: SessionRecord, prompt: str) -> str | None:
+        """Name a still-unnamed session after its first prompt; never replace a chosen title."""
+        if not is_auto_title_eligible(session.name):
+            return None
+        if self._db.execute("SELECT 1 FROM turns WHERE session_id = ? LIMIT 1", (session.session_id,)).fetchone():
+            return None
+        title = derive_session_title(prompt)
+        return None if is_auto_title_eligible(title) else _session_name(title)
+
     def start_turn(
         self, session_id: str, prompt: str, *, mode: str | None = None, model: str | None = None,
     ) -> TurnRecord:
-        session = self.get_session(session_id)
         turn_id = uuid4().hex
         log = trace_path(self.state_dir, session_id, turn_id)
         now = _timestamp()
         with self._db:
+            session = self.get_session(session_id)
+            title = self._first_turn_title(session, prompt)
             self._db.execute(
                 """INSERT INTO turns (turn_id, session_id, prompt, mode, model, status, trace_log_path, created_at)
                    VALUES (?, ?, ?, ?, ?, 'running', ?, ?)""",
                 (turn_id, session_id, redact_secrets(prompt), mode or session.mode,
                  redact_secrets(model or session.model), str(log), now),
             )
-            self._db.execute("UPDATE sessions SET updated_at = ? WHERE session_id = ?", (now, session_id))
+            if title is not None:
+                self._db.execute(
+                    "UPDATE sessions SET updated_at = ?, name = ? WHERE session_id = ? AND name = ?",
+                    (now, title, session_id, session.name),
+                )
+            else:
+                self._db.execute(
+                    "UPDATE sessions SET updated_at = ? WHERE session_id = ?",
+                    (now, session_id),
+                )
         self._acquire_turn_lock(turn_id)
         return self.get_turn(turn_id)
 
