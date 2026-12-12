@@ -12,10 +12,10 @@ Mini Hivo is an **asymmetric two-tier coding-agent architecture (v2)** that pair
 
 | Branch | Contents | Relationship |
 | :--- | :--- | :--- |
-| **`main`** | The standalone, headless **v2 engine**: `hivo/tools/`, `hivo/providers/` (including `chat_stream` SSE/NDJSON streaming), `hivo/hybrid/` (including the 5-layer swarm verifiers, `contract_completeness` $\kappa$ scorer and obligation/packet checks), `hivo/benchmarks/` and the benchmark suites, plus the offline gate (`scripts/check.py`) and live verification runner. No GUI code. | Source of truth for the engine; the offline gate (`python scripts/check.py`) and the live matrix runner target this branch. |
+| **`main`** | The standalone **v2 engine** and terminal UI (`hivo/tui/`): `hivo/tools/`, `hivo/providers/` (including `chat_stream` SSE/NDJSON streaming), `hivo/hybrid/` (including the 5-layer swarm verifiers, `contract_completeness` $\kappa$ scorer and obligation/packet checks), `hivo/benchmarks/` and the benchmark suites, plus the offline gate (`scripts/check.py`) and live verification runner. No Studio GUI code. | Source of truth for the engine and terminal UI; the offline gate (`python scripts/check.py`) and the live matrix runner target this branch. |
 | **`feat/studio-gui`** | The full **React 19 + Tauri v2 Desktop & Web Studio GUI**. | Builds directly on `main`: it consumes the engine above and adds the Studio front end. Engine changes land on `main` first. |
 
-Develop and verify engine work on `main`-based branches; keep Studio GUI work on `feat/studio-gui`. The terminal shell `hivo/tui/` and the SOLID split of the linker and runner (`_linker_*`, `_runner_*`) live on `refactor/v2-engine-and-tui` (based on `main` at `3887c51`) and are not part of `main` until that branch merges.
+Develop and verify engine and terminal UI work on `main`-based branches; keep Studio GUI work on `feat/studio-gui`. The terminal shell [`hivo/tui/`](hivo/tui/) and the split linker and runner modules (`_linker_*`, `_runner_*`) under [`hivo/hybrid/`](hivo/hybrid/) are present on `main`. The `refactor/v2-engine-and-tui` branch is historical context for that work, not a prerequisite for using the TUI on `main`.
 
 ---
 
